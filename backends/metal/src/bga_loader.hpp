@@ -1,0 +1,49 @@
+#pragma once
+
+// Engine-agnostic host loader for BGA v1 / v2 / v3 tables targeting Apple Silicon Metal buffers.
+#include "beryl_metal/bga_abi.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace beryl::metal {
+
+struct HostBgaTable {
+  uint32_t version = 0;
+  uint32_t layers = 0;
+  uint32_t hidden = 0;
+  uint32_t axes = 0;
+  uint32_t flags = 0;
+  uint32_t gen = 0;
+  uint32_t axis_modes = 0;
+
+  // Contiguous 16-byte-aligned backing slab ready for single-allocation MTLBuffer copy.
+  std::vector<uint8_t> packed_storage;
+  uint64_t params4_offset = 0;
+  uint64_t params4_bytes = 0;
+  uint64_t dir_offset = 0;
+  uint64_t dir_bytes = 0;
+  uint64_t det_offset = 0;
+  uint64_t det_bytes = 0;
+  std::vector<uint8_t> active_sites;
+
+  [[nodiscard]] bool has_det() const noexcept { return (flags & BERYL_BGA_FLAG_HAS_DET) != 0u; }
+  [[nodiscard]] bool site_active(uint32_t site) const noexcept {
+    return site < active_sites.size() && active_sites[site] != 0u;
+  }
+
+  [[nodiscard]] BerylBgaParams make_dispatch_params(uint32_t rows, uint32_t site,
+                                                    bool use_token_gate = false) const noexcept {
+    return BerylBgaParams{
+        rows, hidden, site, axes, flags, axis_modes, use_token_gate ? 1u : 0u, 0u,
+    };
+  }
+};
+
+// Load and validate a BGA v1 / v2 / v3 file into a 16-byte-aligned host slab.
+// Throws std::runtime_error on malformed or dimension-mismatched files.
+HostBgaTable load_bga_file(const std::string &path, uint32_t expected_layers = 0,
+                           uint32_t expected_hidden = 0);
+
+} // namespace beryl::metal

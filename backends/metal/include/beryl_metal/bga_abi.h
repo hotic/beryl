@@ -1,0 +1,41 @@
+#pragma once
+
+// Shared C++ / Metal ABI for Beryl BGA v1 / v2 / v3 runtime-gated activation steering.
+// Wire-compatible with Beryl CUDA, Triton, and CPU reference implementations.
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+#else
+#include <stdint.h>
+#endif
+
+#define BERYL_BGA_ROW_THREADS 256u
+#define BERYL_BGA_MAX_AXES 8u
+
+#define BERYL_BGA_FLAG_HAS_DET (1u << 0)
+#define BERYL_BGA_FLAG_GATE_RELU (1u << 1)
+#define BERYL_BGA_FLAG_HAS_EXT (1u << 2)
+
+// Per-axis 2-bit mode packed in BGA3 hdr[7] (bits [2*a, 2*a+1]).
+#define BERYL_BGA_MODE_LINEAR 0u
+#define BERYL_BGA_MODE_SPHERICAL 1u
+#define BERYL_BGA_MODE_LINEAR_THINK_ONLY 2u
+#define BERYL_BGA_MODE_SPHERICAL_THINK_ONLY 3u
+
+// Per-token uint8 gate bitmask.
+#define BERYL_TOKEN_GATE_ENABLE 1u
+#define BERYL_TOKEN_GATE_IN_THINK 2u
+
+struct BerylBgaParams {
+  uint32_t rows;
+  uint32_t hidden;
+  uint32_t site;
+  uint32_t n_axes;
+  uint32_t flags;
+  uint32_t axis_modes;     // 2 bits per axis for up to 8 axes (bits 0..15)
+  uint32_t use_token_gate; // 0 = all rows enabled (non-think), 1 = read token_gate buffer
+  uint32_t pad;
+};
+
+#ifndef __METAL_VERSION__
+static_assert(sizeof(BerylBgaParams) == 32, "BerylBgaParams must be 32 bytes on host and Metal");
+#endif
