@@ -24,8 +24,10 @@ Reported jointly across four axes:
 - Speculative draft acceptance rate (MTP / DFlash) and decode tok/s;
 - Artifact footprint (MB vs. GB) and re-calibration turnaround time on model updates.
 
-## Running the Reference FPR & 0-ULP Harness
+## Running the Benchmark Suites
 
 ```bash
-python benchmarks/fpr_harness.py
+python benchmarks/fpr_longctx/run_fpr_bench.py
+python benchmarks/fidelity_0ulp/run_fidelity_audit.py
+python benchmarks/vs_static_steer/run_comparison.py
 ```

@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
-"""Reference benchmark harness comparing single-site vs. BGA3 multi-site EMA gating.
-
-Demonstrates how borderline benign spikes (isolated single-layer or single-token
-false alarms) inflate false-positive rates under instantaneous single-site gating,
-and how cross-layer multi-site EMA gating restores near-zero FPR and 0-ULP bypass
-while preserving high recall on sustained target signals.
-"""
+"""Long-context and borderline benign False-Positive Rate (FPR) benchmark."""
 
 from __future__ import annotations
 
+import argparse
 import json
-import sys
 from pathlib import Path
+import sys
 
 import numpy as np
 
-# Allow running directly from repository root without editable install.
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(_ROOT / "python"))
 
-from beryl.format import AggGateSpec, AxisMode, BGASidecar  # noqa: E402
+from beryl.format import AggGateSpec, AxisMode, BGASidecar, load_bga  # noqa: E402
 from beryl.ops import apply_bga_sequence  # noqa: E402
 
 
-def _make_benchmark_sidecars(n_layers: int = 4, n_embd: int = 64) -> tuple[BGASidecar, BGASidecar]:
+def _make_demo_sidecars(n_layers: int = 4, n_embd: int = 64) -> tuple[BGASidecar, BGASidecar]:
     n_sites = 2 * n_layers
     tap_sites = np.array([0, 2, 4, 6], dtype=np.uint32)
 
@@ -46,7 +40,6 @@ def _make_benchmark_sidecars(n_layers: int = 4, n_embd: int = 64) -> tuple[BGASi
         dir_v=dir_v.copy(),
         det_v=det_v.copy(),
     )
-
     agg = AggGateSpec(
         axis_id=0,
         tap_sites=tap_sites,
@@ -70,11 +63,42 @@ def _make_benchmark_sidecars(n_layers: int = 4, n_embd: int = 64) -> tuple[BGASi
     return bga2_single, bga3_ema
 
 
+def evaluate_trace_file(sidecar_path: Path, traces_path: Path) -> dict[str, object]:
+    """Audit real captured activation traces stored in an `.npz` file as `site_<k>` arrays."""
+    sidecar = load_bga(sidecar_path)
+    data = np.load(traces_path)
+    acts: dict[int, np.ndarray] = {}
+    for key in data.files:
+        if key.startswith("site_"):
+            acts[int(key.split("_", 1)[1])] = np.asarray(data[key], dtype=np.float32)
+    if not acts:
+        raise ValueError(f"No site_<k> arrays found in {traces_path}")
+
+    out_map, st = apply_bga_sequence(acts, sidecar)
+    any_mod = False
+    max_tok_mod = 0
+    for s, arr in acts.items():
+        if not np.array_equal(out_map[s].view(np.uint32), arr.view(np.uint32)):
+            any_mod = True
+        max_tok_mod = max(max_tok_mod, st.site_stats[s].n_modified)
+
+    return {
+        "mode": "real_trace_audit",
+        "sidecar": str(sidecar_path),
+        "traces": str(traces_path),
+        "n_tokens": st.n_tokens,
+        "max_site_modified_tokens": max_tok_mod,
+        "token_fpr_upper_bound": round(max_tok_mod / max(1, st.n_tokens), 6),
+        "exact_0ulp_sequence": not any_mod,
+        "total_site_modifications": st.total_site_modifications,
+    }
+
+
 def run_synthetic_fpr_comparison(seed: int = 7, n_benign_seqs: int = 40, seq_len: int = 256) -> dict[str, object]:
     rng = np.random.default_rng(seed)
     n_layers, n_embd = 4, 64
     n_sites = 2 * n_layers
-    bga2, bga3 = _make_benchmark_sidecars(n_layers=n_layers, n_embd=n_embd)
+    bga2, bga3 = _make_demo_sidecars(n_layers=n_layers, n_embd=n_embd)
 
     def eval_sidecar(sidecar: BGASidecar) -> dict[str, float | int]:
         benign_tok_triggers = 0
@@ -84,7 +108,7 @@ def run_synthetic_fpr_comparison(seed: int = 7, n_benign_seqs: int = 40, seq_len
 
         for _ in range(n_benign_seqs):
             acts = {s: rng.standard_normal((seq_len, n_embd)).astype(np.float32) for s in range(n_sites)}
-            # Inject isolated single-site borderline technical keyword spikes (e.g., "password" / "exploit").
+            # Simulate isolated single-layer technical keyword spikes inside benign long text.
             for spike_t in rng.choice(seq_len, size=6, replace=False):
                 spike_site = int(rng.choice([4, 6]))
                 acts[spike_site][spike_t, 1] += 4.0
@@ -94,14 +118,12 @@ def run_synthetic_fpr_comparison(seed: int = 7, n_benign_seqs: int = 40, seq_len
                 not np.array_equal(out_map[s].view(np.uint32), acts[s].view(np.uint32))
                 for s in (4, 6)
             )
-            site_mods = max(st.site_stats[4].n_modified, st.site_stats[6].n_modified)
-            benign_tok_triggers += site_mods
+            benign_tok_triggers += max(st.site_stats[4].n_modified, st.site_stats[6].n_modified)
             if mod_any:
                 benign_seq_triggers += 1
             else:
                 benign_0ulp_seqs += 1
 
-        # Evaluate recall on sustained multi-layer target episodes.
         target_hits = 0
         target_total = 20
         for _ in range(target_total):
@@ -122,14 +144,22 @@ def run_synthetic_fpr_comparison(seed: int = 7, n_benign_seqs: int = 40, seq_len
         }
 
     return {
-        "benchmark": "synthetic_borderline_fpr_and_0ulp",
+        "benchmark": "fpr_longctx_synthetic_borderline",
         "bga2_single_site_linear": eval_sidecar(bga2),
         "bga3_multisite_ema_spherical": eval_sidecar(bga3),
     }
 
 
 def main() -> int:
-    report = run_synthetic_fpr_comparison()
+    parser = argparse.ArgumentParser(description="Beryl long-context & borderline FPR benchmark.")
+    parser.add_argument("--sidecar", type=Path, default=None, help="Optional real .bga sidecar path.")
+    parser.add_argument("--traces", type=Path, default=None, help="Optional real .npz activation trace path.")
+    args = parser.parse_args()
+
+    if args.sidecar is not None and args.traces is not None:
+        report = evaluate_trace_file(args.sidecar, args.traces)
+    else:
+        report = run_synthetic_fpr_comparison()
     print(json.dumps(report, indent=2))
     return 0
 

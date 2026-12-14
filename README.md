@@ -72,20 +72,29 @@ Beryl is built to complement academic steering toolkits and engine-specific fork
 ```text
 beryl/
 ├── spec/
-│   ├── bga-format.md          # Formal BGA v1 / v2 / v3 binary & math specification
-│   └── probe-bus.md           # Read-only probe bus (.bop / .bep) specification
+│   ├── bga-format.md              # Formal BGA v1 / v2 / v3 binary & math specification
+│   └── probe-bus.md               # Read-only probe bus (.bop / .bep) specification
 ├── python/beryl/
-│   ├── format.py              # Wire-compatible BGA v1/v2/v3 reader, writer, validator
-│   ├── ops.py                 # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
-│   ├── calibration.py         # Streaming Fisher-LDA, covariance shrinkage, Gram-Schmidt orthogonalization
-│   └── cli.py                 # `beryl inspect` / `beryl verify` CLI
-├── backends/                  # Cross-engine parity contracts & backend implementations
-│   ├── cuda/                  # Fused CUDA kernels, CUDA Graph pointer-invariant reload, parity tests
-│   ├── triton/                # Triton fused sidecar for SGLang / vLLM / PyTorch + RadixCache isolation
-│   └── metal/                 # Apple Silicon Metal 4 register-resident kernels
-├── benchmarks/                # Falsifiable evaluation harnesses
-│   └── fpr_harness.py         # Token/sequence FPR & 0-ULP bitwise identity benchmark harness
-└── tests/                     # Unit and numerical parity tests
+│   ├── format.py                  # Wire-compatible BGA v1/v2/v3 reader, writer, validator
+│   ├── ops.py                     # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
+│   ├── probes.py                  # Read-only .bop (BOP1) & .bep (BEP1) codecs and EMA controller
+│   ├── calibration.py             # Streaming Fisher-LDA, covariance shrinkage, Gram-Schmidt orthogonalization
+│   └── cli.py                     # `beryl inspect` / `beryl verify` CLI
+├── backends/                      # Cross-engine implementations & 0-ULP parity contracts
+│   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + .bop/.bep + GPU parity tests)
+│   ├── triton/                    # Fused Triton BGA3 sidecar + SGLang per-request RadixCache isolation hook
+│   ├── metal/                     # Apple Silicon Metal 4 BGA3 register-resident kernels + C++20 loader
+│   └── vllm/                      # Planned out-of-tree vLLM fixed-address in-graph plugin
+├── calibration/                   # Grouped CT scan, Pareto zero-FPR search, .bop calibration & benign examples
+│   ├── ct_scan.py
+│   ├── pareto_search.py
+│   ├── calibrate_bop.py
+│   └── examples/benign_conciseness.py
+├── benchmarks/                    # Falsifiable evaluation suites
+│   ├── fpr_longctx/               # Long-context (32K-128K) & borderline benign token/sequence FPR
+│   ├── fidelity_0ulp/             # Operator-level vs. end-to-end greedy 0-ULP & logprob KLD audit
+│   └── vs_static_steer/           # Head-to-head: Static Steering vs. Beryl BGA2 vs. Beryl BGA3 EMA+Spherical
+└── tests/                         # Core format, operator, probe, and pipeline tests
 ```
 
 ---
