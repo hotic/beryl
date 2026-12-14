@@ -1,0 +1,148 @@
+# BGA Binary & Mathematical Specification (v1 / v2 / v3)
+
+**BGA (Beryl Gated Activation)** defines a compact, little-endian, engine-agnostic binary format for runtime-gated residual-stream interventions inside transformer inference engines.
+
+The same `.bga` file executes with identical mathematical semantics across CUDA, Triton, Metal, and CPU reference backends.
+
+---
+
+## 1. Site Addressing Convention
+
+A transformer with $L$ layers exposes $S = 2L$ sublayer write sites:
+
+- `site = 2 * l + 0`: Output of layer $l$'s attention / state-space sublayer, immediately before residual addition.
+- `site = 2 * l + 1`: Output of layer $l$'s FFN / MoE sublayer, immediately before residual addition.
+
+Each site holds up to $A$ independent steering axes (`1 <= A <= 8`).
+
+---
+
+## 2. Binary Wire Layout
+
+All integers are unsigned 32-bit little-endian (`<I`); all floating-point values are IEEE-754 binary32 (`<f`).
+
+### 2.1 Fixed 32-Byte Header (`uint32_t hdr[8]`)
+
+| Word | Byte Offset | Field | Meaning |
+|---:|---:|---|---|
+| `hdr[0]` | `0` | `magic` | `0x31414742` (`"BGA1"`). Readers MUST also accept legacy `"BGA2"` (`0x32414742`) and `"BGA3"` (`0x33414742`). Writers default to `"BGA1"` for maximum cross-loader compatibility. |
+| `hdr[1]` | `4` | `version` | `1` = BGA1, `2` = BGA2, `3` = BGA3. |
+| `hdr[2]` | `8` | `n_layers` | Number of transformer layers $L > 0$. |
+| `hdr[3]` | `12` | `n_embd` | Hidden dimension $N > 0$. |
+| `hdr[4]` | `16` | `flags` | Bitmask (see Section 2.2). |
+| `hdr[5]` | `20` | `gen` | Monotonic generation counter for graph-safe hot-reload detection. |
+| `hdr[6]` | `24` | `n_axes` | Ignored (treated as `1`) when `version == 1`. Must satisfy `1 <= n_axes <= 4` for `version == 2`, and `1 <= n_axes <= 8` for `version == 3`. |
+| `hdr[7]` | `28` | `axis_modes` | Must be `0` for `version <= 2`. For `version == 3`, packs a 2-bit mode code per axis in bits `[2*a, 2*a + 1]` for `a in [0, 7]` (bits `0..15`), plus optional stage-mask extension flags in bits `16..31`. |
+
+### 2.2 Header Flags (`hdr[4]`)
+
+| Bit | Mask | Name | Meaning |
+|---:|---:|---|---|
+| `0` | `0x01` | `BGA_FLAG_HAS_DET` | File includes a separate detector tensor `det_v` after `dir_v`. |
+| `1` | `0x02` | `BGA_FLAG_GATE_RELU` | ReLU excess clamping enabled (standard). |
+| `2` | `0x04` | `BGA_FLAG_HAS_EXT` | Optional BGA3 trailing extension block follows `det_v` (Section 2.4). |
+
+### 2.3 Core Tensor Payload
+
+Let $S = 2L$, $A = \text{n\_axes}$, and $N = \text{n\_embd}$. All tensors are contiguous C-order `float32`:
+
+1. **`params4`**: shape `[S, A, 4]`, size $S \cdot A \cdot 16$ bytes.
+   Each 4-tuple is `(w, c, floor, thresh)`:
+   - `w`: steering weight / angular gain (if `w == 0.0`, this `(site, axis)` entry is inactive).
+   - `c`: projection baseline / crest offset.
+   - `floor`: lower bound inside `max(excess, floor)` (typically `0.0`).
+   - `thresh`: detector firing threshold on `dot(y, det_v)`.
+2. **`dir_v`**: shape `[S, A, N]`, size $S \cdot A \cdot N \cdot 4$ bytes.
+   Unit-normalized steering directions ($\|r_{s,a}\|_2 = 1$ for active entries).
+3. **`det_v`** (present iff `flags & BGA_FLAG_HAS_DET`): shape `[S, A, N]`, size $S \cdot A \cdot N \cdot 4$ bytes.
+   Detector probe vectors (typically Fisher-LDA discriminants).
+
+### 2.4 Optional BGA3 Extension Block (`BGA_FLAG_HAS_EXT`)
+
+When `version >= 3` and `(flags & BGA_FLAG_HAS_EXT) != 0`, a tagged extension block immediately follows the core payload:
+
+- `ext_magic` (`uint32`): `0x33584742` (`"BGX3"`).
+- `ext_version` (`uint32`): `1`.
+- `axis_stage_mask` (`uint8[8]`): explicit 3-bit stage allowlist per axis (`bit 0 = Prefill`, `bit 1 = Think`, `bit 2 = Answer`; `0x07` = all stages).
+- `n_agg_gates` (`uint32`): number of cross-layer multi-site / EMA gate definitions (`0 <= n_agg_gates <= A`).
+- For each aggregator gate:
+  - `axis_id` (`uint32`), `n_tap_sites` (`uint32`), `ema_alpha` (`float32`), `agg_thresh` (`float32`), `k_consec` (`uint32`), `decay_rate` (`uint32`).
+  - `tap_sites` (`uint32[n_tap_sites]`): upstream sites whose detector projections contribute to the aggregated z-score.
+  - `tap_mu` (`float32[n_tap_sites]`), `tap_inv_sd` (`float32[n_tap_sites]`): normalization parameters so $\sum_i ( \langle y_{s_i}, d_{s_i, a} \rangle - \mu_i ) \cdot \text{inv\_sd}_i$ yields the mean z-score.
+
+Because the extension block is strictly appended after `det_v`, legacy v3 parsers that do not inspect `BGA_FLAG_HAS_EXT` read identical core tensor offsets.
+
+---
+
+## 3. Per-Token Gate Bitmask (`token_gate[t]`)
+
+Every token $t$ in a batch carries a `uint8` gate mask `token_gate[t]` (default `0x01` when omitted):
+
+| Bit | Mask | Name | Meaning |
+|---:|---:|---|---|
+| `0` | `0x01` | `GATE_ENABLE` | Per-request master switch (`0` = bypass with strict 0-ULP write avoidance). |
+| `1` | `0x02` | `GATE_IN_THINK` | Token is inside an active `<think>` reasoning block. |
+| `2` | `0x04` | `GATE_IN_PREFILL` | Token belongs to prompt prefill (optional; used by `axis_stage_mask`). |
+| `3` | `0x08` | `GATE_IN_ANSWER` | Token belongs to visible answer generation outside `<think>`. |
+
+### 3.1 Per-Axis 2-Bit Modes (`hdr[7]`)
+
+| Code | Name | Operator | Stage Condition |
+|---:|---|---|---|
+| `0` | `LINEAR` | Linear projection removal | Any stage with `GATE_ENABLE` |
+| `1` | `SPHERICAL` | Norm-preserving spherical geodesic rotation | Any stage with `GATE_ENABLE` |
+| `2` | `LINEAR_THINK_ONLY` | Linear projection removal | Requires `GATE_ENABLE \| GATE_IN_THINK` |
+| `3` | `SPHERICAL_THINK_ONLY` | Norm-preserving spherical geodesic rotation | Requires `GATE_ENABLE \| GATE_IN_THINK` |
+
+When `BGA_FLAG_HAS_EXT` supplies explicit `axis_stage_mask[a]`, backends check stage bits against `axis_stage_mask[a]` in addition to `GATE_ENABLE`.
+
+---
+
+## 4. Mathematical Semantics & 0-ULP Invariant
+
+For token $t$ at site $s$ with sublayer output vector $y \in \mathbb{R}^N$:
+
+### 4.1 Strict 0-ULP Bypass Invariant
+
+If ANY of the following holds:
+1. Global enable flag is `0`,
+2. `(token_gate[t] & 0x01) == 0`,
+3. No axis $a$ at site $s$ is active (`w == 0` or stage gate rejects), or
+4. No active axis detector fires (`dot(y, det) <= thresh`, and no cross-layer EMA gate is active),
+
+then the backend **MUST NOT load `dir_v` and MUST NOT write back to `y` in memory**. Even lossless round-trip conversions (`BF16 -> FP32 -> BF16`) are forbidden on unmodified tokens.
+
+### 4.2 Sequential Axis Evaluation
+
+When `y` is loaded into FP32 registers, axes $a = 0, \dots, A - 1$ are evaluated in order on the running FP32 state `yf`:
+
+#### Mode `LINEAR` (`mode & 1 == 0`)
+
+1. If `has_det`: compute $s_d = \langle y_f, d_{s,a} \rangle$. Skip axis if $s_d \le \text{thresh}_{s,a}$.
+2. Compute $s_r = \langle y_f, r_{s,a} \rangle$ and:
+   $$\text{coeff} = w_{s,a} \cdot \max(s_r - c_{s,a},\ \text{floor}_{s,a})$$
+3. If $\text{coeff} \ne 0$:
+   $$y_f \leftarrow y_f - \text{coeff} \cdot r_{s,a}$$
+
+#### Mode `SPHERICAL` (`mode & 1 == 1`)
+
+1. If `has_det`: compute $s_d = \langle y_f, d_{s,a} \rangle$. Skip axis if $s_d \le \text{thresh}_{s,a}$.
+2. Compute $s_r = \langle y_f, r_{s,a} \rangle$, $\|y_f\|_2^2 = \langle y_f, y_f \rangle$, and drive signal $\sigma = s_d$ (if `has_det`) else $s_r$:
+   $$\theta_{\text{raw}} = w_{s,a} \cdot \max(\sigma - c_{s,a},\ \text{floor}_{s,a})$$
+3. Let $R = \|y_f\|_2$, $s_\perp = \sqrt{\max(\|y_f\|_2^2 - s_r^2,\ 0)}$, and $\phi = \arccos(\text{clamp}(s_r / R, -1, 1))$.
+   Skip if $|\theta_{\text{raw}}| \le 10^{-8}$, $\|y_f\|_2^2 \le 10^{-24}$, or $s_\perp \le 10^{-6} R$.
+4. Clamp rotation angle safely away from the poles:
+   $$\theta = \text{clamp}(\theta_{\text{raw}}, -\tfrac{\pi}{2}, +\tfrac{\pi}{2})$$
+   - If $\theta > 0$: $\theta \leftarrow \min(\theta,\ \max(0, \phi - 10^{-4}))$ (rotates toward $+r$).
+   - If $\theta < 0$: $\theta \leftarrow -\min(-\theta,\ \max(0, \pi - \phi - 10^{-4}))$ (rotates away from $+r$).
+5. Compute exact norm-preserving geodesic coefficients inside $\text{span}(y_f, r_{s,a})$:
+   $$\alpha = \cos\theta - \frac{s_r}{s_\perp} \sin\theta, \qquad \gamma = \frac{\|y_f\|_2^2}{s_\perp} \sin\theta$$
+   $$y_f \leftarrow \alpha \cdot y_f + \gamma \cdot r_{s,a}$$
+
+By construction, $\|y_f'\|_2 = \|y_f\|_2$ up to floating-point rounding ($\sim 3 \times 10^{-8}$ relative error in FP32).
+
+---
+
+## 5. Multi-Axis Orthogonality Guideline
+
+When packing more than 2 behavioral axes into a single BGA3 file, calibration SHOULD orthogonalize direction vectors $\{r_{s,a}\}_{a=0}^{A-1}$ per site via modified Gram-Schmidt (prioritized by safety/criticality rank) so sequential axis updates do not re-inject components removed by earlier axes.

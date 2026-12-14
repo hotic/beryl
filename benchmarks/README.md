@@ -1,0 +1,31 @@
+# Beryl Benchmarks & Falsifiable Evaluation Protocol
+
+Every performance and fidelity claim in Beryl is evaluated under strict, falsifiable protocols designed to expose hidden regressions rather than hide them:
+
+## 1. Fidelity & 0-ULP Audit (`fidelity_0ulp`)
+- **Operator-level**: Verifies identical raw IEEE-754 bit patterns on all tokens where the gate does not fire.
+- **End-to-end greedy decoding (`spec=0`)**: Verifies token-for-token equality and Top-K logprob KLD (`Mean KLD == 0.0`) against unpatched stock inference on benign code, math, and chat suites.
+
+## 2. False-Positive Rate on Long Context & Borderline Benign Text (`fpr_longctx`)
+- Measures **per-token FPR** and **per-sequence FPR** (fraction of benign sequences experiencing at least one trigger across 32K–128K context windows).
+- Specifically targets **borderline benign domains** that trip naive single-layer detectors: defensive security engineering, kernel/systems code, cryptography, password/auth libraries, medical, and legal prose.
+- Compares **BGA2 single-site instantaneous gating** vs. **BGA3 cross-layer multi-site EMA gating** on the exact same activation traces.
+
+## 3. Three-Way Head-to-Head Comparison (`vs_weight_edit`)
+Same base model, same quantization, same sampling parameters across four configurations:
+1. **Stock** (unmodified official weights)
+2. **Weight-Edited** (abliteration / orthogonalized weight surgery)
+3. **Unconditional Static Steering** (always-on `erase` / `control-vector`)
+4. **Beryl BGA3 Gated Sidecar**
+
+Reported jointly across four axes:
+- General coding, math, and parallel tool-calling accuracy;
+- Target behavior calibration effectiveness (e.g., false-refusal recovery, overthinking reduction);
+- Speculative draft acceptance rate (MTP / DFlash) and decode tok/s;
+- Artifact footprint (MB vs. GB) and re-calibration turnaround time on model updates.
+
+## Running the Reference FPR & 0-ULP Harness
+
+```bash
+python benchmarks/fpr_harness.py
+```

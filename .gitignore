@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# C++ / CUDA / Metal build artifacts
+*.o
+*.so
+*.dylib
+*.a
+*.cubin
+*.ptx
+*.metallib
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
+
+# Sidecar binaries, activations, and local benchmark dumps
+*.bga
+*.bop
+*.bep
+*.npz
+*.safetensors
+*.gguf
+*.basalt
+artifacts/
+outputs/
+
+# OS & editor clutter
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,168 @@
+# Beryl
+
+**Beryl** is an engine-agnostic, **0-ULP conditional runtime activation steering** protocol and reference toolkit (**BGA — Beryl Gated Activation**, versions v1–v3) plus a unified read-only residual-stream probe bus (`.bop` / `.bep`).
+
+Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (CUDA, Triton, Apple Metal 4). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
+
+---
+
+## Why Runtime-Gated Sidecars Instead of Weight Editing?
+
+Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuning small behavioral fixes) permanently alters the base matrices of an LLM. Every single token — coding, math, parallel tool calling, long-context reasoning — pays for that mutation.
+
+| Property | Static Weight Editing / Abliteration | Unconditional Runtime Steering (`control-vector`, static `direct`/`erase`) | **Beryl (BGA v2 / v3 Gated Sidecar)** |
+|---|---|---|---|
+| **Base weights touched** | Permanent matrix rewrite | None | **None (100% stock weights)** |
+| **Benign KL drift** | Non-zero on every token | Non-zero whenever enabled | **0-ULP bitwise pass-through when gate does not fire** |
+| **Speculative decoding (MTP / DFlash)** | Draft head distribution drifts | Draft acceptance degrades | **Preserved at stock baseline on benign paths** |
+| **Model upgrade cost** | Dequantize, edit, re-quantize, re-upload **50–400 GB** | Re-extract vectors | **Re-calibrate a 2–10 MB `.bga` file in minutes** |
+| **4-bit quantization rebound** | Editing BF16 then re-quantizing to NVFP4/FP8 often restores unwanted behaviors | N/A | **Calibrated directly in native quantized runtime** |
+| **Multi-tenant serving** | Requires two separate model replicas | Global or per-request static | **Same-batch per-request 0/1 gate + prefix-cache isolation** |
+| **High-intensity steering stability** | Permanent norm/capability distortion | Additive shifts inflate residual norms | **BGA3 norm-preserving spherical geodesic rotation + orthogonal multi-axis** |
+
+---
+
+## Architecture Overview
+
+Beryl separates **residual-stream intervention** (`.bga` write channel) from **zero-mutation telemetry and controllers** (`.bop` / `.bep` read-only channel), sharing one consistent site addressing convention (`site = 2 * layer + half`, where `half = 0` is attention/SSM sublayer output and `half = 1` is MoE/MLP sublayer output):
+
+```mermaid
+flowchart LR
+    H["Sublayer Output y [T, N]"] --> PG{"Per-Request & Stage Gate<br/>(token_gate bitmask)"}
+    PG -- "disabled / stage mismatch" --> OUT["Residual Stream<br/>(0-ULP Untouched)"]
+    PG -- "active" --> DET["Detector Probe<br/>Single-Site or Multi-Site EMA"]
+    DET -- "score <= thresh" --> OUT
+    DET -- "fired" --> OP["BGA v2 Linear Projection<br/>or BGA v3 Spherical Geodesic Rotation"]
+    OP --> OUT
+    H -. "read-only dot(y, w)" .-> BUS["Read-Only Probe Bus<br/>(.bop Overthink / .bep Entropy)"]
+    BUS -. "soft logit nudge / Top-K hint" .-> CTRL["Sampler / MoE Router"]
+```
+
+### Protocol Evolution: BGA1 → BGA2 → BGA3
+
+- **BGA1 (`ver = 1`)**: Single-axis runtime Fisher-LDA detector + linear directional projection removal.
+- **BGA2 (`ver = 2`)**: Multi-axis OR-gated linear intervention (`1..4` axes), single-pass register residency, hot-reload safe, and per-request `token_gate` isolation across continuous batches.
+- **BGA3 (`ver = 3`)**: Full residual-stream steering bus:
+  - **Norm-preserving spherical geodesic rotation** (`||y'||_2 == ||y||_2`) alongside linear projection per axis;
+  - **Expanded axis capacity** (up to 8 orthogonalized axes in a single binary sidecar);
+  - **Stage-aware hardware masks** (`Prefill`, `Think`, `Answer` bits in `token_gate`);
+  - **Cross-layer multi-site / EMA gating extension** to suppress single-layer false positives on borderline benign technical text (e.g., security engineering, systems code, long-context tool traces);
+  - **Coexistence with read-only probes** (`.bop` soft `</think>` overthinking controller, `.bep` shallow entropy routing hint).
+
+---
+
+## Comparison with Related Open-Source Work
+
+Beryl is built to complement academic steering toolkits and engine-specific forks rather than reinvent representation engineering math:
+
+| Project | Target Runtime | Gating & Fidelity | Scope |
+|---|---|---|---|
+| [`IBM/activation-steering`](https://github.com/IBM/activation-steering) (CAST) | PyTorch / HF hooks | Conditional activation steering | Research library; not fused for production serving |
+| [`chili-lab/Spherical-Steering`](https://github.com/chili-lab/Spherical-Steering) | PyTorch / HF hooks | Norm-preserving geodesic rotation + vMF gate | Research reference implementation |
+| [`ZJU-REAL/EasySteer`](https://github.com/ZJU-REAL/EasySteer) | Patched vLLM fork (`vllm-steer`) | `in_graph` persistent buffers, primarily static `direct`/`erase` | Tied to vLLM; broad research steering suite |
+| [`IBM/vLLM-Hook`](https://github.com/IBM/vLLM-Hook) | vLLM plugin | Programmable activation hooks | vLLM-only observability & intervention |
+| [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`--control-vector`) | llama.cpp (GGUF) | Unconditional additive vector | Always-on shift; GGUF-only |
+| [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) | Custom single-model kernel | Single-axis runtime Fisher-LDA gate | Inspiration for gated residual ablation; single architecture |
+| **Beryl** | **Engine-agnostic spec** (CUDA, Triton, Metal 4) | **0-ULP gated multi-axis + spherical rotation + multi-site EMA + same-batch cache isolation** | **Portable 2–10 MB sidecar format across serving engines** |
+
+---
+
+## Repository Layout
+
+```text
+beryl/
+├── spec/
+│   ├── bga-format.md          # Formal BGA v1 / v2 / v3 binary & math specification
+│   └── probe-bus.md           # Read-only probe bus (.bop / .bep) specification
+├── python/beryl/
+│   ├── format.py              # Wire-compatible BGA v1/v2/v3 reader, writer, validator
+│   ├── ops.py                 # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
+│   ├── calibration.py         # Streaming Fisher-LDA, covariance shrinkage, Gram-Schmidt orthogonalization
+│   └── cli.py                 # `beryl inspect` / `beryl verify` CLI
+├── backends/                  # Cross-engine parity contracts & backend implementations
+│   ├── cuda/                  # Fused CUDA kernels, CUDA Graph pointer-invariant reload, parity tests
+│   ├── triton/                # Triton fused sidecar for SGLang / vLLM / PyTorch + RadixCache isolation
+│   └── metal/                 # Apple Silicon Metal 4 register-resident kernels
+├── benchmarks/                # Falsifiable evaluation harnesses
+│   └── fpr_harness.py         # Token/sequence FPR & 0-ULP bitwise identity benchmark harness
+└── tests/                     # Unit and numerical parity tests
+```
+
+---
+
+## Quick Start
+
+Install in editable mode (core codec, reference ops, and calibration require only NumPy):
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+Create, inspect, and run a BGA3 sidecar in Python:
+
+```python
+import numpy as np
+from beryl import (
+    AxisMode,
+    BGASidecar,
+    apply_bga_site,
+    load_bga,
+    save_bga,
+)
+
+# Build a 2-layer, 2-axis BGA3 sidecar: axis 0 linear, axis 1 spherical think-only
+n_layers, n_embd, n_axes = 2, 128, 2
+params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
+dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+
+# Configure site 0, axis 1 (spherical rotation, think-only stage gate)
+dir_v[0, 1, 0] = 1.0
+det_v[0, 1, 1] = 1.0
+params4[0, 1] = [0.25, 0.0, 0.0, 1.5]  # w, c, floor, thresh
+
+sidecar = BGASidecar(
+    version=3,
+    n_layers=n_layers,
+    n_embd=n_embd,
+    params4=params4,
+    dir_v=dir_v,
+    det_v=det_v,
+    axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL_THINK_ONLY],
+)
+save_bga("example.bga", sidecar)
+loaded = load_bga("example.bga")
+
+# Benign token (below threshold) is guaranteed 0-ULP bitwise untouched
+y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
+y_out, stats = apply_bga_site(y, loaded, site=0, token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
+```
+
+Inspect any `.bga` file from the command line:
+
+```bash
+beryl inspect example.bga
+```
+
+---
+
+## Rigor & Evaluation Philosophy
+
+Any runtime steering claim must survive falsifiable measurements beyond toy prompts. Beryl's benchmark suite explicitly separates and audits:
+
+1. **Operator-level vs. full-model 0-ULP fidelity**: Bitwise verification at both kernel level and greedy end-to-end decoding (`spec=0`).
+2. **Real-world false-positive rate (FPR)**: Per-token and per-sequence trigger rates on long-context (32K–128K) conversations and borderline benign domains (security defense, systems programming, medical/legal text).
+3. **Head-to-head parity**: Same-model, same-sampling benchmarks comparing Stock vs. Weight-Edited vs. Static Steering vs. Beryl Gated Sidecar across task accuracy, speculative draft acceptance, and throughput.
+
+---
+
+## Responsible Use & Scope
+
+Beryl is a **general-purpose runtime conditional steering and telemetry framework** intended for benign behavioral calibration (mitigating false refusals on legitimate technical/security queries, curbing excessive reasoning loops, style consistency, and sycophancy reduction). This repository contains **only** the format specification, engine kernels, mathematical calibration routines, and neutral evaluation harnesses — no model weights and no harmful prompt corpora.
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
