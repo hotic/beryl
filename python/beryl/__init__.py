@@ -1,10 +1,16 @@
 """Beryl: Engine-agnostic, 0-ULP runtime-gated activation steering (BGA v1-v3)."""
 
 from beryl.calibration import (
+    ProtectedAxisResult,
     StreamingMoments,
     calibrate_zero_fpr_threshold,
+    compute_auroc,
+    extract_protected_subspace,
     fit_fisher_lda,
+    fit_fisher_lda_arrays,
+    fit_protected_fisher_lda,
     orthogonalize_axes,
+    project_out_subspace,
 )
 from beryl.format import (
     BGA_EXT_MAGIC_V3,
@@ -71,6 +77,7 @@ __all__ = [
     "OverthinkProbe",
     "OverthinkProbeSpec",
     "OverthinkTracker",
+    "ProtectedAxisResult",
     "SequenceStats",
     "SiteStats",
     "StageMask",
@@ -79,12 +86,17 @@ __all__ = [
     "apply_bga_sequence",
     "apply_bga_site",
     "calibrate_zero_fpr_threshold",
+    "compute_auroc",
+    "extract_protected_subspace",
     "fit_fisher_lda",
+    "fit_fisher_lda_arrays",
+    "fit_protected_fisher_lda",
     "load_bep",
     "load_bga",
     "load_bop",
     "orthogonalize_axes",
     "pack_axis_modes",
+    "project_out_subspace",
     "save_bep",
     "save_bga",
     "save_bop",

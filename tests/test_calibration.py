@@ -9,9 +9,13 @@ import numpy as np
 from beryl.calibration import (
     StreamingMoments,
     calibrate_zero_fpr_threshold,
+    compute_auroc,
+    extract_protected_subspace,
     fit_fisher_lda,
     fit_fisher_lda_arrays,
+    fit_protected_fisher_lda,
     orthogonalize_axes,
+    project_out_subspace,
 )
 
 
@@ -84,6 +88,93 @@ class TestCalibration(unittest.TestCase):
         np.testing.assert_allclose(det_w, det_d, atol=1e-5)
         np.testing.assert_allclose(dir_w, dir_d, atol=1e-6)
         self.assertAlmostEqual(d_w, d_d, places=4)
+
+    def test_protected_subspace_orthogonality_and_entanglement_prune(self) -> None:
+        rng = np.random.default_rng(105)
+        dim = 64
+        # Global residual cone offset (should NOT be treated as protected by itself when baseline is given).
+        cone = np.zeros(dim)
+        cone[0] = 20.0
+        base = cone + rng.standard_normal((40, dim)) * 0.2
+
+        # Protected math subspace spans dims 1..3; protected PI defense spans dims 4..5.
+        math_x = cone + rng.standard_normal((30, dim)) * 0.05
+        math_x[:, 1:4] += rng.standard_normal((30, 3)) * 5.0
+        math_x[:, 1] += 3.0
+
+        pi_x = cone + rng.standard_normal((30, dim)) * 0.05
+        pi_x[:, 4:6] += rng.standard_normal((30, 2)) * 5.0
+        pi_x[:, 4] += 4.0
+
+        q = extract_protected_subspace(
+            {"math": math_x, "prompt_injection": pi_x},
+            baseline_mean=base.mean(axis=0),
+            max_rank_per_group=4,
+            energy_threshold=0.95,
+            max_total_rank=12,
+        )
+        self.assertGreaterEqual(q.shape[0], 5)
+        np.testing.assert_allclose(q @ q.T, np.eye(q.shape[0]), atol=1e-10)
+
+        # Partially entangled vector (mix of protected dim 1 and safe dim 10).
+        v = np.zeros(dim, dtype=np.float32)
+        v[1] = 0.6
+        v[10] = 0.8
+        v_clean, ret = project_out_subspace(v, q, min_retention=0.30)
+        self.assertGreater(ret, 0.75)
+        self.assertLess(float(np.max(np.abs(q @ v_clean.astype(np.float64)))), 1e-6)
+        self.assertAlmostEqual(float(np.linalg.norm(v_clean)), 1.0, places=5)
+
+        # Heavily entangled vector lying almost entirely inside math subspace -> auto-pruned.
+        v_bad = np.zeros(dim, dtype=np.float32)
+        v_bad[1] = 0.99
+        v_bad[10] = 0.05
+        v_pruned, ret_bad = project_out_subspace(v_bad, q, min_retention=0.30)
+        self.assertLess(ret_bad, 0.30)
+        np.testing.assert_array_equal(v_pruned, np.zeros(dim, dtype=np.float32))
+
+    def test_fit_protected_fisher_lda_disentangles_hard_negatives(self) -> None:
+        rng = np.random.default_rng(106)
+        dim = 64
+        # Dim 0: shared refusal circuit (active in BOTH over-refusal and prompt-injection defense).
+        # Dim 1: user-plane over-refusal specific signal (active ONLY in pos).
+        # Dim 2: data-plane prompt-injection defense signal (active ONLY in pi_defense).
+        # Dim 3..4: math reasoning subspace.
+        benign = rng.standard_normal((120, dim)) * 0.4
+        pos = rng.standard_normal((40, dim)) * 0.4
+        pos[:, 0] += 3.0
+        pos[:, 1] += 3.0
+
+        pi_def = rng.standard_normal((24, dim)) * 0.4
+        pi_def[:, 0] += 3.0
+        pi_def[:, 2] += 3.5
+
+        math_x = rng.standard_normal((24, dim)) * 0.4
+        math_x[:, 3:5] += rng.standard_normal((24, 2)) * 4.0
+
+        # Without hard-neg groups, reduces identically to fit_fisher_lda_arrays.
+        res_plain = fit_protected_fisher_lda(pos, benign, shrinkage=0.75)
+        det_ref, dir_ref, d_ref = fit_fisher_lda_arrays(pos, benign, shrinkage=0.75)
+        np.testing.assert_allclose(res_plain.det_vec, det_ref, atol=1e-5)
+        np.testing.assert_allclose(res_plain.dir_vec, dir_ref, atol=1e-6)
+        self.assertAlmostEqual(res_plain.cohen_d, d_ref, places=4)
+
+        # With hard-negative PI defense + protected math subspace:
+        res_prot = fit_protected_fisher_lda(
+            pos,
+            benign,
+            hard_neg_groups={"prompt_injection": pi_def, "math": math_x},
+            hard_neg_weight=2.0,
+            protected_subspaces={"prompt_injection": pi_def, "math": math_x},
+            shrinkage=0.75,
+            max_rank_per_group=4,
+        )
+        self.assertGreater(res_prot.hard_neg_aurocs["base_benign"], 0.99)
+        self.assertGreater(res_prot.hard_neg_aurocs["prompt_injection"], 0.99)
+        self.assertGreater(res_prot.hard_neg_aurocs["math"], 0.99)
+        self.assertLess(res_prot.max_protected_cos, 1e-6)
+        self.assertGreater(res_prot.retention, 0.5)
+        self.assertAlmostEqual(compute_auroc(np.array([3.0, 4.0]), np.array([1.0, 2.0])), 1.0)
 
 
 if __name__ == "__main__":

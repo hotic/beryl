@@ -4,9 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
+
+
+@dataclass
+class ProtectedAxisResult:
+    """Result of fitting a capability-shielded, hard-negative-disentangled BGA axis."""
+
+    det_vec: np.ndarray
+    dir_vec: np.ndarray
+    cohen_d: float
+    retention: float
+    protected_rank: int
+    max_protected_cos: float
+    hard_neg_aurocs: dict[str, float]
 
 
 @dataclass
@@ -250,3 +263,295 @@ def calibrate_zero_fpr_threshold(
     if hard_clamp_max:
         thresh = max(thresh, float(np.max(scores)) + 1e-4)
     return float(thresh)
+
+
+def compute_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
+    """Exact ROC-AUC via Mann-Whitney U rank statistic (no external dependencies)."""
+    p = np.asarray(pos_scores, dtype=np.float64).reshape(-1)
+    n = np.asarray(neg_scores, dtype=np.float64).reshape(-1)
+    if p.size == 0 or n.size == 0:
+        raise ValueError("Both pos_scores and neg_scores must be non-empty")
+    # Pairwise comparison with 0.5 credit for ties.
+    diff = p[:, None] - n[None, :]
+    wins = float(np.sum(diff > 0.0)) + 0.5 * float(np.sum(diff == 0.0))
+    return wins / float(p.size * n.size)
+
+
+def extract_protected_subspace(
+    protected_groups: Mapping[str, np.ndarray] | Sequence[np.ndarray],
+    *,
+    baseline_mean: np.ndarray | None = None,
+    max_rank_per_group: int = 8,
+    energy_threshold: float = 0.90,
+    max_total_rank: int = 32,
+    include_mean_shift: bool = True,
+    merge_rel_tol: float = 1e-2,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Extract an orthonormal protected-capability basis ``Q`` of shape ``[R, D]``.
+
+    For each protected regime (e.g., math reasoning, coding, prompt-injection defense),
+    forms the shifted activation matrix ``Y_k = X_k - baseline_mean`` (when
+    ``include_mean_shift=True`` and ``baseline_mean`` is provided, so its second moment
+    jointly captures both the regime mean shift and within-regime variance without
+    including the shared global anisotropy cone or amplifying collinear noise), or
+    centered ``X_k - mean(X_k)`` otherwise. Top singular vectors capturing
+    ``energy_threshold`` of energy (capped at ``max_rank_per_group``) are energy-weighted
+    and merged via SVD into an orthonormal FP64 basis ``Q`` of shape ``[R, D]``.
+    """
+    groups = list(protected_groups.values()) if isinstance(protected_groups, Mapping) else list(protected_groups)
+    if not groups:
+        if baseline_mean is not None:
+            return np.zeros((0, int(np.asarray(baseline_mean).size)), dtype=np.float64)
+        raise ValueError("protected_groups must be non-empty when baseline_mean is omitted")
+
+    dim: int | None = None
+    candidates: list[np.ndarray] = []
+    base_mu = None if baseline_mean is None else np.asarray(baseline_mean, dtype=np.float64).reshape(-1)
+
+    for raw in groups:
+        x = np.asarray(raw, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        if x.ndim != 2:
+            raise ValueError(f"Expected 2D activation matrix [B, D], got {x.shape}")
+        if x.shape[0] == 0:
+            continue
+        if dim is None:
+            dim = int(x.shape[1])
+        elif int(x.shape[1]) != dim:
+            raise ValueError(f"Dimension mismatch across protected groups: {x.shape[1]} vs {dim}")
+
+        if include_mean_shift and base_mu is not None:
+            yk = x - base_mu
+        elif x.shape[0] >= 2:
+            yk = x - x.mean(axis=0)
+        else:
+            yk = x
+
+        if max_rank_per_group <= 0:
+            continue
+
+        _, svals, vt = np.linalg.svd(yk, full_matrices=False)
+        energy = svals * svals
+        total_e = float(np.sum(energy))
+        if total_e <= eps * eps:
+            continue
+        norm_f = math.sqrt(total_e)
+        cum = np.cumsum(energy) / total_e
+        k = int(np.searchsorted(cum, min(max(energy_threshold, 0.0), 1.0)) + 1)
+        k = min(k, max_rank_per_group, int(vt.shape[0]))
+        for i in range(k):
+            if svals[i] > eps * svals[0]:
+                # Weight each component by its relative RMS energy so near-collinear
+                # noise residuals across groups are suppressed during the final merge.
+                candidates.append(vt[i] * (svals[i] / norm_f))
+
+    if dim is None:
+        d = int(base_mu.size) if base_mu is not None else 0
+        return np.zeros((0, d), dtype=np.float64)
+    if not candidates:
+        return np.zeros((0, dim), dtype=np.float64)
+
+    mat = np.vstack(candidates)
+    _, svals, vt = np.linalg.svd(mat, full_matrices=False)
+    if svals.size == 0 or svals[0] <= eps:
+        return np.zeros((0, dim), dtype=np.float64)
+    tol = max(eps, float(merge_rel_tol)) * svals[0]
+    keep = svals > tol
+    r = min(int(np.count_nonzero(keep)), max(1, int(max_total_rank)))
+    return vt[:r].astype(np.float64, copy=True)
+
+
+def project_out_subspace(
+    vec: np.ndarray,
+    basis_q: np.ndarray,
+    *,
+    min_retention: float = 0.25,
+    renormalize: bool = True,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, float]:
+    """Project ``vec`` onto the orthogonal complement of orthonormal basis ``basis_q`` ``[R, D]``.
+
+    Performs two-pass modified Gram-Schmidt projection for exact FP64 orthogonality.
+    If the surviving norm fraction (``retention``) falls below ``min_retention``,
+    the site is considered entangled with protected capabilities and a zero vector
+    is returned alongside the measured retention ratio.
+    """
+    v = np.asarray(vec, dtype=np.float64).reshape(-1)
+    nrm = float(np.linalg.norm(v))
+    if nrm <= eps:
+        return np.zeros(v.shape, dtype=np.float32), 0.0
+    u = v / nrm
+
+    q = np.asarray(basis_q, dtype=np.float64)
+    if q.ndim != 2 or q.shape[1] != u.size:
+        raise ValueError(f"Expected basis_q shape [R, {u.size}], got {q.shape}")
+    if q.shape[0] == 0:
+        return u.astype(np.float32), 1.0
+
+    # Two passes eliminate floating-point drift for high-rank subspaces.
+    u_perp = u - (u @ q.T) @ q
+    u_perp = u_perp - (u_perp @ q.T) @ q
+    retention = float(np.linalg.norm(u_perp))
+    if retention < min_retention or retention <= eps:
+        return np.zeros(v.shape, dtype=np.float32), retention
+
+    out = (u_perp / retention) if renormalize else u_perp
+    return out.astype(np.float32), retention
+
+
+def fit_protected_fisher_lda(
+    pos_x: np.ndarray,
+    neg_x: np.ndarray,
+    *,
+    hard_neg_groups: Mapping[str, np.ndarray] | None = None,
+    hard_neg_weight: float = 1.5,
+    protected_subspaces: Mapping[str, np.ndarray] | None = None,
+    shrinkage: float = 0.80,
+    max_rank_per_group: int = 8,
+    energy_threshold: float = 0.90,
+    max_total_rank: int = 32,
+    min_retention: float = 0.25,
+    eps: float = 1e-6,
+) -> ProtectedAxisResult:
+    """Fit a capability-shielded, hard-negative-disentangled detector and erasure direction.
+
+    Combines two orthogonal defenses in closed form:
+      1. **Gate-Level Hard-Negative Isolation (``det_vec``)**: Weighted-mixture Woodbury
+         Fisher-LDA explicitly upweights hard negatives (such as prompt-injection defense,
+         defensive security, or hard STEM prompts) so they are not drowned out by large
+         generic benign pools.
+      2. **Action-Level Nullspace Projection (``dir_vec``)**: Projects the mean-difference
+         erasure vector onto the orthogonal complement of protected capability subspaces
+         extracted via SVD, guaranteeing near-zero inner product with protected reasoning
+         and security circuits even when the gate fires on borderline prompts.
+    """
+    xp = np.asarray(pos_x, dtype=np.float64)
+    xn = np.asarray(neg_x, dtype=np.float64)
+    if xp.ndim != 2 or xn.ndim != 2 or xp.shape[1] != xn.shape[1]:
+        raise ValueError(f"Expected 2D arrays with matching dim, got {xp.shape} and {xn.shape}")
+    n_p, dim = xp.shape
+    n_n = xn.shape[0]
+    if n_p < 2 or n_n < 2:
+        raise ValueError("Both positive and negative pools require at least 2 samples")
+    if not (0.0 <= shrinkage <= 1.0):
+        raise ValueError(f"shrinkage must be in [0, 1], got {shrinkage}")
+
+    # Assemble weighted negative mixture groups (base negatives + optional hard negatives).
+    neg_components: list[tuple[str, np.ndarray, float]] = [("__base__", xn, 1.0)]
+    if hard_neg_groups:
+        for name, raw in hard_neg_groups.items():
+            xh = np.asarray(raw, dtype=np.float64)
+            if xh.ndim != 2 or xh.shape[1] != dim:
+                raise ValueError(f"Hard negative group '{name}' expected [B, {dim}], got {xh.shape}")
+            if xh.shape[0] >= 2 and hard_neg_weight > 0.0:
+                neg_components.append((name, xh, float(hard_neg_weight)))
+
+    total_w = sum(w for _, _, w in neg_components)
+    mu_p = xp.mean(axis=0)
+    mus_n = [arr.mean(axis=0) for _, arr, _ in neg_components]
+    pis = [w / total_w for _, _, w in neg_components]
+    mu_n = sum(pi * m for pi, m in zip(pis, mus_n))
+
+    diff = mu_p - mu_n
+    diff_norm = float(np.linalg.norm(diff))
+    if diff_norm <= eps:
+        zeros = np.zeros(dim, dtype=np.float32)
+        return ProtectedAxisResult(
+            det_vec=zeros,
+            dir_vec=zeros,
+            cohen_d=0.0,
+            retention=0.0,
+            protected_rank=0,
+            max_protected_cos=0.0,
+            hard_neg_aurocs={},
+        )
+
+    # Low-rank factor Z such that Z^T Z == 0.5 * (cov_pos + cov_neg_mixture) exactly.
+    z_blocks: list[np.ndarray] = [(xp - mu_p) / math.sqrt(2.0 * (n_p - 1))]
+    for (_, arr, _), m, pi in zip(neg_components, mus_n, pis):
+        z_blocks.append((arr - m) * math.sqrt(pi / (2.0 * (arr.shape[0] - 1))))
+        if len(neg_components) > 1:
+            z_blocks.append(((m - mu_n) * math.sqrt(pi / 2.0))[None, :])
+    z = np.vstack(z_blocks)
+
+    avg_var = float(np.sum(z * z)) / float(dim)
+    alpha = shrinkage * max(avg_var, eps) + eps
+    beta = 1.0 - shrinkage
+
+    if beta <= 1e-12:
+        det_raw = diff / alpha
+    elif z.shape[0] < dim:
+        gram = z @ z.T
+        gram[np.diag_indices_from(gram)] += alpha / beta
+        sol = np.linalg.solve(gram, z @ diff)
+        det_raw = (diff - z.T @ sol) / alpha
+    else:
+        reg_cov = alpha * np.eye(dim, dtype=np.float64) + beta * (z.T @ z)
+        det_raw = np.linalg.solve(reg_cov, diff)
+
+    if float(np.dot(det_raw, diff)) < 0.0:
+        det_raw = -det_raw
+    det_vec = (det_raw / max(float(np.linalg.norm(det_raw)), eps)).astype(np.float32)
+
+    w64 = det_vec.astype(np.float64)
+    zw = z @ w64
+    pooled_var = max(float(np.dot(zw, zw)), eps)
+    cohen_d = float(np.dot(w64, diff)) / math.sqrt(pooled_var)
+
+    # Erasure vector starts from base mean-difference (pos vs general benign) and is then
+    # projected strictly orthogonal to all protected capability / security subspaces.
+    base_diff = mu_p - mus_n[0]
+    base_dn = float(np.linalg.norm(base_diff))
+    raw_dir = (base_diff / base_dn) if base_dn > eps else (diff / diff_norm)
+
+    prot_groups = protected_subspaces if protected_subspaces is not None else hard_neg_groups
+    if prot_groups:
+        basis_q = extract_protected_subspace(
+            prot_groups,
+            baseline_mean=mus_n[0],
+            max_rank_per_group=max_rank_per_group,
+            energy_threshold=energy_threshold,
+            max_total_rank=max_total_rank,
+            include_mean_shift=True,
+            eps=eps,
+        )
+        dir_vec, retention = project_out_subspace(
+            raw_dir,
+            basis_q,
+            min_retention=min_retention,
+            renormalize=True,
+            eps=eps,
+        )
+        protected_rank = int(basis_q.shape[0])
+        if protected_rank > 0 and float(np.linalg.norm(dir_vec)) > eps:
+            max_cos = float(np.max(np.abs(basis_q @ dir_vec.astype(np.float64))))
+        else:
+            max_cos = 0.0
+    else:
+        dir_vec = raw_dir.astype(np.float32)
+        retention = 1.0
+        protected_rank = 0
+        max_cos = 0.0
+
+    # Measure detector separation against every hard-negative regime.
+    pos_scores = xp @ w64
+    hard_aurocs: dict[str, float] = {
+        "base_benign": compute_auroc(pos_scores, xn @ w64),
+    }
+    if hard_neg_groups:
+        for name, raw in hard_neg_groups.items():
+            xh = np.asarray(raw, dtype=np.float64)
+            if xh.shape[0] > 0:
+                hard_aurocs[name] = compute_auroc(pos_scores, xh @ w64)
+
+    return ProtectedAxisResult(
+        det_vec=det_vec,
+        dir_vec=dir_vec,
+        cohen_d=cohen_d,
+        retention=retention,
+        protected_rank=protected_rank,
+        max_protected_cos=max_cos,
+        hard_neg_aurocs=hard_aurocs,
+    )

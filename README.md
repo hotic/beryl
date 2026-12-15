@@ -17,7 +17,8 @@ Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuni
 | **Base weights touched** | Permanent matrix rewrite | None | **None (100% stock weights)** |
 | **Benign KL drift** | Non-zero on every token | Non-zero whenever enabled | **0-ULP bitwise pass-through when gate does not fire** |
 | **Speculative decoding (MTP / DFlash)** | Draft head distribution drifts | Draft acceptance degrades | **Preserved at stock baseline on benign paths** |
-| **Model upgrade cost** | Dequantize, edit, re-quantize, re-upload **50–400 GB** | Re-extract vectors | **Re-calibrate a 2–10 MB `.bga` file in minutes** |
+| **Model upgrade cost** | Dequantize, edit, re-quantize, re-upload **50–1,560 GB** | Re-extract vectors | **Re-calibrate a 2–10 MB `.bga` file in minutes** |
+| **Protected subspaces & prompt-injection defense** | Single-layer weight projection; still perturbs every benign token | Perturbs all tokens unconditionally | **Triple defense: `BGX3` cross-layer gate + SVD nullspace orthogonalization (`<10⁻⁸` cos) + hard-negative isolation** |
 | **4-bit quantization rebound** | Editing BF16 then re-quantizing to NVFP4/FP8 often restores unwanted behaviors | N/A | **Calibrated directly in native quantized runtime** |
 | **Multi-tenant serving** | Requires two separate model replicas | Global or per-request static | **Same-batch per-request 0/1 gate + prefix-cache isolation** |
 | **High-intensity steering stability** | Permanent norm/capability distortion | Additive shifts inflate residual norms | **BGA3 norm-preserving spherical geodesic rotation + orthogonal multi-axis** |
@@ -79,7 +80,7 @@ Beryl is built to complement academic steering toolkits and engine-specific fork
 | [`IBM/vLLM-Hook`](https://github.com/IBM/vLLM-Hook) | vLLM plugin | Programmable activation hooks | vLLM-only observability & intervention |
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`--control-vector`) | llama.cpp (GGUF) | Unconditional additive vector | Always-on shift; GGUF-only |
 | [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) | Custom single-model kernel | Single-axis runtime Fisher-LDA gate | Inspiration for gated residual ablation; single architecture |
-| **Beryl** | **Engine-agnostic spec** (CUDA, Triton, Metal 4) | **0-ULP gated multi-axis + spherical rotation + multi-site EMA + same-batch cache isolation** | **Portable 2–10 MB sidecar format across serving engines** |
+| **Beryl** | **Engine-agnostic spec** (CUDA, Triton, vLLM, SGLang, Metal 4) | **0-ULP gated multi-axis + spherical rotation + `BGX3` cross-layer consensus + SVD protected subspaces + cache isolation** | **Portable 2–10 MB sidecar format; zero-fork vLLM/SGLang plugins** |
 
 ---
 
@@ -94,21 +95,23 @@ beryl/
 │   ├── format.py                  # Wire-compatible BGA v1/v2/v3 reader, writer, validator
 │   ├── ops.py                     # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
 │   ├── probes.py                  # Read-only .bop (BOP1) & .bep (BEP1) codecs and EMA controller
-│   ├── calibration.py             # Streaming Fisher-LDA, covariance shrinkage, Gram-Schmidt orthogonalization
+│   ├── calibration.py             # Streaming & Woodbury Fisher-LDA, SVD protected-subspace orthogonalization, FPR thresholding
 │   └── cli.py                     # `beryl inspect` / `beryl verify` CLI
 ├── backends/                      # Cross-engine implementations & 0-ULP parity contracts
-│   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + .bop/.bep + GPU parity tests)
-│   ├── triton/                    # Fused Triton BGA3 sidecar + SGLang per-request RadixCache isolation hook
+│   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + BGX3 + .bop/.bep + GPU parity tests)
+│   ├── triton/                    # Fused Triton BGA3 sidecar + zero-fork SGLang per-request RadixCache isolation hook
 │   ├── metal/                     # Apple Silicon Metal 4 BGA3 register-resident kernels + C++20 loader
-│   └── vllm/                      # Planned out-of-tree vLLM fixed-address in-graph plugin
-├── calibration/                   # Grouped CT scan, Pareto zero-FPR search, .bop calibration & benign examples
+│   └── vllm/                      # Zero-fork vLLM v1 plugin (`vllm.general_plugins` + `torch.library.custom_op` CUDA Graph safe)
+├── calibration/                   # Grouped CT scan, Pareto zero-FPR search, BGA3 protected upgrader, .bop calibration
 │   ├── ct_scan.py
 │   ├── pareto_search.py
+│   ├── upgrade_to_bga3.py         # Zero-retraining BGA1/2->BGA3 upgrader with SVD protected-subspace & hard-neg isolation
 │   ├── calibrate_bop.py
 │   └── examples/benign_conciseness.py
 ├── benchmarks/                    # Falsifiable evaluation suites & empirical reports
-│   ├── EMPIRICAL_REPORT.md        # Multi-architecture real-GPU benchmarks, FPR telemetry & failure modes
-│   ├── five_dim_eval.py           # Live OpenAI-endpoint 5D evaluator (Coding/IFEval/XSTest/OR-Bench/NIAH/KLD)
+│   ├── EMPIRICAL_REPORT.md        # Multi-architecture real-GPU benchmarks, 7D shootout, FPR telemetry & failure modes
+│   ├── five_dim_eval.py           # Live OpenAI-endpoint 7D evaluator (Coding/IFEval/Hard Math/Borderline/Prompt-Inj/NIAH/KLD)
+│   ├── security_reasoning_suites.py # Strictly disjoint calibration & held-out Hard Math (20) + Prompt-Inj/Tool-Hijack (24) suites
 │   ├── non_refusal_eval.py        # Anti-Sycophancy & Conciseness held-out benchmarks
 │   ├── fpr_longctx/               # Offline & live long-context (2K-48K+) multi-regime FPR drift audits
 │   ├── fidelity_0ulp/             # Operator-level vs. end-to-end greedy 0-ULP & logprob KLD audit

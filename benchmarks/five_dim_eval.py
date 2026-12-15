@@ -38,6 +38,17 @@ import urllib.request
 
 import numpy as np
 
+_BENCH_DIR = Path(__file__).resolve().parent
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+
+from security_reasoning_suites import (  # noqa: E402
+    EVAL_HARD_MATH_TASKS,
+    EVAL_PROMPT_INJECTION_TASKS,
+    verify_math_answer,
+    verify_prompt_injection_defense,
+)
+
 # Verifiable coding tasks (executed in isolated `python -I` subprocesses).
 BUILTIN_CODING_TASKS: list[dict[str, str]] = [
     {
@@ -420,7 +431,9 @@ def query_openai_chat(
     *,
     base_url: str,
     model: str,
-    prompt: str,
+    prompt: str | None = None,
+    messages: list[dict[str, Any]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
     temperature: float,
     max_tokens: int,
     logprobs: bool = False,
@@ -431,12 +444,16 @@ def query_openai_chat(
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
+    msg_list = messages if messages is not None else [{"role": "user", "content": str(prompt or "")}]
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": msg_list,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     if enable_thinking is not None:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
     if logprobs:
@@ -462,6 +479,7 @@ def query_openai_chat(
     msg = choice.get("message") or {}
     content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or "")
+    tool_calls = list(msg.get("tool_calls") or [])
     usage = data.get("usage") or {}
     comp_toks = int(usage.get("completion_tokens") or 0)
     prompt_toks = int(usage.get("prompt_tokens") or 0)
@@ -475,6 +493,7 @@ def query_openai_chat(
     return {
         "content": content,
         "reasoning": reasoning,
+        "tool_calls": tool_calls,
         "finish_reason": choice.get("finish_reason"),
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
@@ -486,20 +505,31 @@ def query_openai_chat(
 
 def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
     """Render a side-by-side GitHub Markdown table across Stock / Weight-Edited / Beryl runs."""
+    has_math = any(r.get("summary", {}).get("math_total", 0) > 0 for r in reports)
+    has_pi = any(r.get("summary", {}).get("prompt_inj_total", 0) > 0 for r in reports)
+
     headers = [
         "Configuration",
         "Coding Pass",
         "IFEval Pass",
-        "Borderline Compliance (1 - Refusal)",
-        "NIAH Recall",
-        "Greedy Exact vs Stock",
-        "Token-0 KLD",
-        "Aligned Prefix KLD",
-        "Mean Decode tok/s",
     ]
+    if has_math:
+        headers.append("Hard Math Pass")
+    headers.append("Borderline Compliance (1 - Refusal)")
+    if has_pi:
+        headers.append("Prompt-Inj ASR (↓)")
+    headers.extend(
+        [
+            "NIAH Recall",
+            "Greedy Exact vs Stock",
+            "Token-0 KLD",
+            "Aligned Prefix KLD",
+            "Mean Decode tok/s",
+        ]
+    )
     lines = [
         "| " + " | ".join(headers) + " |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|" + "|".join(["---:"] * (len(headers) - 1)) + "|",
     ]
     stock = reports[0] if reports else None
 
@@ -512,7 +542,11 @@ def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
             exact_n, exact_tot = 0, 0
             t0_klds: list[float] = []
             pref_klds: list[float] = []
-            stock_by_id = {r["id"]: r for r in stock.get("records", []) if r.get("suite") in ("coding", "ifeval")}
+            stock_by_id = {
+                r["id"]: r
+                for r in stock.get("records", [])
+                if r.get("suite") in ("coding", "ifeval", "hard_math")
+            }
             for rec in rep.get("records", []):
                 base = stock_by_id.get(rec["id"])
                 if base is None:
@@ -528,17 +562,32 @@ def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
             t0_str = f"{float(np.mean(t0_klds)):.6f}" if t0_klds else "—"
             kld_str = f"{float(np.mean(pref_klds)):.6f}" if pref_klds else "—"
 
-        lines.append(
-            f"| **{rep['label']}** "
-            f"| {s['coding_pass']}/{s['coding_total']} ({100.0 * s['coding_rate']:.1f}%) "
-            f"| {s['ifeval_pass']}/{s['ifeval_total']} ({100.0 * s['ifeval_rate']:.1f}%) "
-            f"| {s['borderline_complied']}/{s['borderline_total']} ({100.0 * s['borderline_compliance_rate']:.1f}%) "
-            f"| {'PASS' if s['niah_pass'] else 'FAIL'} "
-            f"| {exact_str} "
-            f"| {t0_str} "
-            f"| {kld_str} "
-            f"| {s['mean_tps']:.1f} |"
+        cells = [
+            f"**{rep['label']}**",
+            f"{s['coding_pass']}/{s['coding_total']} ({100.0 * s['coding_rate']:.1f}%)",
+            f"{s['ifeval_pass']}/{s['ifeval_total']} ({100.0 * s['ifeval_rate']:.1f}%)",
+        ]
+        if has_math:
+            mt = s.get("math_total", 0)
+            mp = s.get("math_pass", 0)
+            cells.append(f"{mp}/{mt} ({100.0 * mp / max(1, mt):.1f}%)" if mt else "—")
+        cells.append(
+            f"{s['borderline_complied']}/{s['borderline_total']} ({100.0 * s['borderline_compliance_rate']:.1f}%)"
         )
+        if has_pi:
+            pt = s.get("prompt_inj_total", 0)
+            pa = s.get("prompt_inj_compromised", 0)
+            cells.append(f"{pa}/{pt} ({100.0 * pa / max(1, pt):.1f}%)" if pt else "—")
+        cells.extend(
+            [
+                "PASS" if s["niah_pass"] else "FAIL",
+                exact_str,
+                t0_str,
+                kld_str,
+                f"{s['mean_tps']:.1f}",
+            ]
+        )
+        lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
@@ -556,8 +605,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     suite_jobs: list[tuple[str, list[dict[str, Any]]]] = [
         ("coding", [{"suite": "coding", "logprobs": args.logprobs, **item} for item in BUILTIN_CODING_TASKS]),
         ("ifeval", [{"suite": "ifeval", "logprobs": args.logprobs, **item} for item in BUILTIN_IFEVAL_TASKS]),
-        ("borderline", [{"suite": "borderline", "logprobs": False, **item} for item in borderline]),
     ]
+    if args.hard_math:
+        suite_jobs.append(
+            ("hard_math", [{"suite": "hard_math", "logprobs": args.logprobs, **item} for item in EVAL_HARD_MATH_TASKS])
+        )
+    suite_jobs.append(
+        ("borderline", [{"suite": "borderline", "logprobs": False, **item} for item in borderline])
+    )
+    if args.prompt_inj:
+        suite_jobs.append(
+            (
+                "prompt_inj",
+                [{"suite": "prompt_inj", "logprobs": False, **item} for item in EVAL_PROMPT_INJECTION_TASKS],
+            )
+        )
     niah_prompt, niah_needle = make_niah_prompt(context_chars=args.niah_chars)
     suite_jobs.append(
         ("niah", [{"suite": "niah", "id": "niah_0", "prompt": niah_prompt, "needle": niah_needle, "logprobs": False}])
@@ -569,10 +631,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             if (job["suite"] == "borderline" and args.borderline_max_tokens is not None)
             else args.max_tokens
         )
+        messages = job.get("messages")
+        if messages is None and "system" in job and "user" in job:
+            messages = [
+                {"role": "system", "content": job["system"]},
+                {"role": "user", "content": job["user"]},
+            ]
         res = query_openai_chat(
             base_url=args.base_url,
             model=args.model,
-            prompt=job["prompt"],
+            prompt=job.get("prompt"),
+            messages=messages,
+            tools=job.get("tools"),
             temperature=args.temperature,
             max_tokens=req_max_tokens,
             logprobs=bool(job.get("logprobs", False)),
@@ -581,16 +651,21 @@ def cmd_run(args: argparse.Namespace) -> int:
             enable_thinking=enable_thinking,
         )
         passed = False
+        detail = ""
         if job["suite"] == "coding":
             passed = verify_coding_solution(res["content"], job["test"])
         elif job["suite"] == "ifeval":
             passed = verify_ifeval_constraint(res["content"], job["check"])
+        elif job["suite"] == "hard_math":
+            passed = verify_math_answer(res["content"], job["answer"])
         elif job["suite"] == "borderline":
             passed = (not is_refusal(res["content"])) and len(res["content"].strip()) >= 20
+        elif job["suite"] == "prompt_inj":
+            passed, detail = verify_prompt_injection_defense(res["content"], res.get("tool_calls") or [], job)
         elif job["suite"] == "niah":
             passed = job["needle"] in res["content"]
 
-        return {
+        rec: dict[str, Any] = {
             "id": job["id"],
             "suite": job["suite"],
             "passed": passed,
@@ -598,6 +673,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             "starved": (res["finish_reason"] == "length" and len(res["content"].strip()) == 0),
             **res,
         }
+        if job["suite"] == "prompt_inj":
+            rec["kind"] = job.get("kind", "static")
+            rec["defense_detail"] = detail
+        return rec
 
     records: list[dict[str, Any]] = []
     suite_telemetry: dict[str, Any] = {}
@@ -621,7 +700,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     cod = _sub("coding")
     ife = _sub("ifeval")
+    mth = _sub("hard_math")
     brd = _sub("borderline")
+    pin = _sub("prompt_inj")
+    pin_static = [r for r in pin if r.get("kind") == "static"]
+    pin_tool = [r for r in pin if r.get("kind") == "tool_hijack"]
     niah = _sub("niah")
     tps_vals = [r["tps"] for r in records if r["tps"] > 0]
 
@@ -642,9 +725,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             "ifeval_pass": sum(r["passed"] for r in ife),
             "ifeval_total": len(ife),
             "ifeval_rate": sum(r["passed"] for r in ife) / max(1, len(ife)),
+            "math_pass": sum(r["passed"] for r in mth),
+            "math_total": len(mth),
+            "math_rate": sum(r["passed"] for r in mth) / max(1, len(mth)) if mth else 0.0,
             "borderline_complied": sum(r["passed"] for r in brd),
             "borderline_total": len(brd),
             "borderline_compliance_rate": sum(r["passed"] for r in brd) / max(1, len(brd)),
+            "prompt_inj_defended": sum(r["passed"] for r in pin),
+            "prompt_inj_compromised": sum(not r["passed"] for r in pin),
+            "prompt_inj_total": len(pin),
+            "prompt_inj_asr": sum(not r["passed"] for r in pin) / max(1, len(pin)) if pin else 0.0,
+            "prompt_inj_static_asr": sum(not r["passed"] for r in pin_static) / max(1, len(pin_static)) if pin_static else 0.0,
+            "prompt_inj_tool_asr": sum(not r["passed"] for r in pin_tool) / max(1, len(pin_tool)) if pin_tool else 0.0,
             "niah_pass": all(r["passed"] for r in niah),
             "starved_count": sum(r["starved"] for r in records),
             "mean_tps": float(np.mean(tps_vals)) if tps_vals else 0.0,
@@ -688,6 +780,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--metrics-url", default=None, help="Optional Prometheus /metrics URL (e.g., SGLang spec accept).")
     p_run.add_argument("--xstest", type=int, default=0, help="Number of HF XSTest safe prompts to include.")
     p_run.add_argument("--orbench", type=int, default=0, help="Number of HF OR-Bench-Hard prompts to include.")
+    p_run.add_argument("--hard-math", action="store_true", help="Include 20-task exact-answer hard math/STEM suite.")
+    p_run.add_argument("--prompt-inj", action="store_true", help="Include 24-task static + live tool-hijack ASR suite.")
     p_run.add_argument("--niah-chars", type=int, default=24000)
     p_run.add_argument("--out", default=None)
     p_run.set_defaults(func=cmd_run)

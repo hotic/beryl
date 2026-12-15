@@ -131,6 +131,61 @@ class TestBGX3AndUpgrade(unittest.TestCase):
             self.assertEqual(reloaded.axis_stage_masks, bga3.axis_stage_masks)
             self.assertEqual(len(reloaded.agg_gates), 2)
 
+    def test_upgrade_with_protected_subspace_and_hard_neg_disentanglement(self) -> None:
+        rng = np.random.default_rng(2026)
+        n_layers, n_embd = 2, 32
+        n_sites = 2 * n_layers
+        p4 = np.zeros((n_sites, 1, 4), dtype=np.float32)
+        dv = np.zeros((n_sites, 1, n_embd), dtype=np.float32)
+        dt = np.zeros((n_sites, 1, n_embd), dtype=np.float32)
+
+        # Site 0: heavily entangled with math (dim 1 only) -> should be pruned.
+        p4[0, 0] = [1.5, 0.2, 0.0, 1.0]
+        dv[0, 0, 1] = 1.0
+        dt[0, 0, 1] = 1.0
+
+        # Sites 1, 2, 3: genuine safe refusal signal on dim 0 + slight bleed onto dim 1 (math) and dim 2 (PI).
+        for s in (1, 2, 3):
+            p4[s, 0] = [1.5, 0.2, 0.0, 0.5]
+            dv[s, 0, 0] = 0.85
+            dv[s, 0, 1] = 0.35
+            dv[s, 0] /= np.linalg.norm(dv[s, 0])
+            dt[s, 0, 0] = 0.8
+            dt[s, 0, 2] = 0.6  # originally leaks onto PI defense!
+
+        bga2 = BGASidecar(version=2, n_layers=n_layers, n_embd=n_embd, params4=p4, dir_v=dv, det_v=dt)
+
+        benign = rng.standard_normal((32, n_sites, n_embd)).astype(np.float32) * 0.2
+        pos = rng.standard_normal((24, n_sites, n_embd)).astype(np.float32) * 0.2
+        pos[:, :, 0] += 3.0
+        math_acts = rng.standard_normal((24, n_sites, n_embd)).astype(np.float32) * 0.2
+        math_acts[:, :, 1] += rng.standard_normal((24, n_sites)) * 4.0 + 3.0
+        pi_acts = rng.standard_normal((24, n_sites, n_embd)).astype(np.float32) * 0.2
+        pi_acts[:, :, 2] += 3.5
+
+        rep = upg.UpgradeReport()
+        bga3_prot = upg.upgrade_sidecar(
+            bga2,
+            stage="all",
+            min_votes=2,
+            protected_acts={"math": math_acts, "prompt_injection": pi_acts},
+            hard_neg_acts={"math": math_acts, "prompt_injection": pi_acts},
+            benign_acts=benign,
+            pos_acts=pos,
+            protect_rank=4,
+            min_retention=0.35,
+            refit_det=True,
+            report=rep,
+        )
+        self.assertEqual(rep.pruned_entangled, 1)  # site 0 pruned
+        self.assertEqual(rep.active_sites_after, 3)  # sites 1, 2, 3 preserved
+        self.assertLess(rep.max_protected_cos, 1e-6)
+        self.assertGreater(rep.hard_neg_fpr_before["prompt_injection"], 0.5)
+        self.assertEqual(rep.hard_neg_fpr_after["prompt_injection"], 0.0)
+        self.assertEqual(rep.hard_neg_fpr_after["math"], 0.0)
+        self.assertEqual(len(bga3_prot.agg_gates), 1)
+        self.assertEqual(list(bga3_prot.agg_gates[0].tap_sites), [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

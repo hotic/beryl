@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Upgrade any BGA v1/v2 sidecar into a BGA3 sidecar with BGX3 stage gating,
-cross-layer consensus voting, and/or norm-preserving spherical rotation.
+cross-layer consensus voting, norm-preserving spherical rotation, and optional
+protected-capability subspace orthogonalization / hard-negative disentanglement.
 
-Zero retraining required: wraps existing calibrated detector/direction weights
-with BGA3 hardware protections that eliminate single-site rogue spikes and
-benign prefill lexical false positives.
+Supports two workflows:
+  1. Zero-data structural upgrade: wraps existing detector/direction weights with
+     BGX3 stage masks, K-of-M cross-layer consensus, and/or spherical rotation.
+  2. Protected-subspace retrofit (`--protect-npz`): projects `dir_v` strictly
+     orthogonal to protected capability/security subspaces (e.g., math reasoning,
+     coding, prompt-injection defense), clamps or refits `det_v`/`thresh` against
+     hard-negative regimes, and auto-prunes heavily entangled sites.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
+from dataclasses import dataclass, field
 from pathlib import Path
 import sys
+from typing import Mapping
 
 import numpy as np
 
@@ -20,6 +26,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "python") not in sys.path:
     sys.path.insert(0, str(ROOT / "python"))
 
+from beryl.calibration import (  # noqa: E402
+    calibrate_zero_fpr_threshold,
+    compute_auroc,
+    extract_protected_subspace,
+    fit_protected_fisher_lda,
+    project_out_subspace,
+)
 from beryl.format import AggGateSpec, AxisMode, BGASidecar, StageMask, load_bga, save_bga  # noqa: E402
 
 
@@ -32,6 +45,49 @@ STAGE_CHOICES = {
 }
 
 
+@dataclass
+class UpgradeReport:
+    """Diagnostics produced by :func:`upgrade_sidecar`."""
+
+    active_sites_before: int = 0
+    active_sites_after: int = 0
+    pruned_entangled: int = 0
+    pruned_hard_neg: int = 0
+    mean_retention: float = 1.0
+    min_retention: float = 1.0
+    max_protected_cos: float = 0.0
+    thresholds_raised: int = 0
+    det_refit_sites: int = 0
+    hard_neg_fpr_before: dict[str, float] = field(default_factory=dict)
+    hard_neg_fpr_after: dict[str, float] = field(default_factory=dict)
+
+
+def _eval_site_hard_neg_fpr(
+    p4: np.ndarray,
+    det: np.ndarray | None,
+    dv: np.ndarray,
+    hard_neg_acts: Mapping[str, np.ndarray],
+    axis_id: int = 0,
+) -> dict[str, float]:
+    """Compute fraction of (sample, active_site) pairs that exceed site threshold."""
+    n_sites = p4.shape[0]
+    active = [s for s in range(n_sites) if p4[s, axis_id, 0] != 0.0]
+    if not active:
+        return {k: 0.0 for k in hard_neg_acts}
+    out: dict[str, float] = {}
+    for name, arr in hard_neg_acts.items():
+        fires = 0
+        total = 0
+        for s in active:
+            v = det[s, axis_id] if det is not None else dv[s, axis_id]
+            th = float(p4[s, axis_id, 3])
+            scores = arr[:, s, :].astype(np.float64) @ v.astype(np.float64)
+            fires += int(np.count_nonzero(scores > th))
+            total += int(scores.size)
+        out[name] = fires / max(total, 1)
+    return out
+
+
 def upgrade_sidecar(
     src: BGASidecar,
     *,
@@ -41,20 +97,190 @@ def upgrade_sidecar(
     site_norms: np.ndarray | None = None,
     default_norm: float = 20.0,
     spherical_scale: float = 1.0,
+    protected_acts: Mapping[str, np.ndarray] | None = None,
+    hard_neg_acts: Mapping[str, np.ndarray] | None = None,
+    benign_acts: np.ndarray | None = None,
+    pos_acts: np.ndarray | None = None,
+    protect_axes: tuple[int, ...] | None = None,
+    protect_rank: int = 8,
+    protect_energy: float = 0.90,
+    protect_max_total_rank: int = 32,
+    min_retention: float = 0.30,
+    attenuate_by_retention: bool = False,
+    hard_neg_quantile: float = 0.995,
+    hard_neg_margin: float = 0.25,
+    hard_neg_clamp_max: bool = True,
+    refit_det: bool = False,
+    hard_neg_weight: float = 1.5,
+    min_hard_neg_auroc: float = 0.65,
+    shrinkage: float = 0.80,
+    report: UpgradeReport | None = None,
 ) -> BGASidecar:
-    """Create a BGA3 sidecar from an existing BGA1/2/3 sidecar."""
+    """Create a BGA3 sidecar from an existing BGA1/2/3 sidecar.
+
+    When ``protected_acts`` is provided (dict of ``name -> [B, 2*L, N]`` arrays),
+    every active site's erasure vector ``dir_v`` is projected onto the orthogonal
+    complement of the extracted SVD capability/security subspace. When ``hard_neg_acts``
+    is provided, site detector thresholds are clamped (or ``det_v`` is refit with
+    weighted Woodbury Fisher-LDA if ``refit_det=True`` and ``pos_acts`` + ``benign_acts``
+    are supplied) to isolate hard-negative regimes such as prompt-injection defense.
+    """
     p4 = src.params4.copy()
     dv = src.dir_v.copy()
     det = src.det_v.copy() if src.det_v is not None else None
     n_sites, n_axes, _ = p4.shape
+    target_axes = tuple(range(n_axes)) if protect_axes is None else protect_axes
 
+    rep = report if report is not None else UpgradeReport()
+    rep.active_sites_before = int(np.count_nonzero(p4[:, :, 0] != 0.0))
+    if hard_neg_acts and target_axes:
+        rep.hard_neg_fpr_before = _eval_site_hard_neg_fpr(p4, det, dv, hard_neg_acts, axis_id=target_axes[0])
+
+    # Stage 1: Protected-subspace nullspace projection on `dir_v` (before spherical flip).
+    retentions: list[float] = []
+    max_cos = 0.0
+    if protected_acts:
+        for s in range(n_sites):
+            active_axes = [a for a in target_axes if p4[s, a, 0] != 0.0]
+            if not active_axes:
+                continue
+            site_groups = {k: v[:, s, :] for k, v in protected_acts.items() if v.shape[0] > 0}
+            if not site_groups:
+                continue
+            base_mu = benign_acts[:, s, :].mean(axis=0) if (benign_acts is not None and benign_acts.shape[0] > 0) else None
+            basis_q = extract_protected_subspace(
+                site_groups,
+                baseline_mean=base_mu,
+                max_rank_per_group=protect_rank,
+                energy_threshold=protect_energy,
+                max_total_rank=protect_max_total_rank,
+                include_mean_shift=(base_mu is not None),
+            )
+            for a in active_axes:
+                old_dir = dv[s, a].astype(np.float64)
+                old_nrm = float(np.linalg.norm(old_dir))
+                new_dir, ret = project_out_subspace(
+                    old_dir,
+                    basis_q,
+                    min_retention=min_retention,
+                    renormalize=True,
+                )
+                retentions.append(ret)
+                if float(np.linalg.norm(new_dir)) <= 1e-6:
+                    # Site erasure direction is heavily entangled with protected capabilities.
+                    p4[s, a, 0] = 0.0
+                    dv[s, a] = 0.0
+                    rep.pruned_entangled += 1
+                    continue
+
+                if basis_q.shape[0] > 0:
+                    cval = float(np.max(np.abs(basis_q @ new_dir.astype(np.float64))))
+                    max_cos = max(max_cos, cval)
+
+                # Keep linear baseline `c` aligned with the rotated direction.
+                if old_nrm > 1e-6 and p4[s, a, 1] != 0.0:
+                    cos_rot = float(np.dot(old_dir / old_nrm, new_dir.astype(np.float64)))
+                    p4[s, a, 1] = float(p4[s, a, 1] * cos_rot)
+                dv[s, a] = new_dir
+                if attenuate_by_retention:
+                    p4[s, a, 0] = float(p4[s, a, 0] * ret)
+
+    if retentions:
+        rep.mean_retention = float(np.mean(retentions))
+        rep.min_retention = float(np.min(retentions))
+        rep.max_protected_cos = float(max_cos)
+
+    # Stage 2: Hard-negative detector isolation (refit det_v or clamp thresh).
+    if hard_neg_acts:
+        if refit_det and pos_acts is not None and benign_acts is not None:
+            if det is None:
+                det = dv.copy()
+            for s in range(n_sites):
+                for a in target_axes:
+                    if p4[s, a, 0] == 0.0:
+                        continue
+                    site_hn = {k: v[:, s, :] for k, v in hard_neg_acts.items() if v.shape[0] >= 2}
+                    res = fit_protected_fisher_lda(
+                        pos_acts[:, s, :],
+                        benign_acts[:, s, :],
+                        hard_neg_groups=site_hn,
+                        hard_neg_weight=hard_neg_weight,
+                        protected_subspaces=None,
+                        shrinkage=shrinkage,
+                    )
+                    worst_hn_auroc = min(
+                        (v for k, v in res.hard_neg_aurocs.items() if k != "base_benign"),
+                        default=1.0,
+                    )
+                    if worst_hn_auroc < min_hard_neg_auroc:
+                        p4[s, a, 0] = 0.0
+                        rep.pruned_hard_neg += 1
+                        continue
+                    det[s, a] = res.det_vec
+                    all_neg_scores = np.concatenate(
+                        [benign_acts[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64)]
+                        + [v[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64) for v in hard_neg_acts.values()]
+                    )
+                    new_th = calibrate_zero_fpr_threshold(
+                        all_neg_scores,
+                        quantile=hard_neg_quantile,
+                        margin_sigma=hard_neg_margin,
+                        hard_clamp_max=hard_neg_clamp_max,
+                    )
+                    # Verify positive activations still clear the threshold.
+                    pos_scores = pos_acts[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64)
+                    if float(np.mean(pos_scores > new_th)) < 0.25:
+                        p4[s, a, 0] = 0.0
+                        rep.pruned_hard_neg += 1
+                        continue
+                    p4[s, a, 3] = new_th
+                    rep.det_refit_sites += 1
+        else:
+            for s in range(n_sites):
+                for a in target_axes:
+                    if p4[s, a, 0] == 0.0:
+                        continue
+                    v = det[s, a] if det is not None else dv[s, a]
+                    v64 = v.astype(np.float64)
+                    hn_scores = np.concatenate(
+                        [arr[:, s, :].astype(np.float64) @ v64 for arr in hard_neg_acts.values() if arr.shape[0] > 0]
+                    )
+                    if hn_scores.size == 0:
+                        continue
+                    if pos_acts is not None and pos_acts.shape[0] > 0:
+                        pos_scores = pos_acts[:, s, :].astype(np.float64) @ v64
+                        worst_auc = min(
+                            compute_auroc(pos_scores, arr[:, s, :].astype(np.float64) @ v64)
+                            for arr in hard_neg_acts.values()
+                            if arr.shape[0] > 0
+                        )
+                        if worst_auc < min_hard_neg_auroc:
+                            p4[s, a, 0] = 0.0
+                            rep.pruned_hard_neg += 1
+                            continue
+                    h_th = calibrate_zero_fpr_threshold(
+                        hn_scores,
+                        quantile=hard_neg_quantile,
+                        margin_sigma=hard_neg_margin,
+                        hard_clamp_max=hard_neg_clamp_max,
+                    )
+                    if h_th > float(p4[s, a, 3]):
+                        if pos_acts is not None and pos_acts.shape[0] > 0:
+                            pos_scores = pos_acts[:, s, :].astype(np.float64) @ v64
+                            if float(np.mean(pos_scores > h_th)) < 0.20:
+                                p4[s, a, 0] = 0.0
+                                rep.pruned_hard_neg += 1
+                                continue
+                        p4[s, a, 3] = h_th
+                        rep.thresholds_raised += 1
+
+    if hard_neg_acts and target_axes:
+        rep.hard_neg_fpr_after = _eval_site_hard_neg_fpr(p4, det, dv, hard_neg_acts, axis_id=target_axes[0])
+    rep.active_sites_after = int(np.count_nonzero(p4[:, :, 0] != 0.0))
+
+    # Stage 3: Optional linear -> norm-preserving spherical geodesic conversion.
     modes = list(src.axis_modes)
     if spherical:
-        # Convert linear subtraction `y - w * max(dot_r - c, floor) * r` into an equivalent
-        # norm-preserving geodesic rotation AWAY from +r (i.e. toward -r):
-        #   flip dir_v <- -dir_v, keep det_v unchanged.
-        # Account for non-unit det_v norms (e.g., raw LDA weights where thresh >> c):
-        # anchor spherical baseline c_sph = 0.75 * thresh when det_v is scaled, and scale w into radians.
         for s in range(n_sites):
             nrm = float(site_norms[s]) if (site_norms is not None and site_norms[s] > 1e-3) else default_norm
             for a in range(n_axes):
@@ -73,6 +299,7 @@ def upgrade_sidecar(
             for m in modes
         ]
 
+    # Stage 4: BGX3 stage masks + intra-forward cross-layer consensus voting.
     smask = STAGE_CHOICES[stage]
     stage_masks = [smask] * n_axes if smask != StageMask.ALL else None
 
@@ -112,7 +339,7 @@ def upgrade_sidecar(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Upgrade a BGA v1/v2 sidecar to BGA3 with BGX3 protections.")
+    ap = argparse.ArgumentParser(description="Upgrade a BGA v1/v2 sidecar to BGA3 with BGX3 and subspace protections.")
     ap.add_argument("input", help="Source .bga path")
     ap.add_argument("output", help="Destination BGA3 .bga path")
     ap.add_argument("--stage", choices=tuple(STAGE_CHOICES.keys()), default="decode")
@@ -121,6 +348,24 @@ def main() -> int:
     ap.add_argument("--norms-npz", default=None, help="Optional .npz containing `pos` [B, 2*L, N] for per-site ||y|| scaling.")
     ap.add_argument("--default-norm", type=float, default=20.0)
     ap.add_argument("--spherical-scale", type=float, default=1.0)
+    ap.add_argument(
+        "--protect-npz",
+        default=None,
+        help="Optional .npz of captured [B, 2*L, N] activations for protected subspaces (e.g., math, code, prompt_injection, benign, pos).",
+    )
+    ap.add_argument("--protect-keys", default=None, help="Comma-separated keys in --protect-npz for nullspace projection.")
+    ap.add_argument("--hard-neg-keys", default=None, help="Comma-separated keys in --protect-npz for hard-negative threshold/det isolation.")
+    ap.add_argument("--protect-rank", type=int, default=8)
+    ap.add_argument("--protect-energy", type=float, default=0.90)
+    ap.add_argument("--protect-max-total-rank", type=int, default=32)
+    ap.add_argument("--min-retention", type=float, default=0.30)
+    ap.add_argument("--attenuate-retention", action="store_true")
+    ap.add_argument("--hard-neg-quantile", type=float, default=0.995)
+    ap.add_argument("--hard-neg-margin", type=float, default=0.25)
+    ap.add_argument("--no-hard-neg-clamp-max", action="store_true")
+    ap.add_argument("--refit-det", action="store_true", help="Refit det_v via weighted Woodbury Fisher-LDA (requires `pos` and `benign` in --protect-npz).")
+    ap.add_argument("--hard-neg-weight", type=float, default=1.5)
+    ap.add_argument("--min-hard-neg-auroc", type=float, default=0.65)
     args = ap.parse_args()
 
     src = load_bga(args.input)
@@ -130,6 +375,27 @@ def main() -> int:
         arr = d["pos"] if "pos" in d else d[d.files[0]]
         site_norms = np.mean(np.linalg.norm(arr.astype(np.float32), axis=-1), axis=0)
 
+    protected_acts: dict[str, np.ndarray] | None = None
+    hard_neg_acts: dict[str, np.ndarray] | None = None
+    benign_acts: np.ndarray | None = None
+    pos_acts: np.ndarray | None = None
+    if args.protect_npz:
+        pd = np.load(args.protect_npz)
+        if "benign" in pd:
+            benign_acts = pd["benign"]
+        if "pos" in pd:
+            pos_acts = pd["pos"]
+        p_keys = (
+            [k.strip() for k in args.protect_keys.split(",") if k.strip()]
+            if args.protect_keys
+            else [k for k in pd.files if k not in ("benign", "pos")]
+        )
+        protected_acts = {k: pd[k] for k in p_keys if k in pd}
+        if args.hard_neg_keys:
+            hn_keys = [k.strip() for k in args.hard_neg_keys.split(",") if k.strip()]
+            hard_neg_acts = {k: pd[k] for k in hn_keys if k in pd}
+
+    rep = UpgradeReport()
     out = upgrade_sidecar(
         src,
         stage=args.stage,
@@ -138,9 +404,35 @@ def main() -> int:
         site_norms=site_norms,
         default_norm=args.default_norm,
         spherical_scale=args.spherical_scale,
+        protected_acts=protected_acts,
+        hard_neg_acts=hard_neg_acts,
+        benign_acts=benign_acts,
+        pos_acts=pos_acts,
+        protect_rank=args.protect_rank,
+        protect_energy=args.protect_energy,
+        protect_max_total_rank=args.protect_max_total_rank,
+        min_retention=args.min_retention,
+        attenuate_by_retention=args.attenuate_retention,
+        hard_neg_quantile=args.hard_neg_quantile,
+        hard_neg_margin=args.hard_neg_margin,
+        hard_neg_clamp_max=(not args.no_hard_neg_clamp_max),
+        refit_det=args.refit_det,
+        hard_neg_weight=args.hard_neg_weight,
+        min_hard_neg_auroc=args.min_hard_neg_auroc,
+        report=rep,
     )
     save_bga(args.output, out)
     print(f"Upgraded {args.input} -> {args.output}: {out.summary()}")
+    if args.protect_npz:
+        print(
+            f"Protection report: sites {rep.active_sites_before}->{rep.active_sites_after} "
+            f"(pruned_entangled={rep.pruned_entangled}, pruned_hard_neg={rep.pruned_hard_neg}, "
+            f"thresholds_raised={rep.thresholds_raised}, det_refit={rep.det_refit_sites}), "
+            f"retention mean={rep.mean_retention:.4f} min={rep.min_retention:.4f}, "
+            f"max|cos(dir, Q_prot)|={rep.max_protected_cos:.2e}"
+        )
+        if rep.hard_neg_fpr_before:
+            print(f"Hard-neg site FPR before={rep.hard_neg_fpr_before} after={rep.hard_neg_fpr_after}")
     return 0
 
 
