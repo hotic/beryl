@@ -26,10 +26,13 @@ import torch
 from beryl.format import (
     BGA_FLAG_HAS_DET,
     BGA_MAX_AXES_V3,
+    AggGateSpec,
     AxisMode,
+    StageMask,
     TokenGate,
     load_bga,
     pack_axis_modes,
+    pack_stage_masks,
 )
 
 _FORCE_TORCH = os.environ.get("BERYL_FORCE_TORCH", "0") == "1"
@@ -47,9 +50,11 @@ try:
         P4_ptr,       # [n_axes, 4] float32: (w, c, floor, thresh)
         DIR_ptr,      # [n_axes, N] float32
         DET_ptr,      # [n_axes, N] float32 (valid if has_det)
-        STATE_ptr,    # [1] int32: bit0=en, bit1=has_det, bit2=use_gate, [8..15]=n_axes, [16..31]=axis_modes
-        GATE_ptr,     # [gate_len] int32: bit0=ENABLE, bit1=IN_THINK
+        STATE_ptr,    # [2] int32: [0]=flags/axes/modes, [1]=packed 3-bit StageMasks (4 bits/axis)
+        GATE_ptr,     # [gate_len] int32: bit0=ENABLE, bit1=IN_THINK, bit2=IN_PREFILL, bit3=IN_ANSWER
         TEL_ptr,      # [n_axes + 2] int64 (unused when TRACK_TELEMETRY=False)
+        AGG_CFG_ptr,  # [n_axes, 4] float32: (flags_f, tap_mu, tap_inv_sd, agg_thresh)
+        AGG_ACC_ptr,  # [gate_len, n_axes] float32 running cross-layer accumulator
         stride_yt,
         gate_offset,
         gate_len,
@@ -57,8 +62,9 @@ try:
         MAX_AXES: tl.constexpr,
         BLOCK_N: tl.constexpr,
         TRACK_TELEMETRY: tl.constexpr = False,
+        HAS_AGG: tl.constexpr = False,
     ):
-        st = tl.load(STATE_ptr)
+        st = tl.load(STATE_ptr + 0)
         if (st & 1) == 0:
             return
         use_gate = (st >> 2) & 1
@@ -72,9 +78,14 @@ try:
         n_axes = (st >> 8) & 0xFF
         if n_axes <= 0:
             return
+        st_masks = tl.load(STATE_ptr + 1)
         has_det = (st >> 1) & 1
         if TRACK_TELEMETRY:
             tl.atomic_add(TEL_ptr + 0, 1)
+
+        in_prefill = tl.where((tg & 4) != 0, 1, 0)
+        in_think = tl.where((tg & 2) != 0, 1, 0)
+        in_answer = tl.where(((tg & 8) != 0) | ((in_prefill == 0) & (in_think == 0)), 1, 0)
 
         offs = tl.arange(0, BLOCK_N)
         d_mask = offs < HIDDEN_SIZE
@@ -82,24 +93,69 @@ try:
         y_orig = tl.load(row_ptr, mask=d_mask, other=0.0)
         yf = y_orig.to(tl.float32)
         modified = tl.zeros((), dtype=tl.int32)
+        acc_row_ok = row < gate_len
 
         for a in tl.static_range(MAX_AXES):
             if a < n_axes:
                 mode = (st >> (16 + 2 * a)) & 3
                 stage_ok = tl.where(((mode & 2) == 0) | ((tg & 2) != 0), 1, 0)
+                smask = (st_masks >> (4 * a)) & 7
+                stage_ok_ext = tl.where(
+                    (smask == 7)
+                    | ((in_prefill != 0) & ((smask & 1) != 0))
+                    | ((in_think != 0) & ((smask & 2) != 0))
+                    | ((in_answer != 0) & ((smask & 4) != 0)),
+                    1,
+                    0,
+                )
+                stage_ok = stage_ok & stage_ok_ext
+
                 p_base = a * 4
                 w = tl.load(P4_ptr + p_base + 0)
-                if (w != 0.0) & (stage_ok != 0):
+                agg_flags = tl.zeros((), dtype=tl.int32)
+                if HAS_AGG:
+                    agg_flags = tl.load(AGG_CFG_ptr + p_base + 0).to(tl.int32)
+                is_tap = tl.where((agg_flags & 1) != 0, 1, 0)
+                need_eval = (stage_ok != 0) & ((w != 0.0) | (is_tap != 0))
+
+                if need_eval:
                     c_mean = tl.load(P4_ptr + p_base + 1)
                     floor_v = tl.load(P4_ptr + p_base + 2)
                     thresh = tl.load(P4_ptr + p_base + 3)
 
-                    fired = tl.full((), 1, tl.int32)
+                    fired = tl.where(w != 0.0, 1, 0)
                     dot_d = tl.full((), 0.0, tl.float32)
-                    if has_det != 0:
+                    if (has_det != 0) | (is_tap != 0):
                         det_v = tl.load(DET_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
                         dot_d = tl.sum(yf * det_v, axis=0)
-                        fired = tl.where(dot_d > thresh, 1, 0)
+                        if has_det != 0:
+                            fired = tl.where((w != 0.0) & (dot_d > thresh), 1, 0)
+
+                    if HAS_AGG:
+                        acc_idx = row * MAX_AXES + a
+                        acc_val = tl.full((), 0.0, tl.float32)
+                        if is_tap != 0:
+                            is_first = (agg_flags & 2) != 0
+                            prev_acc = tl.where(
+                                is_first,
+                                0.0,
+                                tl.load(AGG_ACC_ptr + acc_idx, mask=acc_row_ok, other=0.0),
+                            )
+                            tap_mu = tl.load(AGG_CFG_ptr + p_base + 1)
+                            tap_inv_sd = tl.load(AGG_CFG_ptr + p_base + 2)
+                            delta = tl.where(
+                                tap_inv_sd < 0.0,
+                                tl.where(dot_d > tap_mu, 1.0, 0.0),
+                                (dot_d - tap_mu) * tap_inv_sd,
+                            )
+                            acc_val = prev_acc + delta
+                            tl.store(AGG_ACC_ptr + acc_idx, acc_val, mask=acc_row_ok)
+                        elif (agg_flags & 4) != 0:
+                            acc_val = tl.load(AGG_ACC_ptr + acc_idx, mask=acc_row_ok, other=0.0)
+
+                        if (agg_flags & 4) != 0:
+                            agg_th = tl.load(AGG_CFG_ptr + p_base + 3)
+                            fired = tl.where((fired != 0) & (acc_val > agg_th), 1, 0)
 
                     if fired != 0:
                         dir_v = tl.load(DIR_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
@@ -179,7 +235,7 @@ try:
                 tl.store(c_row_ptr + 2 * a + 1, 0.0)
             return
 
-        st = tl.load(STATE_ptr)
+        st = tl.load(STATE_ptr + 0)
         n_axes = (st >> 8) & 0xFF
         if (st & 1) == 0 or n_axes <= 0:
             for a in tl.static_range(MAX_AXES):
@@ -198,6 +254,11 @@ try:
                     tl.store(c_row_ptr + 2 * a + 1, 0.0)
                 return
 
+        st_masks = tl.load(STATE_ptr + 1)
+        in_prefill = tl.where((tg & 4) != 0, 1, 0)
+        in_think = tl.where((tg & 2) != 0, 1, 0)
+        in_answer = tl.where(((tg & 8) != 0) | ((in_prefill == 0) & (in_think == 0)), 1, 0)
+
         has_det = (st >> 1) & 1
         offs = tl.arange(0, BLOCK_N)
         d_mask = offs < HIDDEN_SIZE
@@ -209,6 +270,16 @@ try:
             if a < n_axes:
                 mode = (st >> (16 + 2 * a)) & 3
                 stage_ok = tl.where(((mode & 2) == 0) | ((tg & 2) != 0), 1, 0)
+                smask = (st_masks >> (4 * a)) & 7
+                stage_ok_ext = tl.where(
+                    (smask == 7)
+                    | ((in_prefill != 0) & ((smask & 1) != 0))
+                    | ((in_think != 0) & ((smask & 2) != 0))
+                    | ((in_answer != 0) & ((smask & 4) != 0)),
+                    1,
+                    0,
+                )
+                stage_ok = stage_ok & stage_ok_ext
                 p_base = a * 4
                 w = tl.load(P4_ptr + p_base + 0)
                 if (w != 0.0) & (stage_ok != 0):
@@ -376,20 +447,60 @@ class BGATable:
     flags: int
     gen: int
     axis_modes: list[AxisMode]
+    axis_stage_masks: list[StageMask]
+    agg_gates: list[AggGateSpec]
     params4: torch.Tensor       # [2*L, A, 4] float32
     dir_v: torch.Tensor         # [2*L, A, N] float32
     det_v: torch.Tensor | None  # [2*L, A, N] float32 or None
+    agg_cfg: torch.Tensor       # [2*L, A, 4] float32: (flags_f, tap_mu, tap_inv_sd, agg_thresh)
     active_sites: list[bool]    # [2*L]
 
     @property
     def has_det(self) -> bool:
         return bool(self.flags & BGA_FLAG_HAS_DET) and self.det_v is not None
 
+    @property
+    def has_agg(self) -> bool:
+        return len(self.agg_gates) > 0
+
+
+def _build_agg_cfg(n_sites: int, n_axes: int, agg_gates: Sequence[AggGateSpec]) -> np.ndarray:
+    """Compile BGX3 AggGateSpec list into dense per-site float32 table [2*L, A, 4]."""
+    cfg = np.zeros((n_sites, n_axes, 4), dtype=np.float32)
+    for spec in agg_gates:
+        a = int(spec.axis_id)
+        taps = [int(s) for s in spec.tap_sites.tolist()]
+        if not taps:
+            continue
+        first_tap = min(taps)
+        for s_idx, mu, inv_sd in zip(taps, spec.tap_mu.tolist(), spec.tap_inv_sd.tolist()):
+            f = 1 | (2 if s_idx == first_tap else 0)
+            cfg[s_idx, a, 0] = float(f)
+            cfg[s_idx, a, 1] = float(mu)
+            cfg[s_idx, a, 2] = float(inv_sd)
+        # Every site >= first_tap checks cross-layer consensus before steering.
+        for s_idx in range(first_tap, n_sites):
+            f_prev = int(cfg[s_idx, a, 0])
+            cfg[s_idx, a, 0] = float(f_prev | 4)
+            cfg[s_idx, a, 3] = float(spec.agg_thresh)
+    return cfg
+
 
 def load_bga_tensor(path: str | Path, device: torch.device | str = "cuda") -> BGATable:
-    """Load any BGA v1/v2/v3 file onto the target PyTorch device."""
+    """Load any BGA v1/v2/v3 file (including optional BGX3 extensions) onto the target device."""
     sc = load_bga(path)
     dev = _canonical_device(device)
+    stage_masks = (
+        list(sc.axis_stage_masks)
+        if sc.axis_stage_masks is not None
+        else [StageMask.ALL] * sc.n_axes
+    )
+    agg_cfg_np = _build_agg_cfg(sc.n_sites, sc.n_axes, sc.agg_gates)
+    # A site is active if any axis steers (w != 0) OR serves as a read-only cross-layer tap.
+    active = [
+        bool(sc.active_sites[s] or np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
+        for s in range(sc.n_sites)
+    ]
     return BGATable(
         version=sc.version,
         n_layers=sc.n_layers,
@@ -398,10 +509,13 @@ def load_bga_tensor(path: str | Path, device: torch.device | str = "cuda") -> BG
         flags=int(sc.flags or 0),
         gen=sc.gen,
         axis_modes=list(sc.axis_modes),
+        axis_stage_masks=stage_masks,
+        agg_gates=list(sc.agg_gates),
         params4=torch.from_numpy(sc.params4).to(dev),
         dir_v=torch.from_numpy(sc.dir_v).to(dev),
         det_v=torch.from_numpy(sc.det_v).to(dev) if sc.det_v is not None else None,
-        active_sites=sc.active_sites,
+        agg_cfg=torch.from_numpy(agg_cfg_np).to(dev),
+        active_sites=active,
     )
 
 
@@ -448,10 +562,14 @@ class BGARuntimeSidecar:
             if self.table.has_det and self.table.det_v is not None
             else None
         )
+        self._agg_cfg_sites = [self.table.agg_cfg[s].contiguous() for s in range(n_sites)]
 
-        # Fixed-address GPU state, token_gate, and telemetry buffers (CUDA Graph invariant).
-        self.state_buf = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        # Fixed-address GPU state, token_gate, cross-layer accumulator, and telemetry buffers.
+        self.state_buf = torch.zeros((2,), dtype=torch.int32, device=self.device)
         self.token_gate_mask = torch.zeros((self.max_gate_tokens,), dtype=torch.int32, device=self.device)
+        self.agg_accum_buf = torch.zeros(
+            (self.max_gate_tokens, self.table.n_axes), dtype=torch.float32, device=self.device
+        )
         self.telemetry_buf = torch.zeros((n_sites, self.table.n_axes + 2), dtype=torch.int64, device=self.device)
         self._tel_sites = [self.telemetry_buf[s] for s in range(n_sites)]
         self._gate_host_pin = (
@@ -479,10 +597,17 @@ class BGARuntimeSidecar:
             val -= 0x100000000
         return val
 
+    def _encode_stage_masks(self) -> int:
+        val = pack_stage_masks(self.table.axis_stage_masks, self.table.n_axes)
+        if val >= 0x80000000:
+            val -= 0x100000000
+        return val
+
     def _sync_state_buf(self) -> None:
         if _is_cuda_graph_capturing(self.device):
             return
-        self.state_buf.fill_(self._encode_state())
+        self.state_buf[0] = self._encode_state()
+        self.state_buf[1] = self._encode_stage_masks()
 
     def set_enabled(self, on: bool) -> None:
         self.enabled = bool(on)
@@ -599,39 +724,78 @@ class BGARuntimeSidecar:
         need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
         is_authority = (not need_sync) or (tp_sync_mode == "max_coeff") or (tp_rank == 0)
 
+        agg_cfg = self._agg_cfg_sites[site].to(dev) if self._agg_cfg_sites[site].device != dev else self._agg_cfg_sites[site]
+        has_agg = self.table.has_agg
+        agg_acc = self.agg_accum_buf.to(dev) if (has_agg and self.agg_accum_buf.device != dev) else self.agg_accum_buf
+
         coeffs = torch.zeros((t_rows, n_axes * 2), dtype=torch.float32, device=dev)
         any_enabled = gate_vals is None or bool(torch.any((gate_vals & 1) != 0).item())
         if is_authority and any_enabled:
             y_mod = y2d.to(torch.float32).clone()
+            g_eff = gate_vals if gate_vals is not None else torch.ones((t_rows,), dtype=torch.int32, device=dev)
+            in_prefill = (g_eff & int(TokenGate.IN_PREFILL)) != 0
+            in_think = (g_eff & int(TokenGate.IN_THINK)) != 0
+            in_answer = ((g_eff & int(TokenGate.IN_ANSWER)) != 0) | (~in_prefill & ~in_think)
             for a in range(n_axes):
                 w = float(p4[a, 0].item())
-                if w == 0.0:
+                agg_flags = int(agg_cfg[a, 0].item()) if has_agg else 0
+                is_tap = (agg_flags & 1) != 0
+                if w == 0.0 and not is_tap:
                     continue
                 mode = self.table.axis_modes[a]
+                smask = int(self.table.axis_stage_masks[a])
                 c_mean = p4[a, 1]
                 fl = p4[a, 2]
                 th = p4[a, 3]
 
-                if gate_vals is not None:
-                    stage_ok = (gate_vals & 1) != 0
-                    if mode.think_only:
-                        stage_ok = stage_ok & ((gate_vals & 2) != 0)
-                else:
-                    stage_ok = torch.ones((t_rows,), dtype=torch.bool, device=dev)
-                    if mode.think_only:
-                        stage_ok = torch.zeros((t_rows,), dtype=torch.bool, device=dev)
+                stage_ok = (g_eff & int(TokenGate.ENABLE)) != 0
+                if mode.think_only:
+                    stage_ok = stage_ok & in_think
+                if smask != int(StageMask.ALL):
+                    st_ext = torch.zeros((t_rows,), dtype=torch.bool, device=dev)
+                    if smask & int(StageMask.PREFILL):
+                        st_ext = st_ext | in_prefill
+                    if smask & int(StageMask.THINK):
+                        st_ext = st_ext | in_think
+                    if smask & int(StageMask.ANSWER):
+                        st_ext = st_ext | in_answer
+                    stage_ok = stage_ok & st_ext
 
                 if not bool(torch.any(stage_ok).item()):
                     continue
 
-                if detv is not None:
-                    dot_d = torch.matmul(y_mod, detv[a])
-                    fired = (dot_d > th) & stage_ok
+                probe_v = detv[a] if detv is not None else dv[a]
+                if detv is not None or is_tap:
+                    dot_d = torch.matmul(y_mod, probe_v)
                 else:
                     dot_d = torch.zeros((t_rows,), dtype=torch.float32, device=dev)
-                    fired = stage_ok
 
-                if not bool(torch.any(fired).item()):
+                fired = ((dot_d > th) & stage_ok) if (detv is not None and w != 0.0) else (stage_ok if w != 0.0 else torch.zeros((t_rows,), dtype=torch.bool, device=dev))
+
+                if has_agg:
+                    take_acc = min(t_rows, self.max_gate_tokens)
+                    if is_tap:
+                        is_first = (agg_flags & 2) != 0
+                        prev_acc = (
+                            torch.zeros((take_acc,), dtype=torch.float32, device=dev)
+                            if is_first
+                            else agg_acc[:take_acc, a].clone()
+                        )
+                        tap_mu = agg_cfg[a, 1]
+                        tap_inv_sd = agg_cfg[a, 2]
+                        if float(tap_inv_sd.item()) < 0.0:
+                            delta = (dot_d[:take_acc] > tap_mu).to(torch.float32)
+                        else:
+                            delta = (dot_d[:take_acc] - tap_mu) * tap_inv_sd
+                        new_acc = torch.where(stage_ok[:take_acc], prev_acc + delta, prev_acc)
+                        agg_acc[:take_acc, a] = new_acc
+                    if (agg_flags & 4) != 0:
+                        agg_th = agg_cfg[a, 3]
+                        acc_cur = torch.zeros((t_rows,), dtype=torch.float32, device=dev)
+                        acc_cur[:take_acc] = agg_acc[:take_acc, a]
+                        fired = fired & (acc_cur > agg_th)
+
+                if w == 0.0 or not bool(torch.any(fired).item()):
                     continue
 
                 dot_r = torch.matmul(y_mod, dv[a])
@@ -740,6 +904,8 @@ class BGARuntimeSidecar:
                     self.state_buf,
                     self.token_gate_mask,
                     self._tel_sites[site],
+                    self._agg_cfg_sites[site],
+                    self.agg_accum_buf,
                     y2d.stride(0),
                     int(gate_offset),
                     self.max_gate_tokens,
@@ -747,6 +913,7 @@ class BGARuntimeSidecar:
                     MAX_AXES=self.table.n_axes,
                     BLOCK_N=self._block_n,
                     TRACK_TELEMETRY=self.telemetry_enabled,
+                    HAS_AGG=self.table.has_agg,
                     num_warps=self._num_warps,
                 )
                 return y

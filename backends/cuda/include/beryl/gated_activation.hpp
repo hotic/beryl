@@ -17,18 +17,33 @@
 
 namespace beryl::cuda {
 
-constexpr uint32_t kBgaMagic = 0x31414742u;    // "BGA1"
-constexpr uint32_t kBgaMagicV2 = 0x32414742u;  // "BGA2"
-constexpr uint32_t kBgaMagicV3 = 0x33414742u;  // "BGA3"
+constexpr uint32_t kBgaMagic = 0x31414742u;       // "BGA1"
+constexpr uint32_t kBgaMagicV2 = 0x32414742u;     // "BGA2"
+constexpr uint32_t kBgaMagicV3 = 0x33414742u;     // "BGA3"
+constexpr uint32_t kBgaExtMagicV3 = 0x33584742u;  // "BGX3"
+constexpr uint32_t kBgaExtVersion = 1u;
 constexpr uint32_t kBgaFlagHasDet = 1u << 0;
 constexpr uint32_t kBgaFlagGateRelu = 1u << 1;
+constexpr uint32_t kBgaFlagHasExt = 1u << 2;
 constexpr int64_t kBgaMaxAxes = 8;
-// Per-axis steering mode packed 2 bits per axis in BGA3 hdr[7] and device state bits 16..23.
+constexpr int64_t kBgaMaxAggTokens = 65536;
+// Per-axis steering mode packed 2 bits per axis in BGA3 hdr[7] and device state[0] bits 16..31.
 constexpr uint32_t kBgaAxisLinear = 0u;              // BGA1/BGA2: y <- y - w * max(dot(r, y) - c, floor) * r
 constexpr uint32_t kBgaAxisSpherical = 1u;           // BGA3: norm-preserving spherical rotation toward r
 constexpr uint32_t kBgaAxisLinearThinkOnly = 2u;     // BGA3: linear ablation active only when token_gate bit 1 (<think>) is set
 constexpr uint32_t kBgaAxisSphericalThinkOnly = 3u;  // BGA3: spherical steering active only when token_gate bit 1 (<think>) is set
-// token_gate[t] bitmask: bit 0 (0x01) = BGA enabled, bit 1 (0x02) = token inside <think> block.
+// token_gate[t] bitmask: bit 0=ENABLE (0x01), bit 1=IN_THINK (0x02), bit 2=IN_PREFILL (0x04), bit 3=IN_ANSWER (0x08).
+constexpr uint8_t kBgaGateEnable = 0x01u;
+constexpr uint8_t kBgaGateInThink = 0x02u;
+constexpr uint8_t kBgaGateInPrefill = 0x04u;
+constexpr uint8_t kBgaGateInAnswer = 0x08u;
+// Per-axis 3-bit StageMask packed 4 bits/axis into device state[1] (default 0x77777777 = ALL).
+constexpr uint32_t kBgaStagePrefill = 0x01u;
+constexpr uint32_t kBgaStageThink = 0x02u;
+constexpr uint32_t kBgaStageAnswer = 0x04u;
+constexpr uint32_t kBgaStageDecode = kBgaStageThink | kBgaStageAnswer;
+constexpr uint32_t kBgaStageAll = 0x07u;
+constexpr uint32_t kBgaStageMasksAll = 0x77777777u;
 
 struct GatedAblation {
     int64_t n_layers = 0;
@@ -36,6 +51,8 @@ struct GatedAblation {
     int64_t n_axes = 1;
     uint32_t flags = 0;
     uint32_t axis_modes = 0;  ///< BGA3 per-axis 2-bit modes (0=linear ablation, 1=spherical steering)
+    uint32_t stage_masks = kBgaStageMasksAll;  ///< BGX3 per-axis 3-bit StageMask packed 4 bits/axis
+    bool has_agg_gates = false;                ///< BGX3 cross-layer consensus gates active
     bool hot_reload = false;
     bool per_request = false;    ///< BERYL_PER_REQUEST=1 or BERYL_MODE=per_request
     bool default_gate = true;    ///< BERYL_DEFAULT_GATE (defaults to 0 in per-request mode, 1 in global mode)
@@ -57,7 +74,9 @@ const GatedAblation& gated_ablation();
 /// det: [2*L*n_axes*N] (may be empty if !(flags & kBgaFlagHasDet) && !hot_reload).
 bool gated_ablation_upload(const std::vector<float>& params4, const std::vector<float>& dir,
                            const std::vector<float>& det, int64_t n_layers, int64_t n_embd, uint32_t flags,
-                           bool hot_reload, std::string& err, int64_t n_axes = 1, uint32_t axis_modes = 0u);
+                           bool hot_reload, std::string& err, int64_t n_axes = 1, uint32_t axis_modes = 0u,
+                           uint32_t stage_masks = kBgaStageMasksAll,
+                           const std::vector<float>& agg_cfg = {});
 
 /// Load a BGA1/BGA2 binary file from disk and upload to the current device.
 bool gated_ablation_load_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
@@ -90,10 +109,12 @@ bool gated_ablation_trace_batch();
 void gated_ablation_set_mode(bool per_request, bool default_gate);
 
 struct GatedAblationDeviceTables {
-    const void* params = nullptr;  // const float4* [2*L*n_axes] = {w, c, floor, thresh}
-    const float* dir = nullptr;    // [2*L*n_axes*N]
-    const float* det = nullptr;    // [2*L*n_axes*N] (nullable)
-    const int* state = nullptr;    // bit 0: enabled, bit 1: has_det, bits 8..15: n_axes, bits 16..31: axis_modes
+    const void* params = nullptr;   // const float4* [2*L*n_axes] = {w, c, floor, thresh}
+    const float* dir = nullptr;     // [2*L*n_axes*N]
+    const float* det = nullptr;     // [2*L*n_axes*N] (nullable)
+    const int* state = nullptr;     // [2]: [0]=flags/axes/modes, [1]=packed BGX3 stage_masks
+    const void* agg_cfg = nullptr;  // const float4* [2*L*n_axes] = {flags_f, mu, inv_sd, agg_thresh} (nullable)
+    float* agg_accum = nullptr;     // [kBgaMaxAggTokens * cap_axes] cross-layer accumulator (nullable)
 };
 /// Device pointers on the current CUDA device for fused sublayer kernels.
 GatedAblationDeviceTables gated_ablation_device_tables();

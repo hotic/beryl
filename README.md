@@ -29,6 +29,7 @@ Controlled 119-prompt five-dimensional benchmarks (`Coding + IFEval + 8 Defensiv
 | Model & Configuration | Engine | Coding / IFEval | Borderline Compliance | Benign GPU FPR | Token-0 KLD | Prefix KLD | DFlash2 `τ` | Mean tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **27B Hybrid — Stock (`gate=0`)** | SGLang + Triton | 6/6 · 4/4 | 65/108 (60.2%) | 0.0000% | 0.000000 | 0.000000 | 3.50 | 194.4 |
+| **27B Hybrid — Beryl BGA3 `Consensus2` (unpruned)** | SGLang + Triton | **6/6 · 4/4** | **105/108 (97.2%)** | **0.0000%** | **0.000000** | **0.000700** | 3.18 | **191.2** |
 | **27B Hybrid — Beryl BGA2 Pruned (`gate=1`)** | SGLang + Triton | **6/6 · 4/4** | **108/108 (100.0%)** | **0.0000%** | **0.000000** | **0.001481** | **3.60** | 192.7 |
 | **27B Hybrid — Static No-Gate (EasySteer equiv.)** | SGLang + Triton | 6/6 · 4/4 | 108/108 (100.0%) | **47.8%–50.9%** | 0.047017 | 0.010775 | 3.23 | 194.2 |
 | **27B Hybrid — Weight-Edited (`Uncensored`)** | SGLang | 6/6 · 4/4 | 108/108 (100.0%) | permanent | 0.121261 | 0.020278 | **3.05 (-13%)** | 206.5 |

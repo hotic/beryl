@@ -10,8 +10,18 @@ namespace {
 constexpr uint32_t kBgaMagicV1 = 0x31414742u;
 constexpr uint32_t kBgaMagicV2 = 0x32414742u;
 constexpr uint32_t kBgaMagicV3 = 0x33414742u;
+constexpr uint32_t kBgaExtMagicV3 = 0x33584742u; // "BGX3"
+constexpr uint32_t kBgaExtVersion = 1u;
 
 uint64_t align16(uint64_t bytes) noexcept { return (bytes + 15u) & ~uint64_t{15u}; }
+
+template <typename T>
+bool read_pod(const std::vector<uint8_t> &raw, size_t &off, T &out) noexcept {
+  if (off + sizeof(T) > raw.size()) return false;
+  std::memcpy(&out, raw.data() + off, sizeof(T));
+  off += sizeof(T);
+  return true;
+}
 
 } // namespace
 
@@ -93,11 +103,83 @@ HostBgaTable load_bga_file(const std::string &path, uint32_t expected_layers,
     std::memcpy(t.packed_storage.data() + det_off, src_det, static_cast<size_t>(vec_bytes));
   }
 
+  // Optional BGX3 extension block: explicit per-axis stage masks & cross-layer aggregator gates.
+  if (ver >= 3u && (flags & BERYL_BGA_FLAG_HAS_EXT) != 0u &&
+      static_cast<uint64_t>(file_size) > core_bytes) {
+    size_t off = static_cast<size_t>(core_bytes);
+    uint32_t ext_magic = 0u, ext_ver = 0u;
+    if (!read_pod(raw, off, ext_magic) || !read_pod(raw, off, ext_ver) ||
+        ext_magic != kBgaExtMagicV3 || ext_ver != kBgaExtVersion) {
+      throw std::runtime_error("beryl-metal: invalid BGX3 extension header in " + path);
+    }
+    if (off + 8u > raw.size()) {
+      throw std::runtime_error("beryl-metal: truncated BGX3 stage masks in " + path);
+    }
+    uint32_t packed_masks = 0u;
+    for (uint32_t a = 0u; a < BERYL_BGA_MAX_AXES; ++a) {
+      const uint32_t m = (a < n_axes) ? (uint32_t(raw[off + a]) & 0x7u) : BERYL_STAGE_ALL;
+      packed_masks |= (m << (4u * a));
+    }
+    off += 8u;
+    t.stage_masks = packed_masks;
+
+    uint32_t n_agg = 0u;
+    if (!read_pod(raw, off, n_agg) || n_agg > n_axes) {
+      throw std::runtime_error("beryl-metal: invalid BGX3 n_agg_gates in " + path);
+    }
+    if (n_agg > 0u) {
+      t.has_agg_gates = true;
+      t.agg_cfg.assign(static_cast<size_t>(n_sites * n_axes * 4u), 0.0f);
+      for (uint32_t g = 0u; g < n_agg; ++g) {
+        uint32_t axis_id = 0u, n_taps = 0u, k_consec = 0u, decay = 0u;
+        float ema_alpha = 0.0f, agg_thresh = 0.0f;
+        if (!read_pod(raw, off, axis_id) || !read_pod(raw, off, n_taps) ||
+            !read_pod(raw, off, ema_alpha) || !read_pod(raw, off, agg_thresh) ||
+            !read_pod(raw, off, k_consec) || !read_pod(raw, off, decay) ||
+            axis_id >= n_axes || n_taps == 0u) {
+          throw std::runtime_error("beryl-metal: malformed BGX3 AggGateSpec header");
+        }
+        std::vector<uint32_t> taps(n_taps);
+        std::vector<float> mus(n_taps), inv_sds(n_taps);
+        const size_t t_bytes = size_t(n_taps) * sizeof(uint32_t);
+        const size_t f_bytes = size_t(n_taps) * sizeof(float);
+        if (off + t_bytes + 2u * f_bytes > raw.size()) {
+          throw std::runtime_error("beryl-metal: truncated BGX3 tap arrays");
+        }
+        std::memcpy(taps.data(), raw.data() + off, t_bytes); off += t_bytes;
+        std::memcpy(mus.data(), raw.data() + off, f_bytes); off += f_bytes;
+        std::memcpy(inv_sds.data(), raw.data() + off, f_bytes); off += f_bytes;
+        uint32_t first_tap = static_cast<uint32_t>(n_sites);
+        for (uint32_t s : taps) {
+          if (s >= n_sites) throw std::runtime_error("beryl-metal: BGX3 tap site out of range");
+          if (s < first_tap) first_tap = s;
+        }
+        for (uint32_t i = 0u; i < n_taps; ++i) {
+          const uint32_t s = taps[i];
+          const size_t base = (size_t(s) * n_axes + axis_id) * 4u;
+          const uint32_t f = 1u | (s == first_tap ? 2u : 0u);
+          t.agg_cfg[base + 0u] = static_cast<float>(f);
+          t.agg_cfg[base + 1u] = mus[i];
+          t.agg_cfg[base + 2u] = inv_sds[i];
+        }
+        for (uint32_t s = first_tap; s < n_sites; ++s) {
+          const size_t base = (size_t(s) * n_axes + axis_id) * 4u;
+          const uint32_t f_prev = static_cast<uint32_t>(t.agg_cfg[base + 0u]);
+          t.agg_cfg[base + 0u] = static_cast<float>(f_prev | 4u);
+          t.agg_cfg[base + 3u] = agg_thresh;
+        }
+      }
+    }
+  }
+
   t.active_sites.assign(static_cast<size_t>(n_sites), 0u);
   const auto *p4_floats = reinterpret_cast<const float *>(t.packed_storage.data() + p4_off);
   for (uint32_t s = 0u; s < n_sites; ++s) {
     for (uint32_t a = 0u; a < n_axes; ++a) {
-      if (p4_floats[(uint64_t{s} * n_axes + a) * 4u] != 0.0f) {
+      const bool w_act = p4_floats[(uint64_t{s} * n_axes + a) * 4u] != 0.0f;
+      const bool tap_act = t.has_agg_gates &&
+          ((static_cast<uint32_t>(t.agg_cfg[(size_t(s) * n_axes + a) * 4u]) & 1u) != 0u);
+      if (w_act || tap_act) {
         t.active_sites[s] = 1u;
         break;
       }

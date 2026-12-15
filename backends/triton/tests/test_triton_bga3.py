@@ -198,11 +198,20 @@ class TestSglangHookContract(unittest.TestCase):
             types.SimpleNamespace(cache_salt="__beryl_gate:0__"),
             types.SimpleNamespace(cache_salt="__beryl_gate:1__"),
             types.SimpleNamespace(cache_salt=None),
+            types.SimpleNamespace(cache_salt="__beryl_gate:1__", is_chunked=1),
         ]
-        b_ext = types.SimpleNamespace(reqs=reqs, forward_mode=FakeMode("EXTEND"), extend_lens=[2, 3, 1])
+        g_pre = int(TokenGate.ENABLE | TokenGate.IN_PREFILL)
+        g_dec = int(TokenGate.ENABLE | TokenGate.IN_ANSWER)
+        b_ext = types.SimpleNamespace(reqs=reqs, forward_mode=FakeMode("EXTEND"), extend_lens=[2, 3, 1, 2])
         rg, tg = self.hook_mod.build_token_gates_for_batch(b_ext)
-        self.assertEqual(rg, [0, 1, 0])
-        self.assertEqual(tg, [0, 0, 1, 1, 1, 0])
+        self.assertEqual(rg, [0, 1, 0, 1])
+        # Req 1 (final chunk, len=3): [PREFILL, PREFILL, ANSWER]; Req 3 (middle chunk, len=2): [PREFILL, PREFILL].
+        self.assertEqual(tg, [0, 0, g_pre, g_pre, g_dec, 0, g_pre, g_pre])
+
+        b_dec = types.SimpleNamespace(reqs=reqs[:2], forward_mode=FakeMode("DECODE"))
+        rg_d, tg_d = self.hook_mod.build_token_gates_for_batch(b_dec)
+        self.assertEqual(rg_d, [0, 1])
+        self.assertEqual(tg_d, [0, g_dec])
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for Triton backend tests")
@@ -269,6 +278,88 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             rt.apply_site(y_r0, 2, tp_size=2, tp_rank=0, all_reduce_fn=ar_r0, tp_sync_mode="rank0_coeff")
             rt.apply_site(y_r1, 2, tp_size=2, tp_rank=1, all_reduce_fn=ar_r1, tp_sync_mode="rank0_coeff")
             self.assertTrue(torch.equal(y_r0.view(torch.int32), y_r1.view(torch.int32)))
+
+    def _run_bgx3_stage_and_consensus(self, *, device: str) -> None:
+        from beryl.format import AggGateSpec, BGA_FLAG_HAS_DET, StageMask
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        n_layers, n_embd, n_axes = 2, 128, 2
+        params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
+        dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+        det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+
+        # Axis 0: DECODE_ONLY + 2-of-3 cross-layer vote consensus across sites 0, 1, 2.
+        # Axis 1: PREFILL_ONLY linear (to verify opposite stage mask isolation).
+        for s in (0, 1, 2):
+            dir_v[s, 0, 0] = 1.0
+            det_v[s, 0, 0] = 1.0
+            params4[s, 0] = [1.0, 0.0, 0.0, 0.5]
+        dir_v[0, 1, 1] = 1.0
+        det_v[0, 1, 1] = 1.0
+        params4[0, 1] = [1.0, 0.0, 0.0, 0.5]
+
+        agg = AggGateSpec(
+            axis_id=0,
+            tap_sites=np.array([0, 1, 2], dtype=np.uint32),
+            tap_mu=np.array([0.5, 0.5, 0.5], dtype=np.float32),
+            tap_inv_sd=np.array([-1.0, -1.0, -1.0], dtype=np.float32),  # vote mode
+            ema_alpha=1.0,
+            agg_thresh=1.5,  # require >= 2 sites agreeing!
+            k_consec=1,
+            decay_rate=1,
+        )
+        sc = BGASidecar(
+            version=3,
+            n_layers=n_layers,
+            n_embd=n_embd,
+            flags=BGA_FLAG_HAS_DET,
+            gen=1,
+            axis_modes=[AxisMode.LINEAR, AxisMode.LINEAR],
+            axis_stage_masks=[StageMask.DECODE, StageMask.PREFILL],
+            agg_gates=[agg],
+            params4=params4,
+            dir_v=dir_v,
+            det_v=det_v,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bgx3_test.bga"
+            save_bga(p, sc)
+            rt = BGARuntimeSidecar(p, device=device, per_request_gate=True, telemetry=True)
+            gates = [
+                int(TokenGate.ENABLE | TokenGate.IN_PREFILL),  # row 0: prefill -> axis 0 skipped, axis 1 fires
+                int(TokenGate.ENABLE | TokenGate.IN_ANSWER),   # row 1: rogue single-site spike at site 0 ONLY -> 0 writes!
+                int(TokenGate.ENABLE | TokenGate.IN_ANSWER),   # row 2: genuine multi-site consensus at site 0 & site 1 -> fires at site 1!
+            ]
+            rt.update_token_gate(gates, total_rows=3)
+
+            # Site 0 activations: all 3 rows have high dim-0 (2.0); row 0 also has high dim-1 (2.0).
+            y0 = torch.zeros((3, n_embd), dtype=torch.float32, device=device)
+            y0[:, 0] = 2.0
+            y0[0, 1] = 2.0
+            y0_orig = y0.clone()
+            rt.apply_site(y0, site=0)
+            # Row 0 (PREFILL): dim-0 untouched (0-ULP for axis 0), dim-1 zeroed by axis 1.
+            self.assertEqual(float(y0[0, 0].item()), 2.0)
+            self.assertAlmostEqual(float(y0[0, 1].item()), 0.0, places=5)
+            # Row 1 & Row 2 at site 0: only 1 vote <= 1.5 -> 0-ULP bitwise untouched!
+            self.assertTrue(torch.equal(y0[1].view(torch.int32), y0_orig[1].view(torch.int32)))
+            self.assertTrue(torch.equal(y0[2].view(torch.int32), y0_orig[2].view(torch.int32)))
+
+            # Site 1 activations: row 1 drops back to benign (0.0); row 2 stays high (2.0) -> reaches 2 votes!
+            y1 = torch.zeros((3, n_embd), dtype=torch.float32, device=device)
+            y1[0, 0] = 2.0  # prefill still ignored
+            y1[1, 0] = 0.0  # rogue spike vanished
+            y1[2, 0] = 2.0  # 2nd vote -> consensus reached!
+            y1_orig = y1.clone()
+            rt.apply_site(y1, site=1)
+            self.assertTrue(torch.equal(y1[0].view(torch.int32), y1_orig[0].view(torch.int32)))
+            self.assertTrue(torch.equal(y1[1].view(torch.int32), y1_orig[1].view(torch.int32)))
+            self.assertAlmostEqual(float(y1[2, 0].item()), 0.0, places=5)
+
+    def test_bgx3_stage_mask_and_cross_layer_consensus(self) -> None:
+        self._run_bgx3_stage_and_consensus(device="cpu")
+        if torch.cuda.is_available():
+            self._run_bgx3_stage_and_consensus(device="cuda:0")
 
     def test_cpu_bga3_4_and_8_axes(self) -> None:
         self._run_bga3_suite(n_embd=256, n_axes=4, device="cpu")

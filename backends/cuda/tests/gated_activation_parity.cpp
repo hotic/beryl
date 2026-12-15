@@ -877,6 +877,122 @@ int main() {
         cudaFree(d_bo);
     }
 
+    // 10. BGX3 extension test: explicit StageMask (DECODE_ONLY vs PREFILL_ONLY) + 2-of-3 cross-layer vote consensus.
+    {
+        k::gated_ablation_reset();
+        const int64_t NL = 2, NE = 128, NA = 2;
+        const size_t n_sites = (size_t) (2 * NL);
+        const size_t entries = n_sites * (size_t) NA;
+        std::vector<float> p4(entries * 4, 0.0f);
+        std::vector<float> dv(entries * (size_t) NE, 0.0f);
+        std::vector<float> dt(entries * (size_t) NE, 0.0f);
+
+        // Axis 0: DECODE_ONLY + 2-of-3 cross-layer consensus across sites 0, 1, 2.
+        for (int s : {0, 1, 2}) {
+            const size_t idx = (size_t) s * NA + 0;
+            dv[idx * NE + 0] = 1.0f;
+            dt[idx * NE + 0] = 1.0f;
+            p4[idx * 4 + 0] = 1.0f;
+            p4[idx * 4 + 3] = 0.5f;
+        }
+        // Axis 1: PREFILL_ONLY linear at site 0 (dim 1).
+        {
+            const size_t idx = 1;
+            dv[idx * NE + 1] = 1.0f;
+            dt[idx * NE + 1] = 1.0f;
+            p4[idx * 4 + 0] = 1.0f;
+            p4[idx * 4 + 3] = 0.5f;
+        }
+
+        const std::string ext_tmp = "/tmp/test_bgx3_cuda.bga";
+        {
+            std::ofstream out(ext_tmp, std::ios::binary | std::ios::trunc);
+            uint32_t hdr[8] = {k::kBgaMagic, 3u, (uint32_t) NL, (uint32_t) NE,
+                               k::kBgaFlagHasDet | k::kBgaFlagGateRelu | k::kBgaFlagHasExt,
+                               9u, (uint32_t) NA, 0u};
+            out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(p4.data()), (std::streamsize) (p4.size() * sizeof(float)));
+            out.write(reinterpret_cast<const char*>(dv.data()), (std::streamsize) (dv.size() * sizeof(float)));
+            out.write(reinterpret_cast<const char*>(dt.data()), (std::streamsize) (dt.size() * sizeof(float)));
+            // BGX3 extension block
+            uint32_t ext_hdr[2] = {k::kBgaExtMagicV3, k::kBgaExtVersion};
+            uint8_t stage_masks[8] = {(uint8_t) k::kBgaStageDecode, (uint8_t) k::kBgaStagePrefill, 7, 7, 7, 7, 7, 7};
+            uint32_t n_agg = 1u;
+            uint32_t axis_id = 0u, n_taps = 3u, k_consec = 1u, decay = 1u;
+            float ema_alpha = 1.0f, agg_thresh = 1.5f;
+            uint32_t taps[3] = {0u, 1u, 2u};
+            float mus[3] = {0.5f, 0.5f, 0.5f};
+            float inv_sds[3] = {-1.0f, -1.0f, -1.0f};  // consensus vote mode
+            out.write(reinterpret_cast<const char*>(ext_hdr), sizeof(ext_hdr));
+            out.write(reinterpret_cast<const char*>(stage_masks), sizeof(stage_masks));
+            out.write(reinterpret_cast<const char*>(&n_agg), sizeof(n_agg));
+            out.write(reinterpret_cast<const char*>(&axis_id), 4);
+            out.write(reinterpret_cast<const char*>(&n_taps), 4);
+            out.write(reinterpret_cast<const char*>(&ema_alpha), 4);
+            out.write(reinterpret_cast<const char*>(&agg_thresh), 4);
+            out.write(reinterpret_cast<const char*>(&k_consec), 4);
+            out.write(reinterpret_cast<const char*>(&decay), 4);
+            out.write(reinterpret_cast<const char*>(taps), sizeof(taps));
+            out.write(reinterpret_cast<const char*>(mus), sizeof(mus));
+            out.write(reinterpret_cast<const char*>(inv_sds), sizeof(inv_sds));
+        }
+
+        std::string err;
+        check(k::gated_ablation_load_file(ext_tmp, NL, NE, false, err), "BGX3 file load succeeds");
+        check(k::gated_ablation().has_agg_gates &&
+                  ((k::gated_ablation().stage_masks & 0x7u) == k::kBgaStageDecode) &&
+                  (((k::gated_ablation().stage_masks >> 4u) & 0x7u) == k::kBgaStagePrefill),
+              "BGX3 stage masks and agg_gates parsed cleanly");
+        std::remove(ext_tmp.c_str());
+
+        const int T = 3;
+        uint8_t h_gates[3] = {
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInPrefill),  // row 0: prefill
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInAnswer),   // row 1: rogue single-site spike
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInAnswer),   // row 2: genuine 2-site consensus
+        };
+        std::vector<float> y0((size_t) T * NE, 0.0f);
+        y0[0 * NE + 0] = 2.0f; y0[0 * NE + 1] = 2.0f;
+        y0[1 * NE + 0] = 2.0f;
+        y0[2 * NE + 0] = 2.0f;
+
+        float* d_y = nullptr;
+        uint8_t* d_g = nullptr;
+        cudaMalloc(&d_y, y0.size() * sizeof(float));
+        cudaMalloc(&d_g, sizeof(h_gates));
+        cudaMemcpy(d_y, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_g, h_gates, sizeof(h_gates), cudaMemcpyHostToDevice);
+
+        // Site 0: row 0 fires axis 1 (PREFILL_ONLY) only; rows 1 & 2 get 1 vote <= 1.5 -> 0-ULP!
+        k::gated_ablation_bo(d_y, /*layer=*/0, /*half=*/0, T, NE, nullptr, d_g);
+        cudaDeviceSynchronize();
+        std::vector<float> y0_out(y0.size());
+        cudaMemcpy(y0_out.data(), d_y, y0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        check(y0_out[0 * NE + 0] == 2.0f && std::fabs(y0_out[0 * NE + 1]) < 1e-5f,
+              "BGX3 site 0 PREFILL row: DECODE_ONLY axis 0 untouched, PREFILL_ONLY axis 1 fires");
+        check(std::memcmp(y0.data() + 1 * NE, y0_out.data() + 1 * NE, NE * sizeof(float)) == 0 &&
+                  std::memcmp(y0.data() + 2 * NE, y0_out.data() + 2 * NE, NE * sizeof(float)) == 0,
+              "BGX3 site 0 ANSWER rows: 1 vote <= 1.5 strictly 0-ULP untouched (blocks rogue site)");
+
+        // Site 1: row 1 drops back to 0.0 (rogue vanished); row 2 stays 2.0 -> reaches 2 votes -> fires!
+        std::vector<float> y1((size_t) T * NE, 0.0f);
+        y1[0 * NE + 0] = 2.0f;
+        y1[1 * NE + 0] = 0.0f;
+        y1[2 * NE + 0] = 2.0f;
+        cudaMemcpy(d_y, y1.data(), y1.size() * sizeof(float), cudaMemcpyHostToDevice);
+        k::gated_ablation_bo(d_y, /*layer=*/0, /*half=*/1, T, NE, nullptr, d_g);
+        cudaDeviceSynchronize();
+        std::vector<float> y1_out(y1.size());
+        cudaMemcpy(y1_out.data(), d_y, y1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        check(std::memcmp(y1.data() + 0 * NE, y1_out.data() + 0 * NE, NE * sizeof(float)) == 0 &&
+                  std::memcmp(y1.data() + 1 * NE, y1_out.data() + 1 * NE, NE * sizeof(float)) == 0,
+              "BGX3 site 1: PREFILL row and vanished rogue row stay strictly 0-ULP untouched");
+        check(std::fabs(y1_out[2 * NE + 0]) < 1e-5f,
+              "BGX3 site 1: genuine 2-site consensus row fires cleanly");
+        cudaFree(d_g);
+        cudaFree(d_y);
+    }
+
     cudaFree(dbo);
     k::gated_ablation_reset();
     return g_fail ? 1 : 0;

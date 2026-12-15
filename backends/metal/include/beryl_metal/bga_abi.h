@@ -24,6 +24,16 @@
 // Per-token uint8 gate bitmask.
 #define BERYL_TOKEN_GATE_ENABLE 1u
 #define BERYL_TOKEN_GATE_IN_THINK 2u
+#define BERYL_TOKEN_GATE_IN_PREFILL 4u
+#define BERYL_TOKEN_GATE_IN_ANSWER 8u
+
+// Per-axis 3-bit StageMask (packed 4 bits/axis into BerylBgaParams::stage_masks).
+#define BERYL_STAGE_PREFILL 1u
+#define BERYL_STAGE_THINK 2u
+#define BERYL_STAGE_ANSWER 4u
+#define BERYL_STAGE_DECODE (BERYL_STAGE_THINK | BERYL_STAGE_ANSWER)
+#define BERYL_STAGE_ALL 7u
+#define BERYL_STAGE_MASKS_ALL 0x77777777u
 
 struct BerylBgaParams {
   uint32_t rows;
@@ -33,7 +43,7 @@ struct BerylBgaParams {
   uint32_t flags;
   uint32_t axis_modes;     // 2 bits per axis for up to 8 axes (bits 0..15)
   uint32_t use_token_gate; // 0 = all rows enabled (non-think), 1 = read token_gate buffer
-  uint32_t pad;
+  uint32_t stage_masks;    // 3 bits per axis packed at [4*a .. 4*a+2] (default 0x77777777 = ALL)
 };
 
 #ifndef __METAL_VERSION__

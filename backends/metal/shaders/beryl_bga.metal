@@ -49,6 +49,22 @@ inline bool beryl_spherical_coeffs(float tot_r, float tot_y2, float raw_theta,
   return true;
 }
 
+inline bool beryl_stage_allowed(uint tg, uint mode, uint stage_masks, uint a) {
+  if ((tg & BERYL_TOKEN_GATE_ENABLE) == 0u) return false;
+  if ((mode & 2u) != 0u && (tg & BERYL_TOKEN_GATE_IN_THINK) == 0u) return false;
+  const uint smask = (stage_masks >> (4u * a)) & 7u;
+  if (smask != BERYL_STAGE_ALL) {
+    const bool in_prefill = (tg & BERYL_TOKEN_GATE_IN_PREFILL) != 0u;
+    const bool in_think = (tg & BERYL_TOKEN_GATE_IN_THINK) != 0u;
+    const bool in_answer = ((tg & BERYL_TOKEN_GATE_IN_ANSWER) != 0u) || (!in_prefill && !in_think);
+    const bool ok = (in_prefill && ((smask & BERYL_STAGE_PREFILL) != 0u)) ||
+                    (in_think && ((smask & BERYL_STAGE_THINK) != 0u)) ||
+                    (in_answer && ((smask & BERYL_STAGE_ANSWER) != 0u));
+    if (!ok) return false;
+  }
+  return true;
+}
+
 } // namespace
 
 // Fast register-resident path for hidden == 2048 (256 threads x 2 float4 = 2048 floats).
@@ -89,7 +105,7 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
 
   for (uint a = 0u; a < p.n_axes; ++a) {
     const uint mode = (p.axis_modes >> (2u * a)) & 3u;
-    if ((mode & 2u) != 0u && (tg & BERYL_TOKEN_GATE_IN_THINK) == 0u) continue;
+    if (!beryl_stage_allowed(tg, mode, p.stage_masks, a)) continue;
 
     const uint idx = base_idx + a;
     const float4 ap = params4[idx]; // (w, c, floor, thresh)
@@ -179,7 +195,7 @@ kernel void beryl_bga_apply_generic(device bfloat *branch [[buffer(0)]],
 
   for (uint a = 0u; a < p.n_axes; ++a) {
     const uint mode = (p.axis_modes >> (2u * a)) & 3u;
-    if ((mode & 2u) != 0u && (tg & BERYL_TOKEN_GATE_IN_THINK) == 0u) continue;
+    if (!beryl_stage_allowed(tg, mode, p.stage_masks, a)) continue;
 
     const uint idx = base_idx + a;
     const float4 ap = params4[idx];

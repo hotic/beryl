@@ -280,7 +280,10 @@ def apply_bga_sequence(
                     raise KeyError(f"AggGateSpec for axis {axis_id} requires missing tap site {s_idx}")
                 acts = site_activations[s_idx].astype(np.float32, copy=False)
                 dots = acts @ det_t[s_idx, axis_id]
-                z_scores += (dots - np.float32(mu)) * np.float32(inv_sd)
+                if float(inv_sd) < 0.0:
+                    z_scores += (dots > np.float32(mu)).astype(np.float32)
+                else:
+                    z_scores += (dots - np.float32(mu)) * np.float32(inv_sd)
 
             opens = np.zeros(t_count, dtype=bool)
             for t in range(t_count):

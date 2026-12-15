@@ -50,6 +50,7 @@ class StageMask(IntFlag):
     PREFILL = 0x01
     THINK = 0x02
     ANSWER = 0x04
+    DECODE = THINK | ANSWER
     ALL = PREFILL | THINK | ANSWER
 
 
@@ -120,6 +121,27 @@ def unpack_axis_modes(word: int, n_axes: int) -> list[AxisMode]:
     if not (1 <= n_axes <= BGA_MAX_AXES_V3):
         raise ValueError(f"Invalid n_axes={n_axes}")
     return [AxisMode((word >> (2 * idx)) & 0x3) for idx in range(n_axes)]
+
+
+def pack_stage_masks(masks: Sequence[StageMask | int] | None, n_axes: int) -> int:
+    """Pack up to 8 per-axis 3-bit StageMask codes into one uint32 (4 bits per axis)."""
+    if not (1 <= n_axes <= BGA_MAX_AXES_V3):
+        raise ValueError(f"Invalid n_axes={n_axes}")
+    word = 0
+    for idx in range(BGA_MAX_AXES_V3):
+        if masks is not None and idx < len(masks):
+            val = int(masks[idx]) & 0x7
+        else:
+            val = int(StageMask.ALL)
+        word |= val << (4 * idx)
+    return word
+
+
+def unpack_stage_masks(word: int, n_axes: int) -> list[StageMask]:
+    """Unpack n_axes 3-bit StageMask codes from a packed uint32 word."""
+    if not (1 <= n_axes <= BGA_MAX_AXES_V3):
+        raise ValueError(f"Invalid n_axes={n_axes}")
+    return [StageMask((word >> (4 * idx)) & 0x7) for idx in range(n_axes)]
 
 
 @dataclass

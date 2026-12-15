@@ -30,7 +30,7 @@ from typing import Any, Callable, Sequence
 
 import torch
 
-from beryl.format import BGA_VALID_MAGICS
+from beryl.format import BGA_VALID_MAGICS, TokenGate
 from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
 
 DEFAULT_HEADER_NAME = "x-beryl-gate"
@@ -326,13 +326,35 @@ def parse_cache_salt_gate(cache_salt: Any, *, default_gate: int = 0) -> int:
     return 1 if int(default_gate) == 1 else 0
 
 
+def _is_middle_prefill_chunk(req: Any) -> bool:
+    """Return True if a prefill request still has trailing prompt chunks pending."""
+    if int(getattr(req, "is_chunked", 0) or 0) > 0:
+        return True
+    if int(getattr(req, "inflight_middle_chunks", 0) or 0) > 0:
+        return True
+    ext_end = getattr(req, "extend_end", None)
+    fill_ids = getattr(req, "fill_ids", None)
+    if ext_end is not None and fill_ids is not None and int(ext_end) < len(fill_ids):
+        return True
+    return False
+
+
 def build_token_gates_for_batch(
     batch: Any,
     *,
     total_tokens: int | None = None,
     default_gate: int = 0,
+    encode_stage_bits: bool = True,
 ) -> tuple[list[int], list[int]]:
-    """Expand `ScheduleBatch` into `(req_gates, token_gates)` across DECODE/EXTEND/TARGET_VERIFY."""
+    """Expand `ScheduleBatch` into `(req_gates, token_gates)` across DECODE/EXTEND/TARGET_VERIFY.
+
+    When ``encode_stage_bits=True`` (BGA3 stage-aware mode):
+    - Disabled requests receive ``0`` (``TokenGate.BYPASS``).
+    - Decode and speculative target-verify tokens receive ``ENABLE | IN_ANSWER`` (``0x09``).
+    - Prefill (extend) prompt context tokens receive ``ENABLE | IN_PREFILL`` (``0x05``), while
+      the final decision token of the last prompt chunk (emitting the first generated token)
+      receives ``ENABLE | IN_ANSWER`` (``0x09``).
+    """
     reqs = getattr(batch, "reqs", None) or []
     req_gates = [parse_cache_salt_gate(getattr(r, "cache_salt", None), default_gate=default_gate) for r in reqs]
     if not req_gates:
@@ -348,6 +370,9 @@ def build_token_gates_for_batch(
         fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
     )
 
+    g_decode = int(TokenGate.ENABLE | TokenGate.IN_ANSWER) if encode_stage_bits else int(TokenGate.ENABLE)
+    g_prefill = int(TokenGate.ENABLE | TokenGate.IN_PREFILL) if encode_stage_bits else int(TokenGate.ENABLE)
+
     if is_target_verify:
         spec_info = getattr(batch, "spec_info", None)
         draft_num = getattr(spec_info, "draft_token_num", None) if spec_info is not None else None
@@ -357,25 +382,38 @@ def build_token_gates_for_batch(
         k = max(1, int(draft_num or 1))
         token_gates: list[int] = []
         for g in req_gates:
-            token_gates.extend([g] * k)
+            token_gates.extend([g_decode if g else 0] * k)
         return req_gates, token_gates
 
     if is_decode:
-        return req_gates, list(req_gates)
+        return req_gates, [g_decode if g else 0 for g in req_gates]
 
     extend_lens = getattr(batch, "extend_lens", None)
     if extend_lens is not None and len(extend_lens) == len(req_gates):
         token_gates = []
-        for g, ln in zip(req_gates, extend_lens):
+        for r, g, ln in zip(reqs, req_gates, extend_lens):
             n = int(ln.item()) if isinstance(ln, torch.Tensor) else int(ln)
-            if n > 0:
-                token_gates.extend([g] * n)
+            if n <= 0:
+                continue
+            if not g:
+                token_gates.extend([0] * n)
+            elif not encode_stage_bits or _is_middle_prefill_chunk(r):
+                token_gates.extend([g_prefill] * n)
+            else:
+                if n > 1:
+                    token_gates.extend([g_prefill] * (n - 1))
+                token_gates.append(g_decode)
         return req_gates, token_gates
 
     if total_tokens is not None and len(req_gates) == 1:
-        return req_gates, [req_gates[0]] * int(total_tokens)
+        n = int(total_tokens)
+        if not req_gates[0]:
+            return req_gates, [0] * n
+        if not encode_stage_bits or _is_middle_prefill_chunk(reqs[0]):
+            return req_gates, [g_prefill] * n
+        return req_gates, ([g_prefill] * max(0, n - 1)) + ([g_decode] if n > 0 else [])
 
-    return req_gates, list(req_gates)
+    return req_gates, [g_decode if g else 0 for g in req_gates]
 
 
 class BerylAsgiMiddleware:
@@ -464,6 +502,12 @@ def get_or_create_sidecar(
             default_gate=def_gate,
             telemetry=(bool(env_telemetry_sock()) or None),
         )
+        # If any BGA3 axis uses an explicit stage mask (e.g., DECODE_ONLY), enable token_gate
+        # plumbing automatically even in global mode so prefill vs. decode stage bits apply.
+        from beryl.format import StageMask
+
+        if any(m != StageMask.ALL for m in sc.table.axis_stage_masks) and not sc.per_request_gate:
+            sc.set_per_request(True)
         _STATE["sidecars"][key] = sc
         _start_telemetry_server_once()
         n_act = sum(1 for x in sc.table.active_sites if x)
@@ -550,11 +594,12 @@ def _patch_forward_batch_info(mod: Any) -> None:
     @classmethod
     def _wrapped_init_new(c, batch, model_runner, *args, **kwargs):
         fb = orig_init_new(c, batch, model_runner, *args, **kwargs)
-        if env_per_request() and not getattr(model_runner, "is_draft_worker", False):
+        if env_bga_path() and not getattr(model_runner, "is_draft_worker", False):
             in_ids = getattr(fb, "input_ids", None)
             total_tok = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else None
+            def_g = 0 if env_per_request() else env_default_gate()
             req_gates, tok_gates = build_token_gates_for_batch(
-                batch, total_tokens=total_tok, default_gate=0
+                batch, total_tokens=total_tok, default_gate=def_g
             )
             fb._beryl_req_gates = req_gates
             fb._beryl_token_gates = tok_gates
@@ -579,7 +624,7 @@ def _patch_model_runner(mod: Any) -> None:
         prev_fb = _STATE["active_fb"]
         _STATE["active_fb"] = forward_batch
         try:
-            if env_per_request():
+            if env_bga_path():
                 in_ids = getattr(forward_batch, "input_ids", None)
                 dev = (
                     in_ids.device
@@ -587,9 +632,9 @@ def _patch_model_runner(mod: Any) -> None:
                     else torch.device(getattr(self, "device", "cuda"))
                 )
                 sc = _STATE["sidecars"].get(str(dev))
-                if sc is None and env_bga_path():
+                if sc is None:
                     sc = get_or_create_sidecar(dev)
-                if sc is not None:
+                if sc is not None and sc.per_request_gate:
                     tok_gates = getattr(forward_batch, "_beryl_token_gates", None) or []
                     n_rows = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else len(tok_gates)
                     bs = int(getattr(forward_batch, "batch_size", 0) or 0)

@@ -67,8 +67,11 @@ When `version >= 3` and `(flags & BGA_FLAG_HAS_EXT) != 0`, a tagged extension bl
 - `n_agg_gates` (`uint32`): number of cross-layer multi-site / EMA gate definitions (`0 <= n_agg_gates <= A`).
 - For each aggregator gate:
   - `axis_id` (`uint32`), `n_tap_sites` (`uint32`), `ema_alpha` (`float32`), `agg_thresh` (`float32`), `k_consec` (`uint32`), `decay_rate` (`uint32`).
-  - `tap_sites` (`uint32[n_tap_sites]`): upstream sites whose detector projections contribute to the aggregated z-score.
-  - `tap_mu` (`float32[n_tap_sites]`), `tap_inv_sd` (`float32[n_tap_sites]`): normalization parameters so $\sum_i ( \langle y_{s_i}, d_{s_i, a} \rangle - \mu_i ) \cdot \text{inv\_sd}_i$ yields the mean z-score.
+  - `tap_sites` (`uint32[n_tap_sites]`): upstream sites whose detector projections contribute to the aggregated consensus score.
+  - `tap_mu` (`float32[n_tap_sites]`), `tap_inv_sd` (`float32[n_tap_sites]`): per-tap accumulation rule:
+    - When `tap_inv_sd[i] > 0`: accumulates normalized z-score $(\langle y_{s_i}, d_{s_i, a} \rangle - \mu_i) \cdot \text{inv\_sd}_i$.
+    - When `tap_inv_sd[i] < 0`: **consensus vote mode**, accumulating $+1.0$ iff $\langle y_{s_i}, d_{s_i, a} \rangle > \mu_i$ (allowing clean $K$-of-$M$ cross-layer voting where `agg_thresh = K - 0.5`).
+  - When `ema_alpha == 1.0` and `k_consec == 1`, the gate operates as a **stateless intra-forward cross-layer consensus gate** (resets automatically at the first tap site for each token row, requiring zero cross-request state and preserving exact compatibility with speculative verification and CUDA Graphs).
 
 Because the extension block is strictly appended after `det_v`, legacy v3 parsers that do not inspect `BGA_FLAG_HAS_EXT` read identical core tensor offsets.
 

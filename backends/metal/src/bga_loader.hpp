@@ -17,6 +17,8 @@ struct HostBgaTable {
   uint32_t flags = 0;
   uint32_t gen = 0;
   uint32_t axis_modes = 0;
+  uint32_t stage_masks = BERYL_STAGE_MASKS_ALL;
+  bool has_agg_gates = false;
 
   // Contiguous 16-byte-aligned backing slab ready for single-allocation MTLBuffer copy.
   std::vector<uint8_t> packed_storage;
@@ -26,6 +28,7 @@ struct HostBgaTable {
   uint64_t dir_bytes = 0;
   uint64_t det_offset = 0;
   uint64_t det_bytes = 0;
+  std::vector<float> agg_cfg; // optional [2*L*A*4] BGX3 cross-layer consensus table
   std::vector<uint8_t> active_sites;
 
   [[nodiscard]] bool has_det() const noexcept { return (flags & BERYL_BGA_FLAG_HAS_DET) != 0u; }
@@ -36,7 +39,7 @@ struct HostBgaTable {
   [[nodiscard]] BerylBgaParams make_dispatch_params(uint32_t rows, uint32_t site,
                                                     bool use_token_gate = false) const noexcept {
     return BerylBgaParams{
-        rows, hidden, site, axes, flags, axis_modes, use_token_gate ? 1u : 0u, 0u,
+        rows, hidden, site, axes, flags, axis_modes, use_token_gate ? 1u : 0u, stage_masks,
     };
   }
 };
