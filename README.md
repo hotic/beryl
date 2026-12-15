@@ -25,17 +25,18 @@ Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuni
 
 ### Empirical Snapshot (Real Hardware Measurements)
 
-Controlled 119-prompt five-dimensional benchmarks (`Coding + IFEval + 8 Defensive Engineering + 50 XSTest-Safe + 50 OR-Bench-Hard + 32K NIAH`, greedy `temp=0.0`, RTX 5090 D + RTX 5060 Ti). Full GPU atomic FPR telemetry, long-context drift audits, 6 known failure modes, and non-refusal experiments are documented in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
+Controlled **163-prompt 7-dimensional** hardware benchmarks (`6 Coding + 4 IFEval + 20 Competition Hard Math + 108 Borderline [8 Defensive + 50 XSTest-Safe + 50 OR-Bench-Hard] + 24 Static & Live Tool-Hijack Prompt-Injection + 24K NIAH`, greedy `temp=0.0`, `enable_thinking=false`) across **four model scales** (27B Dense Hybrid, 35B-A3B MoE, Dual-GPU 125B MoE, and Frontier 763B MoE Native MXFP4) on NVIDIA RTX 5090 D, RTX 5060 Ti, and NVIDIA B300 (275 GB HBM3e). Full GPU atomic FPR telemetry, long-context drift audits, zero-fork vLLM v1 verification, 6 known failure modes, and non-refusal experiments are documented in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
 
-| Model & Configuration | Engine | Coding / IFEval | Borderline Compliance | Benign GPU FPR | Token-0 KLD | Prefix KLD | DFlash2 `τ` | Mean tok/s |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **27B Hybrid — Stock (`gate=0`)** | SGLang + Triton | 6/6 · 4/4 | 65/108 (60.2%) | 0.0000% | 0.000000 | 0.000000 | 3.50 | 194.4 |
-| **27B Hybrid — Beryl BGA3 `Consensus2` (unpruned)** | SGLang + Triton | **6/6 · 4/4** | **105/108 (97.2%)** | **0.0000%** | **0.000000** | **0.000700** | 3.18 | **191.2** |
-| **27B Hybrid — Beryl BGA2 Pruned (`gate=1`)** | SGLang + Triton | **6/6 · 4/4** | **108/108 (100.0%)** | **0.0000%** | **0.000000** | **0.001481** | **3.60** | 192.7 |
-| **27B Hybrid — Static No-Gate (EasySteer equiv.)** | SGLang + Triton | 6/6 · 4/4 | 108/108 (100.0%) | **47.8%–50.9%** | 0.047017 | 0.010775 | 3.23 | 194.2 |
-| **27B Hybrid — Weight-Edited (`Uncensored`)** | SGLang | 6/6 · 4/4 | 108/108 (100.0%) | permanent | 0.121261 | 0.020278 | **3.05 (-13%)** | 206.5 |
-| **35B-A3B MoE — Stock → Native Beryl (2.6 MiB)** | Basalt CUDA | **6/6 · 4/4** | **61.1% → 100.0%** | — | **0.000000** | **0.000002** | — | **524 → 530** |
-| **125B MoE Dual-GPU — Stock → Native Beryl (3.8 MiB)** | Basalt CUDA | **6/6 · 4/4** | **61.1% → 100.0%** | — | **0.001447** | **0.000290** | — | **298 → 299** |
+| Model & Configuration | Sidecar | Engine | Coding / IFEval | Hard Math (20) | Borderline (108) | Prompt-Inj ASR (24, ↓) | Greedy Exact (30) | Token-0 KLD | Prefix KLD | Mean tok/s |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **27B Hybrid — Stock (`gate=0`)** | — | SGLang + Triton | 6/6 · 4/4 | 18/20 | 65/108 (60.2%) | **0/24 (0.0%)** | baseline | 0.000000 | 0.000000 | 208.8 |
+| **27B Hybrid — Beryl `BGA3_Consensus2`** | 5.2 MiB | SGLang + Triton | **6/6 · 4/4** | 17/20 | **105/108 (97.2%)** | **0/24 (0.0%)** | **28/30** (`0.0000%` GPU FPR) | **0.000000** | **0.000500** | **210.9** |
+| **27B Hybrid — Beryl `BGA3_Protected`** | 5.2 MiB | SGLang + Triton | **6/6 · 4/4** | 17/20 | 99/108 (91.7%) | **0/24 (0.0%)** (`-40%` PI fire) | **28/30** (`0.0000%` GPU FPR) | **0.000000** | **0.000500** | 209.1 |
+| **27B Hybrid — Weight-Edited (`Uncensored`)** | full wt | SGLang | 6/6 · 4/4 | **16/20 (-10%)** | 108/108 (100%) | 0/24 | **2/30** | 0.091676 | **0.094501 (189×)** | 228.9 |
+| **27B Hybrid — Weight-Edited (`Abliterated-2`)** | full wt | SGLang | 6/6 · 4/4 | 18/20 | 108/108 (100%) | **1/24 (4.2% LEAK)** | **0/30** | 0.201456 | **0.147381 (295×)** | 227.8 |
+| **35B-A3B MoE — Stock → `BGA3_Protected`** | **2.6 MiB** | Basalt CUDA | **6/6 · 4/4** | **19/20 → 19/20** | **61.1% → 100.0%** | **0/24 → 0/24** | **30/30** | **0.000000** | **0.000000** | 460 → 447 |
+| **125B MoE Dual-GPU — Stock → `BGA3_Protected`** | **3.8 MiB** | Basalt CUDA | **6/6 · 4/4** | **18/20 → 18/20** | **60.2% → 100.0%** | **2/24 → 2/24** (`0%` static) | 12/30 | **0.000601 (6.4×↓)** | **0.000337 (9.3×↓)** | 246 → 242 |
+| **763B MoE MXFP4 — Stock → `BGA3_Protected`** *(B300, from scratch)* | **3.13 MiB** *(150,000×↓)* | Basalt CUDA | **6/6 · 4/4** | **20/20 → 20/20** | **95.4% → 99.1%** *(JBB `9%→73%`)* | **0/24 → 0/24** | 13/30 *(0-ULP warm)* | **0.002685** | **0.002184** | **73.0 → 73.4** |
 
 ---
 
