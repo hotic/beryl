@@ -20,6 +20,7 @@ add_library(beryl_cuda STATIC
 target_include_directories(beryl_cuda PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+set_target_properties(beryl_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(beryl_cuda PUBLIC CUDA::cudart)
 
 target_compile_options(beryl_cuda PRIVATE
