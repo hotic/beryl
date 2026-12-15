@@ -1,18 +1,25 @@
 # Apple Silicon Metal 4 Backend
 
-Native Metal Shading Language (MSL) kernels and C++20 host loader for BGA v1 / v2 / v3 on Apple Silicon unified memory:
+Native Metal Shading Language (MSL) kernels and C++20 host loader for BGA v1 / v2 / v3 (`BGX3`) on Apple Silicon unified memory:
 
 ## Contents
 
-- [`include/beryl_metal/bga_abi.h`](include/beryl_metal/bga_abi.h) — Shared 32-byte C++/Metal parameter ABI supporting up to 8 axes, per-axis 2-bit BGA3 mode codes, and per-token gate bitmasks.
+- [`include/beryl_metal/bga_abi.h`](include/beryl_metal/bga_abi.h) — Shared 32-byte C++/Metal parameter ABI supporting up to 8 axes, per-axis 2-bit BGA3 mode codes, `BGX3` explicit `StageMask`, cross-layer consensus flags, and per-token gate bitmasks.
 - [`shaders/beryl_bga.metal`](shaders/beryl_bga.metal) — SIMD-group (`simd_sum`) kernels:
-  - `beryl_bga_apply_2048`: Register-resident fast path (256 threads × 2 `float4` = 2048 hidden dims) with strict **0-ULP zero-write bypass** on benign and gated-off tokens.
-  - `beryl_bga_apply_generic`: Arbitrary hidden dimension fallback (`2560`, `3072`, `4096`, `5120`, `7168`).
-  - Both support linear projection removal (`BGA1`/`BGA2`), norm-preserving spherical geodesic rotation (`BGA3`), and `ThinkOnly` stage gating.
-- [`src/bga_loader.hpp`](src/bga_loader.hpp) / [`src/bga_loader.cpp`](src/bga_loader.cpp) — Engine-agnostic loader producing a single 16-byte-aligned `packed_storage` slab for zero-copy `MTLResourceStorageModeShared` buffer upload.
+  - `beryl_bga_apply_2048`: Register-resident BF16 fast path (256 threads × 2 `float4` = 2048 hidden dims) with strict **0-ULP zero-write bypass** on benign, gated-off, or consensus-vetoed tokens.
+  - `beryl_bga_apply_generic`: Arbitrary hidden dimension BF16 path (`2560`, `3072`, `4096`, `5120`, `7168`).
+  - `beryl_bga_apply_f16_generic`: Arbitrary hidden dimension FP16 path (MLX / Apple Silicon half activations).
+  - `beryl_bga_apply_f32_generic`: Arbitrary hidden dimension FP32 path (`llama.cpp` Metal intermediate activations & FP32 parity).
+  - All four kernels support linear projection removal (`BGA1`/`BGA2`), norm-preserving spherical geodesic rotation (`BGA3`), `BGX3` explicit `StageMask`, and `BGX3` cross-layer consensus voting/z-score aggregation.
+- [`src/bga_loader.hpp`](src/bga_loader.hpp) / [`src/bga_loader.cpp`](src/bga_loader.cpp) — Engine-agnostic loader producing a single 16-byte-aligned `packed_storage` slab (including `agg_cfg`) for zero-copy `MTLResourceStorageModeShared` buffer upload.
+- [`tests/metal_bga3_parity.mm`](tests/metal_bga3_parity.mm) — Native macOS Metal GPU parity & 0-ULP `-0.0` canary verification suite.
 
-## Engine Integration Sketch (e.g., Splash / MLX-Metal)
+## Build & Run GPU Parity Tests (macOS)
 
-1. Load the `.bga` file once at model initialization via `beryl::metal::load_bga_file(path, n_layers, n_embd)`.
-2. Copy `table.packed_storage` into a single `Shared` `MTLBuffer` and bind views at `params4_offset`, `dir_offset`, `det_offset`.
-3. Immediately after each attention/SSM sublayer (`site = 2 * layer`) and FFN/MoE sublayer (`site = 2 * layer + 1`), if `table.site_active(site)`, dispatch `beryl_bga_apply_2048` (or `beryl_bga_apply_generic`) with grid `(rows, 1, 1)` and threadgroup `(256, 1, 1)`.
+```bash
+xcrun clang++ -std=c++20 -O2 \
+  -Ibackends/metal/include -Ibackends/metal/src \
+  backends/metal/src/bga_loader.cpp backends/metal/tests/metal_bga3_parity.mm \
+  -framework Metal -framework Foundation -o /tmp/metal_bga3_parity
+/tmp/metal_bga3_parity
+```

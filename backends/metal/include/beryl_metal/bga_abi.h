@@ -35,6 +35,15 @@
 #define BERYL_STAGE_ALL 7u
 #define BERYL_STAGE_MASKS_ALL 0x77777777u
 
+// BGX3 cross-layer aggregator per-(site, axis) flags stored in agg_cfg[idx].x.
+#define BERYL_BGA_AGG_IS_TAP (1u << 0)
+#define BERYL_BGA_AGG_IS_FIRST (1u << 1)
+#define BERYL_BGA_AGG_REQ_CONS (1u << 2)
+
+// Runtime dispatch control bitmask stored in BerylBgaParams::use_token_gate (ABI-compatible).
+#define BERYL_BGA_CTRL_TOKEN_GATE (1u << 0)
+#define BERYL_BGA_CTRL_AGG_GATES (1u << 1)
+
 struct BerylBgaParams {
   uint32_t rows;
   uint32_t hidden;
@@ -42,7 +51,7 @@ struct BerylBgaParams {
   uint32_t n_axes;
   uint32_t flags;
   uint32_t axis_modes;     // 2 bits per axis for up to 8 axes (bits 0..15)
-  uint32_t use_token_gate; // 0 = all rows enabled (non-think), 1 = read token_gate buffer
+  uint32_t use_token_gate; // bit 0: read token_gate buffer; bit 1: enable BGX3 agg_cfg/agg_accum
   uint32_t stage_masks;    // 3 bits per axis packed at [4*a .. 4*a+2] (default 0x77777777 = ALL)
 };
 

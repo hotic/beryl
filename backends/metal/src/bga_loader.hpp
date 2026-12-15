@@ -28,6 +28,8 @@ struct HostBgaTable {
   uint64_t dir_bytes = 0;
   uint64_t det_offset = 0;
   uint64_t det_bytes = 0;
+  uint64_t agg_cfg_offset = 0;
+  uint64_t agg_cfg_bytes = 0;
   std::vector<float> agg_cfg; // optional [2*L*A*4] BGX3 cross-layer consensus table
   std::vector<uint8_t> active_sites;
 
@@ -38,8 +40,10 @@ struct HostBgaTable {
 
   [[nodiscard]] BerylBgaParams make_dispatch_params(uint32_t rows, uint32_t site,
                                                     bool use_token_gate = false) const noexcept {
+    uint32_t ctrl = use_token_gate ? BERYL_BGA_CTRL_TOKEN_GATE : 0u;
+    if (has_agg_gates) ctrl |= BERYL_BGA_CTRL_AGG_GATES;
     return BerylBgaParams{
-        rows, hidden, site, axes, flags, axis_modes, use_token_gate ? 1u : 0u, stage_masks,
+        rows, hidden, site, axes, flags, axis_modes, ctrl, stage_masks,
     };
   }
 };

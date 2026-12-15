@@ -169,6 +169,13 @@ HostBgaTable load_bga_file(const std::string &path, uint32_t expected_layers,
           t.agg_cfg[base + 3u] = agg_thresh;
         }
       }
+      // Append agg_cfg to packed_storage so single-MTLBuffer callers can bind it zero-copy.
+      const uint64_t agg_off = align16(t.packed_storage.size());
+      const uint64_t agg_bytes = t.agg_cfg.size() * sizeof(float);
+      t.packed_storage.resize(static_cast<size_t>(align16(agg_off + agg_bytes)), 0u);
+      std::memcpy(t.packed_storage.data() + agg_off, t.agg_cfg.data(), static_cast<size_t>(agg_bytes));
+      t.agg_cfg_offset = agg_off;
+      t.agg_cfg_bytes = agg_bytes;
     }
   }
 

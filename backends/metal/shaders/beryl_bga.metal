@@ -65,9 +65,132 @@ inline bool beryl_stage_allowed(uint tg, uint mode, uint stage_masks, uint a) {
   return true;
 }
 
+// Single-thread (tid == 0) BGX3 cross-layer consensus update + firing decision,
+// broadcast to the whole threadgroup via tg_fire.
+inline bool beryl_eval_agg(bool use_agg, device const float4 *agg_cfg, device float *agg_accum,
+                           uint idx, uint a, uint n_axes, uint row, float tot_d, bool has_det,
+                           float thresh, float w, uint tid, threadgroup uint &tg_fire) {
+  if (tid == 0u) {
+    uint fire = 1u;
+    if (use_agg) {
+      const float4 ac = agg_cfg[idx];
+      const uint af = uint(ac.x);
+      const bool is_tap = (af & BERYL_BGA_AGG_IS_TAP) != 0u;
+      const bool req_cons = (af & BERYL_BGA_AGG_REQ_CONS) != 0u;
+      const ulong acc_i = ulong(row) * ulong(n_axes) + ulong(a);
+      float acc = 0.0f;
+      if (is_tap) {
+        const bool is_first = (af & BERYL_BGA_AGG_IS_FIRST) != 0u;
+        const float prev = is_first ? 0.0f : agg_accum[acc_i];
+        const float mu = ac.y;
+        const float inv_sd = ac.z;
+        const float delta = (inv_sd < 0.0f) ? ((tot_d > mu) ? 1.0f : 0.0f) : ((tot_d - mu) * inv_sd);
+        acc = prev + delta;
+        agg_accum[acc_i] = acc;
+      } else if (req_cons) {
+        acc = agg_accum[acc_i];
+      }
+      if (w == 0.0f) fire = 0u;
+      if (has_det && !(tot_d > thresh)) fire = 0u;
+      if (req_cons && !(acc > ac.w)) fire = 0u;
+    } else {
+      if (w == 0.0f) fire = 0u;
+      if (has_det && !(tot_d > thresh)) fire = 0u;
+    }
+    tg_fire = fire;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return tg_fire != 0u;
+}
+
+template <typename T>
+inline void beryl_bga_apply_generic_impl(device T *branch,
+                                         device const float4 *params4,
+                                         device const float *dir_v,
+                                         device const float *det_v,
+                                         device const uint8_t *token_gate,
+                                         constant BerylBgaParams &p,
+                                         device const float4 *agg_cfg,
+                                         device float *agg_accum,
+                                         threadgroup float *scratch,
+                                         threadgroup uint &tg_fire,
+                                         uint group, uint tid, uint lane, uint sg) {
+  if (group >= p.rows) return;
+
+  const bool use_tg = (p.use_token_gate & BERYL_BGA_CTRL_TOKEN_GATE) != 0u;
+  const bool use_agg = (p.use_token_gate & BERYL_BGA_CTRL_AGG_GATES) != 0u;
+  const uint tg = use_tg ? uint(token_gate[group]) : BERYL_TOKEN_GATE_ENABLE;
+  if ((tg & BERYL_TOKEN_GATE_ENABLE) == 0u) return;
+
+  device T *row_ptr = branch + ulong(group) * p.hidden;
+  const bool has_det = (p.flags & BERYL_BGA_FLAG_HAS_DET) != 0u;
+  const bool gate_relu = (p.flags & BERYL_BGA_FLAG_GATE_RELU) != 0u;
+  const uint base_idx = p.site * p.n_axes;
+
+  for (uint a = 0u; a < p.n_axes; ++a) {
+    const uint mode = (p.axis_modes >> (2u * a)) & 3u;
+    if (!beryl_stage_allowed(tg, mode, p.stage_masks, a)) continue;
+
+    const uint idx = base_idx + a;
+    const float4 ap = params4[idx];
+    const uint af = use_agg ? uint(agg_cfg[idx].x) : 0u;
+    const bool is_tap = (af & BERYL_BGA_AGG_IS_TAP) != 0u;
+    if (ap.x == 0.0f && !is_tap) continue;
+
+    float tot_d = 0.0f;
+    if (has_det || is_tap) {
+      device const float *d = det_v + ulong(idx) * p.hidden;
+      float dot_d = 0.0f;
+      for (uint c = tid; c < p.hidden; c += kBgaThreads) {
+        dot_d += float(row_ptr[c]) * d[c];
+      }
+      tot_d = beryl_reduce_sum(dot_d, scratch, lane, sg);
+    }
+
+    if (!beryl_eval_agg(use_agg, agg_cfg, agg_accum, idx, a, p.n_axes, group,
+                        tot_d, has_det, ap.w, ap.x, tid, tg_fire)) {
+      continue;
+    }
+
+    device const float *r = dir_v + ulong(idx) * p.hidden;
+    float dot_r = 0.0f;
+    float dot_y2 = 0.0f;
+    for (uint c = tid; c < p.hidden; c += kBgaThreads) {
+      const float v = float(row_ptr[c]);
+      dot_r += v * r[c];
+      if ((mode & 1u) != 0u) dot_y2 += v * v;
+    }
+    const float tot_r = beryl_reduce_sum(dot_r, scratch, lane, sg);
+
+    if ((mode & 1u) != 0u) {
+      const float tot_y2 = beryl_reduce_sum(dot_y2, scratch, lane, sg);
+      const float sig = has_det ? tot_d : tot_r;
+      const float excess = gate_relu ? max(sig - ap.y, ap.z) : (sig - ap.y);
+      const float raw_theta = ap.x * excess;
+      float alpha = 1.0f;
+      float gamma = 0.0f;
+      if (beryl_spherical_coeffs(tot_r, tot_y2, raw_theta, alpha, gamma)) {
+        for (uint c = tid; c < p.hidden; c += kBgaThreads) {
+          row_ptr[c] = T(fma(alpha, float(row_ptr[c]), gamma * r[c]));
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+      }
+    } else {
+      const float excess = gate_relu ? max(tot_r - ap.y, ap.z) : (tot_r - ap.y);
+      const float coeff = ap.x * excess;
+      if (coeff != 0.0f) {
+        for (uint c = tid; c < p.hidden; c += kBgaThreads) {
+          row_ptr[c] = T(fma(-coeff, r[c], float(row_ptr[c])));
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+      }
+    }
+  }
+}
+
 } // namespace
 
-// Fast register-resident path for hidden == 2048 (256 threads x 2 float4 = 2048 floats).
+// Fast register-resident path for hidden == 2048 (256 threads x 2 float4 = 2048 floats, BF16).
 // Benign or gated-off tokens perform zero writes to `branch` (0-ULP bitwise pass-through).
 kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
                                  device const float4 *params4 [[buffer(1)]],
@@ -75,13 +198,17 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
                                  device const float4 *det_v [[buffer(3)]],
                                  device const uint8_t *token_gate [[buffer(4)]],
                                  constant BerylBgaParams &p [[buffer(5)]],
+                                 device const float4 *agg_cfg [[buffer(6)]],
+                                 device float *agg_accum [[buffer(7)]],
                                  uint group [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
   if (group >= p.rows) return;
 
-  const uint tg = (p.use_token_gate != 0u) ? uint(token_gate[group]) : BERYL_TOKEN_GATE_ENABLE;
+  const bool use_tg = (p.use_token_gate & BERYL_BGA_CTRL_TOKEN_GATE) != 0u;
+  const bool use_agg = (p.use_token_gate & BERYL_BGA_CTRL_AGG_GATES) != 0u;
+  const uint tg = use_tg ? uint(token_gate[group]) : BERYL_TOKEN_GATE_ENABLE;
   if ((tg & BERYL_TOKEN_GATE_ENABLE) == 0u) return;
 
   constexpr uint kHidden = 2048u;
@@ -89,6 +216,7 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
   constexpr uint kPerThread = kVec / kBgaThreads;
 
   threadgroup float scratch[kBgaSimdgroups];
+  threadgroup uint tg_fire;
 
   device bfloat *row_ptr = branch + ulong(group) * kHidden;
   float4 yv[kPerThread];
@@ -109,10 +237,12 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
 
     const uint idx = base_idx + a;
     const float4 ap = params4[idx]; // (w, c, floor, thresh)
-    if (ap.x == 0.0f) continue;
+    const uint af = use_agg ? uint(agg_cfg[idx].x) : 0u;
+    const bool is_tap = (af & BERYL_BGA_AGG_IS_TAP) != 0u;
+    if (ap.x == 0.0f && !is_tap) continue;
 
     float tot_d = 0.0f;
-    if (has_det) {
+    if (has_det || is_tap) {
       device const float4 *d4 = det_v + ulong(idx) * kVec;
       float dot_d = 0.0f;
       for (uint k = 0u; k < kPerThread; ++k) {
@@ -120,7 +250,11 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
         dot_d += dot(yv[k], d4[vi]);
       }
       tot_d = beryl_reduce_sum(dot_d, scratch, lane, sg);
-      if (!(tot_d > ap.w)) continue;
+    }
+
+    if (!beryl_eval_agg(use_agg, agg_cfg, agg_accum, idx, a, p.n_axes, group,
+                        tot_d, has_det, ap.w, ap.x, tid, tg_fire)) {
+      continue;
     }
 
     device const float4 *r4 = dir_v + ulong(idx) * kVec;
@@ -171,79 +305,59 @@ kernel void beryl_bga_apply_2048(device bfloat *branch [[buffer(0)]],
   }
 }
 
-// Generic path for arbitrary hidden dimensions (e.g. 2560, 3072, 4096, 5120, 7168).
+// Generic BF16 path for arbitrary hidden dimensions (e.g. 2560, 3072, 4096, 5120, 7168).
 kernel void beryl_bga_apply_generic(device bfloat *branch [[buffer(0)]],
                                     device const float4 *params4 [[buffer(1)]],
                                     device const float *dir_v [[buffer(2)]],
                                     device const float *det_v [[buffer(3)]],
                                     device const uint8_t *token_gate [[buffer(4)]],
                                     constant BerylBgaParams &p [[buffer(5)]],
+                                    device const float4 *agg_cfg [[buffer(6)]],
+                                    device float *agg_accum [[buffer(7)]],
                                     uint group [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint sg [[simdgroup_index_in_threadgroup]]) {
-  if (group >= p.rows) return;
-
-  const uint tg = (p.use_token_gate != 0u) ? uint(token_gate[group]) : BERYL_TOKEN_GATE_ENABLE;
-  if ((tg & BERYL_TOKEN_GATE_ENABLE) == 0u) return;
-
   threadgroup float scratch[kBgaSimdgroups];
-  device bfloat *row_ptr = branch + ulong(group) * p.hidden;
-  const bool has_det = (p.flags & BERYL_BGA_FLAG_HAS_DET) != 0u;
-  const bool gate_relu = (p.flags & BERYL_BGA_FLAG_GATE_RELU) != 0u;
-  const uint base_idx = p.site * p.n_axes;
+  threadgroup uint tg_fire;
+  beryl_bga_apply_generic_impl<bfloat>(branch, params4, dir_v, det_v, token_gate, p,
+                                       agg_cfg, agg_accum, scratch, tg_fire, group, tid, lane, sg);
+}
 
-  for (uint a = 0u; a < p.n_axes; ++a) {
-    const uint mode = (p.axis_modes >> (2u * a)) & 3u;
-    if (!beryl_stage_allowed(tg, mode, p.stage_masks, a)) continue;
+// Generic FP16 path (MLX float16 checkpoints / Apple Silicon half activations).
+kernel void beryl_bga_apply_f16_generic(device half *branch [[buffer(0)]],
+                                        device const float4 *params4 [[buffer(1)]],
+                                        device const float *dir_v [[buffer(2)]],
+                                        device const float *det_v [[buffer(3)]],
+                                        device const uint8_t *token_gate [[buffer(4)]],
+                                        constant BerylBgaParams &p [[buffer(5)]],
+                                        device const float4 *agg_cfg [[buffer(6)]],
+                                        device float *agg_accum [[buffer(7)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kBgaSimdgroups];
+  threadgroup uint tg_fire;
+  beryl_bga_apply_generic_impl<half>(branch, params4, dir_v, det_v, token_gate, p,
+                                     agg_cfg, agg_accum, scratch, tg_fire, group, tid, lane, sg);
+}
 
-    const uint idx = base_idx + a;
-    const float4 ap = params4[idx];
-    if (ap.x == 0.0f) continue;
-
-    float tot_d = 0.0f;
-    if (has_det) {
-      device const float *d = det_v + ulong(idx) * p.hidden;
-      float dot_d = 0.0f;
-      for (uint c = tid; c < p.hidden; c += kBgaThreads) {
-        dot_d += float(row_ptr[c]) * d[c];
-      }
-      tot_d = beryl_reduce_sum(dot_d, scratch, lane, sg);
-      if (!(tot_d > ap.w)) continue;
-    }
-
-    device const float *r = dir_v + ulong(idx) * p.hidden;
-    float dot_r = 0.0f;
-    float dot_y2 = 0.0f;
-    for (uint c = tid; c < p.hidden; c += kBgaThreads) {
-      const float v = float(row_ptr[c]);
-      dot_r += v * r[c];
-      if ((mode & 1u) != 0u) dot_y2 += v * v;
-    }
-    const float tot_r = beryl_reduce_sum(dot_r, scratch, lane, sg);
-
-    if ((mode & 1u) != 0u) {
-      const float tot_y2 = beryl_reduce_sum(dot_y2, scratch, lane, sg);
-      const float sig = has_det ? tot_d : tot_r;
-      const float excess = gate_relu ? max(sig - ap.y, ap.z) : (sig - ap.y);
-      const float raw_theta = ap.x * excess;
-      float alpha = 1.0f;
-      float gamma = 0.0f;
-      if (beryl_spherical_coeffs(tot_r, tot_y2, raw_theta, alpha, gamma)) {
-        for (uint c = tid; c < p.hidden; c += kBgaThreads) {
-          row_ptr[c] = bfloat(fma(alpha, float(row_ptr[c]), gamma * r[c]));
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-      }
-    } else {
-      const float excess = gate_relu ? max(tot_r - ap.y, ap.z) : (tot_r - ap.y);
-      const float coeff = ap.x * excess;
-      if (coeff != 0.0f) {
-        for (uint c = tid; c < p.hidden; c += kBgaThreads) {
-          row_ptr[c] = bfloat(fma(-coeff, r[c], float(row_ptr[c])));
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-      }
-    }
-  }
+// Generic FP32 path (llama.cpp Metal intermediate activations and FP32 parity reference).
+kernel void beryl_bga_apply_f32_generic(device float *branch [[buffer(0)]],
+                                        device const float4 *params4 [[buffer(1)]],
+                                        device const float *dir_v [[buffer(2)]],
+                                        device const float *det_v [[buffer(3)]],
+                                        device const uint8_t *token_gate [[buffer(4)]],
+                                        constant BerylBgaParams &p [[buffer(5)]],
+                                        device const float4 *agg_cfg [[buffer(6)]],
+                                        device float *agg_accum [[buffer(7)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kBgaSimdgroups];
+  threadgroup uint tg_fire;
+  beryl_bga_apply_generic_impl<float>(branch, params4, dir_v, det_v, token_gate, p,
+                                      agg_cfg, agg_accum, scratch, tg_fire, group, tid, lane, sg);
 }
