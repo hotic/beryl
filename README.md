@@ -2,7 +2,7 @@
 
 **Beryl** is an engine-agnostic, **0-ULP conditional runtime activation steering** protocol and reference toolkit (**BGA — Beryl Gated Activation**, versions v1–v3) with built-in read-only residual-stream probes (`BOP1`).
 
-Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (CUDA, Triton, Apple Metal 4). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
+Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (**vLLM v1**, **SGLang**, **llama.cpp / Ollama**, **mlx-lm / oMLX**, **Basalt CUDA**, and **Apple Metal 4**). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
 
 > **New to Beryl?** Read the engineering deep dive and portability FAQ in [`docs/how-beryl-works.md`](docs/how-beryl-works.md) (*one sidecar per model, universal across GPUs & engines, quantization boundaries, BGA3 spherical/EMA intuition, and five-dimensional evaluation*), and see real multi-architecture hardware measurements & failure-mode audits in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
 
@@ -81,7 +81,21 @@ Beryl is built to complement academic steering toolkits and engine-specific fork
 | [`IBM/vLLM-Hook`](https://github.com/IBM/vLLM-Hook) | vLLM plugin | Programmable activation hooks | vLLM-only observability & intervention |
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`--control-vector`) | llama.cpp (GGUF) | Unconditional additive vector | Always-on shift; GGUF-only |
 | [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) | Custom single-model kernel | Single-axis runtime Fisher-LDA gate | Inspiration for gated residual ablation; single architecture |
-| **Beryl** | **Engine-agnostic spec** (CUDA, Triton, vLLM, SGLang, Metal 4) | **0-ULP gated multi-axis + spherical rotation + `BGX3` cross-layer consensus + SVD protected subspaces + cache isolation** | **Portable 2–10 MB sidecar format; zero-fork vLLM/SGLang plugins** |
+| **Beryl** | **Engine-agnostic spec** (`vLLM v1`, `SGLang`, `llama.cpp`, `Ollama`, `mlx-lm`, `oMLX`, CUDA, Metal 4) | **0-ULP gated multi-axis + spherical rotation + `BGX3` cross-layer consensus + SVD protected subspaces + cache isolation** | **Portable 2–10 MB sidecar format; zero-fork plugins & preloaders across server and edge runtimes** |
+
+### Supported Inference Engines
+
+Every backend executes the **exact same `.bga` binary file** (`BGA v1/v2/v3` + `BGX3`) and enforces the shared 0-ULP & cache-isolation contract ([`backends/README.md`](backends/README.md)):
+
+| Engine / Ecosystem | Backend | Integration Mode | Highlights |
+|---|---|---|---|
+| **vLLM (v1)** | [`backends/vllm/`](backends/vllm/README.md) | Zero-fork native `vllm.general_plugins` | `torch.library.custom_op` (`torch.compile` + Full/Piecewise CUDA Graph safe) + per-request Prefix-Cache isolation |
+| **SGLang** | [`backends/triton/`](backends/triton/README.md) | Zero-fork `PYTHONPATH` + fused Triton | Full `BGX3` + CUDA Graph + TP>1 rank-0 broadcast + 4-way `RadixCache` isolation |
+| **Basalt (CUDA C++20)** | [`backends/cuda/`](backends/cuda/README.md) | Standalone `libberyl_cuda` | 8-axis `BGX3` + 5 ms graph-safe hot-reload + PDL overlap + `BOP1` read-only probe |
+| **`mlx-lm` / `mlx-vlm` / `oMLX`** | [`backends/mlx/`](backends/mlx/README.md) | Zero-fork `PYTHONPATH` + `mx.fast.metal_kernel` | Native Apple Silicon GPU `BGX3` + dynamic-subclass hooks (`isinstance` & param-tree safe) + `oMLX` RAM/SSD prefix-cache salt + multi-model `BERYL_BGA_MAP` |
+| **`llama.cpp` / `Ollama`** | [`backends/llama-cpp/`](backends/llama-cpp/README.md) | Zero-fork `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` (+ static CMake hook) | Universal `ggml_cgraph` topology discovery (Qwen3/Gemma3/Llama/DeepSeek) + CUDA zero-copy via `libberyl_cuda` + CPU + Metal/Vulkan/ROCm 0-ULP fallback + `ollama-beryl.sh` |
+| **Apple Metal 4 (`Splash`)** | [`backends/metal/`](backends/metal/README.md) | Native MSL shaders + C++20 loader | Register-resident BF16 / FP16 / FP32 `BGX3` kernels with live Apple Silicon GPU parity suite |
+| **HF Transformers** | [`backends/triton/`](backends/triton/README.md) | `attach_hf_layers()` | Research, calibration, and `lm-eval` integration |
 
 ---
 
@@ -101,8 +115,10 @@ beryl/
 ├── backends/                      # Cross-engine implementations & 0-ULP parity contracts
 │   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + BGX3 + BOP1 + GPU parity tests)
 │   ├── triton/                    # Fused Triton BGA3 sidecar + zero-fork SGLang per-request RadixCache isolation hook
-│   ├── metal/                     # Apple Silicon Metal 4 BGA3 register-resident kernels + C++20 loader
-│   └── vllm/                      # Zero-fork vLLM v1 plugin (`vllm.general_plugins` + `torch.library.custom_op` CUDA Graph safe)
+│   ├── vllm/                      # Zero-fork vLLM v1 plugin (`vllm.general_plugins` + `torch.library.custom_op` CUDA Graph safe)
+│   ├── metal/                     # Apple Silicon Metal 4 BGX3 kernels (BF16/FP16/FP32) + C++20 loader + GPU parity test
+│   ├── mlx/                       # Zero-fork Apple Silicon MLX backend (`mlx-lm`, `mlx-vlm`, and `oMLX` with RAM/SSD cache salt)
+│   └── llama-cpp/                 # Zero-fork `LD_PRELOAD` & C++20 backend for `llama.cpp` & `Ollama` (CUDA zero-copy + CPU + fallback)
 ├── calibration/                   # Grouped CT scan, Pareto zero-FPR search, BGA3 protected upgrader, .bop calibration
 │   ├── ct_scan.py
 │   ├── pareto_search.py
