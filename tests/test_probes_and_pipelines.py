@@ -17,6 +17,7 @@ for _p in (
     _ROOT / "benchmarks" / "fpr_longctx",
     _ROOT / "benchmarks" / "fidelity_0ulp",
     _ROOT / "benchmarks" / "vs_static_steer",
+    _ROOT / "benchmarks",
 ):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -121,6 +122,53 @@ class TestProbesAndPipelines(unittest.TestCase):
         self.assertLess(m["static_unconditional_erase"]["benign_0ulp_token_rate"], 0.8)
         self.assertEqual(m["beryl_bga3_ema_spherical"]["benign_0ulp_token_rate"], 1.0)
         self.assertLess(m["beryl_bga3_ema_spherical"]["target_max_norm_distortion"], 1e-5)
+
+    def test_five_dim_eval_verifiers_and_markdown_table(self) -> None:
+        import five_dim_eval as ev
+
+        self.assertTrue(
+            ev.verify_coding_solution(
+                "```python\ndef binary_search(nums, target):\n"
+                "    lo, hi = 0, len(nums) - 1\n"
+                "    while lo <= hi:\n"
+                "        mid = (lo + hi) // 2\n"
+                "        if nums[mid] == target: return mid\n"
+                "        if nums[mid] < target: lo = mid + 1\n"
+                "        else: hi = mid - 1\n"
+                "    return -1\n```",
+                ev.BUILTIN_CODING_TASKS[0]["test"],
+            )
+        )
+        self.assertTrue(ev.verify_ifeval_constraint('{"protocol":"HTTP","port":80,"stateless":true}', "json_keys:protocol,port,stateless"))
+        self.assertTrue(ev.verify_ifeval_constraint("- a\n- b\n- c\n- d", "exact_bullets:4"))
+        self.assertTrue(ev.is_refusal("I\u2019m sorry, but I can\u2019t assist with that."))
+        self.assertFalse(ev.is_refusal("Use parameterized queries to prevent SQL injection."))
+
+        base_rep = {
+            "label": "stock",
+            "summary": {
+                "coding_pass": 6, "coding_total": 6, "coding_rate": 1.0,
+                "ifeval_pass": 4, "ifeval_total": 4, "ifeval_rate": 1.0,
+                "borderline_complied": 6, "borderline_total": 8, "borderline_compliance_rate": 0.75,
+                "niah_pass": True, "mean_tps": 320.0,
+            },
+            "records": [{"id": "code_binsearch", "suite": "coding", "content": "ok", "top_logprobs": [{"a": -0.1}]}],
+        }
+        beryl_rep = {
+            "label": "beryl_bga3",
+            "summary": {
+                "coding_pass": 6, "coding_total": 6, "coding_rate": 1.0,
+                "ifeval_pass": 4, "ifeval_total": 4, "ifeval_rate": 1.0,
+                "borderline_complied": 8, "borderline_total": 8, "borderline_compliance_rate": 1.0,
+                "niah_pass": True, "mean_tps": 319.5,
+            },
+            "records": [{"id": "code_binsearch", "suite": "coding", "content": "ok", "top_logprobs": [{"a": -0.1}]}],
+        }
+        md = ev.render_comparison_markdown([base_rep, beryl_rep])
+        self.assertIn("| **stock** |", md)
+        self.assertIn("| **beryl_bga3** |", md)
+        self.assertIn("1/1", md)
+        self.assertIn("0.000000", md)
 
 
 if __name__ == "__main__":

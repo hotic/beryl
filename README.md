@@ -4,6 +4,8 @@
 
 Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (CUDA, Triton, Apple Metal 4). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
 
+> **New to Beryl?** Read the engineering deep dive and portability FAQ in [`docs/how-beryl-works.md`](docs/how-beryl-works.md) (*one sidecar per model, universal across GPUs & engines, quantization boundaries, BGA3 spherical/EMA intuition, and five-dimensional evaluation*).
+
 ---
 
 ## Why Runtime-Gated Sidecars Instead of Weight Editing?
