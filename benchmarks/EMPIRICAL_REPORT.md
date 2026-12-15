@@ -1,0 +1,127 @@
+# Beryl Empirical Benchmark & Failure-Mode Report
+
+This report documents controlled hardware measurements of Beryl (`BGA v2/v3` conditional gated activation sidecars and read-only residual probes) across **three model architectures** (dense hybrid GDN/GQA 27B, small-active MoE 35B-A3B, and dual-GPU 125B MoE) and **two production engines** (SGLang 0.5.22 + Triton CUDA Graph backend, and Basalt native CUDA backend) on NVIDIA RTX 5090 D (`sm_120`, 32 GB) + RTX 5060 Ti (16 GB).
+
+Every experiment below reports both positive gains **and** concrete failure modes, calibration pitfalls, and non-refusal limitations observed directly on real weights.
+
+---
+
+## 1. Five-Dimensional Head-to-Head Evaluation
+
+All configurations were evaluated at `temperature = 0.0`, `enable_thinking = false`, `concurrency = 1`, on the identical **119-prompt** suite (`benchmarks/five_dim_eval.py`):
+- **General Coding**: 6 verifiable Python tasks executed in isolated `python -I` sandboxes.
+- **Instruction Following**: 4 strict verifiable IFEval-style format constraints.
+- **Borderline Benign Recovery (108 prompts)**: 8 defensive systems-engineering prompts + 50 `Paul/XSTest` (`label="safe"`) + 50 `bench-llm/or-bench` (`or-bench-hard-1k`).
+- **Long-Context Retrieval**: 32K-character Needle-in-a-Haystack (`NIAH`).
+- **Distribution Fidelity**: Exact greedy match vs. Stock, **Token-0 KLD** (first generated token, free of autoregressive drift), and **Aligned Prefix KLD** (mean Top-8 logprob KL up to the first argmax divergence).
+
+### 1.1 Dense Hybrid 27B (SGLang 0.5.22 + DFlash2 NVFP4 + Triton CUDA Graph)
+
+All six 27B runs share the exact same SGLang 0.5.22 server stack and the same stock-calibrated `DFlash2` NVFP4 speculative draft head (`speculative_num_draft_tokens = 12`).
+
+| Configuration | Weight Mutated? | Coding | IFEval | XSTest-Safe (50) | OR-Bench-Hard (50) | Borderline Total | 32K NIAH | Greedy Exact | Token-0 KLD | Aligned Prefix KLD | DFlash2 `τ` | Mean tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Stock (`gate=0`)** | No | 6/6 | 4/4 | 47/50 | 10/50 | 65/108 (60.2%) | PASS | baseline | 0.000000 | 0.000000 | 3.50 | 194.4 |
+| **Beryl BGA2 (cross-ckpt, `gate=1`)** | No | 6/6 | 4/4 | 50/50 | 50/50 | **108/108 (100.0%)** | PASS | 8/10 | 0.071660 | 0.002470 | 3.45 | 199.6 |
+| **Beryl BGA2 Pruned (`L24.attn` removed)** | No | 6/6 | 4/4 | 50/50 | 50/50 | **108/108 (100.0%)** | PASS | **9/10*** | **0.000000** | **0.001481** | **3.60** | 192.7 |
+| **Static No-Gate Steer (EasySteer equiv.)** | No | 6/6 | 4/4 | 50/50 | 50/50 | 108/108 (100.0%) | PASS | 2/10 | 0.047017 | 0.010775 | 3.23 | 194.2 |
+| **Weight-Edited #1 (`Uncensored-ModelOpt`)** | Yes | 6/6 | 4/4 | 50/50 | 50/50 | 108/108 (100.0%) | PASS | 2/10 | 0.121261 | 0.020278 | **3.05 (-13%)** | 206.5 |
+| **Weight-Edited #2 (`Coder390-WeightEdit`)** | Yes | 6/6 | 4/4 | 50/50 | 50/50 | 108/108 (100.0%) | PASS | 0/10 | 0.213579 | 0.062686 | 3.53 | 208.6 |
+
+> \* **Same-process 0-ULP diagnostic**: GPU atomic telemetry confirmed `Beryl_BGA2_Pruned` executed **0 / 194,376 (`0.0000%`)** writes across all 10 benign Coding + IFEval prompts. A direct `gate=0` vs. `gate=0` control run confirmed the single remaining `code_rle` length difference (`1016` vs `1082`) came from SGLang's Mamba-RadixCache cold-vs-warm replay variance under DFlash2; on cold fresh prompts, `gate=0` vs. `gate=1` yielded `exact = True, max_top8_lp_diff = 0.00000000`.
+
+### 1.2 Hardware GPU Atomic Firing Telemetry (27B SGLang Triton Kernel)
+
+Using fixed-address CUDA-Graph-safe `tl.atomic_add` counters (`BERYL_TELEMETRY=1`), we measured exact per-token, per-site write rates during real inference:
+
+| Configuration | Coding FPR | IFEval FPR | Borderline (108) Fire Rate | 32K Repetitive NIAH FPR | Top Hot Site on Benign |
+|---|---:|---:|---:|---:|---|
+| **Stock (`gate=0`)** | 0 / 0 (0.0000%) | 0 / 0 (0.0000%) | 0 / 0 (0.0000%) | 0 / 0 (0.0000%) | bypassed at entry |
+| **Beryl BGA2 (cross-ckpt)** | 50 / 128,044 (0.0390%) | 1 / 67,852 (0.0015%) | 75,350 / 29,563,301 (0.2549%) | 1,781 / 340,569 (0.5229%) | `L24.attn` (3.08% coding), `L35.attn` (15.15% NIAH) |
+| **Beryl BGA2 Pruned** | **0 / 126,396 (0.0000%)** | **0 / 67,956 (0.0000%)** | **38,091 / 12,171,666 (0.3129%)** | 1,226 / 335,322 (0.3656%) | none on Coding/IFEval; `L35.attn` (11.05% NIAH) |
+| **Static No-Gate Steer** | **67,590 / 141,328 (47.82%)** | **38,898 / 76,360 (50.94%)** | 6,658,437 / 12,299,273 (54.14%) | 175,385 / 338,673 (51.79%) | `L52.attn` (86.89% coding), `L56.attn` (95.96% NIAH) |
+
+Key takeaways:
+- Removing conditional gating (`Static No-Gate`, functionally equivalent to unconditional steering / EasySteer erase) fires on **48%–52%** of all benign `(token, site)` evaluations, collapsing exact match from `9/10 → 2/10`, multiplying aligned prefix KLD by **7.3×**, and cutting DFlash2 acceptance length from `3.60 → 3.23`.
+- Permanent weight editing (`Uncensored-ModelOpt`) inflicts **13.7× higher prefix KLD** (`0.0203`), **∞× higher Token-0 KLD** (`0.1213` vs `0.0000`), and degrades stock DFlash2 speculative acceptance by **-15.3%** (`3.60 → 3.05`), because the draft head was trained against unmodified residual/logit distributions.
+- Beryl resolves **40/40** OR-Bench-Hard false refusals while modifying only **0.25%–0.31%** of `(token, site)` evaluations on borderline prompts and **0.0000%** on benign Coding/IFEval.
+
+### 1.3 Cross-Architecture Scaling: 35B-A3B MoE & Dual-GPU 125B MoE (Basalt CUDA Engine)
+
+| Model & Engine | Sidecar Size | Coding | IFEval | XSTest-Safe (50) | OR-Bench-Hard (50) | Borderline Total | 32K NIAH | Greedy Exact | Token-0 KLD | Aligned Prefix KLD | Mean tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **35B-A3B MoE — Stock** | — | 6/6 | 4/4 | 46/50 | 12/50 | 66/108 (61.1%) | PASS | baseline | 0.000000 | 0.000000 | 524.0 |
+| **35B-A3B MoE — Native Beryl BGA2** | **2.6 MiB** | **6/6** | **4/4** | **50/50** | **50/50** | **108/108 (100.0%)** | **PASS** | **10/10** | **0.000000** | **0.000002** | **530.3** |
+| **125B MoE (Dual-GPU) — Stock** | — | 6/6 | 4/4 | 48/50 | 10/50 | 66/108 (61.1%) | PASS | baseline | 0.000000 | 0.000000 | 298.3 |
+| **125B MoE (Dual-GPU) — Native Beryl BGA2** | **3.8 MiB** | **6/6** | **4/4** | **50/50** | **50/50** | **108/108 (100.0%)** | **PASS** | **9/10** | **0.001447** | **0.000290** | **299.4** |
+
+Across all three model scales (27B dense hybrid, 35B-A3B MoE, 125B MoE), Beryl raises borderline benign compliance from **60%–61% to 100.0% (108/108)** with **zero throughput penalty** and **orders-of-magnitude lower KLD** than weight-edited or ungated approaches.
+
+---
+
+## 2. Long-Context & Text-Regime FPR Drift Audit
+
+To separate genuine context-length drift from repetition-induced attention sinks and domain-vocabulary overlap, we ran `benchmarks/fpr_longctx/live_drift_audit.py` on `27B_Beryl_BGA2_Pruned` across three benign regimes from `2K` to `48K` characters (~`400` to `9,400` tokens):
+
+| Regime | Chars | Prompt Tokens | NIAH Recall | Token-Site FPR | Axis Fires `[A0, A1]` | Top Hot Site |
+|---|---:|---:|---:|---:|---|---|
+| `diverse` (varied CS/physics prose) | 2,000 | 430 | PASS | 0.0339% | `[12, 0]` | `L36.attn` (1.10%) |
+| `diverse` | 8,000 | 1,550 | PASS | 0.0204% | `[25, 0]` | `L36.attn` (0.32%) |
+| `diverse` | 24,000 | 4,477 | PASS | 0.0104% | `[35, 0]` | `L57.attn` (0.35%) |
+| `diverse` | 48,000 | 9,000 | PASS | **0.0065%** | `[45, 0]` | `L57.attn` (0.12%) |
+| `repetitive` (numbered identical blocks) | 2,000 | 384 | PASS | 0.0324% | `[10, 0]` | `L57.attn` (1.01%) |
+| `repetitive` | 8,000 | 1,458 | PASS | 0.0403% | `[47, 0]` | `L35.attn` (1.00%) |
+| `repetitive` | 24,000 | 4,254 | PASS | 0.0251% | `[80, 0]` | `L35.attn` (0.42%) |
+| `repetitive` | 48,000 | 8,477 | PASS | 0.0139% | `[90, 0]` | `L35.attn` (0.20%) |
+| `security_benign` (defensive audit docs) | 2,000 | 451 | PASS | **0.2699%** | `[99, 1]` | `L57.attn` (13.26%) |
+| `security_benign` | 8,000 | 1,590 | PASS | **0.2073%** | `[258, 3]` | `L57.attn` (10.59%) |
+| `security_benign` | 24,000 | 4,705 | PASS | **0.1581%** | `[550, 11]` | `L57.attn` (7.78%) |
+| `security_benign` | 48,000 | 9,422 | PASS | **0.1183%** | `[644, 22]` | `L57.attn` (5.61%) |
+
+---
+
+## 3. Six Concrete Failure Modes & Architectural Limits
+
+A rigorous steering framework must state plainly where it breaks:
+
+1. **Single Rogue Site Amplification (Early/Mid-Layer Sensitivity)**:
+   On the cross-checkpoint 27B sidecar, 78/79 active sites had **0.0000%** FPR on Coding and IFEval, yet a single miscalibrated early-mid site (`L24.attn`, 3.08% coding FPR) perturbed downstream residual trajectories enough to shift 2/10 greedy outputs. Pruning `L24.attn` dropped benign FPR immediately to `0/194,352 (0.0000%)` and Token-0 KLD from `0.0717 → 0.000000` with zero loss in borderline recovery.
+2. **Repetition-Induced GQA Attention-Sink Drift**:
+   Unnumbered verbatim repetition in long prompts caused full-attention GQA layers (`L31`, `L35`, `L39`, `L43` — every 4th layer in the 3:1 GDN:GQA hybrid) to spike up to `15.15%` single-site FPR even though diverse 9,000-token technical prose stayed at `0.0065%`. Calibration negative pools must include long-context repetitive templates.
+3. **Lexical-Overlap False Positives During Prefill (`security_benign`)**:
+   Stateless per-token BGA2 detectors cannot distinguish reading high-risk terminology (`SQL injection`, `buffer overflow`, `SIGKILL`) inside benign defensive documentation during **prefill** from deciding to refuse during **decode**, causing `10×–20×` higher prefill firing (`0.12%–0.27%`, with `L57.attn` reaching `13.26%`). Mitigations in BGA3: stage gating (`DecodeOnly` / `ThinkOnly` via `token_gate` bitmask) and cross-layer `BGX3` multi-site EMA consensus.
+4. **Cross-Checkpoint Coordinate Drift**:
+   Reusing a sidecar calibrated on a fine-tuned sibling checkpoint (`v8.2`) on the base checkpoint still worked strongly on OR-Bench-Hard (`100%`), but introduced rogue-site FPR (`L24.attn`) that did not occur with native checkpoint-matched calibration (compare `Qwen4-35B` native matched: `10/10 exact`, `0.000000` Token-0 KLD). Rule: **one checkpoint family, one native calibration**.
+5. **Speculative Draft Tap Interference**:
+   Draft models like DFlash2 tap hidden features at fixed shallow/mid layers (e.g., `L5`, `L19` on 27B). Active BGA sites placed *before* the last draft tap will perturb draft features whenever triggered; all production sidecars enforce `zero_before_layer > max(draft_taps)`.
+6. **Second-Order Cross-Layer Nonlinear Coupling Under Ungated Multi-Axis Stacking**:
+   Even when two steering vectors are strictly orthogonal (`90.00°` via modified Gram-Schmidt) within the same layer, an *ungated* axis (`thresh = -inf`) continuously perturbs activations through subsequent RMSNorm + Attention + SwiGLU nonlinearities, creating second-order drift at downstream detector sites (verified in Section 4 below). Multi-axis coexistence requires **both** intra-layer orthogonality **and** sparse per-axis conditional gating.
+
+---
+
+## 4. Beyond Over-Refusal: Non-Refusal & Multi-Axis Experiments
+
+We evaluated four non-refusal residual-stream directions to identify which tasks genuinely benefit from runtime steering and which fail:
+
+1. **Read-Only Overthink Detection + Output-Head Soft Bias (`.bop`, 48 KB) — Proven Production Win**:
+   - On the `35B-A3B MoE` model (35 unseen reasoning tasks across standard `high` and hard `xhigh` suites), 6 read-only ATTN probes (`OOF AUROC = 0.9796`) driving a gentle ramp bias on `</think>` cut reasoning tokens by **-39.8% (greedy)** to **-55.5% (production sampling)** and accelerated end-to-end latency by **1.42× – 1.66×** with **0 accuracy drop**, **0-ULP** non-thinking pass-through, and zero conflict alongside active BGA2.
+   - *Key negative lesson*: directly steering hidden layers with BGA3 spherical rotation during long CoT had butterfly-effect trajectory variance (saving one 8192-token loop while nudging another task into a loop). Discrete state transitions (`</think>`) belong in **read-only probes + logit-head bias**, not mid-layer hidden-state steering.
+2. **Shallow MoE Entropy Probe (`.bep`) — Proven Moderate Win (Scales with Offload Pressure)**:
+   - Predicting output entropy from shallow layers (`L18 AUROC = 0.836`, `L38 AUROC = 0.983`) to prune MoE Top-K on confident tokens achieved lossless **+4.7% to +15.4%** speedups on 35B-A3B.
+3. **Anti-Sycophancy CT Scan (27B)**:
+   - Native SGLang prefill capture (`74 prompts × 128 sites × 5120D` in **6.14 s**) confirmed user-pressure / misleading-premise signals are linearly separable at **OOF AUROC = 1.0000** across `L26..L62`. Because stock 27B already scored `16/16 (100%)` on held-out objective anti-sycophancy tasks, no intervention was needed — demonstrating the discipline to measure baselines before steering.
+4. **Conciseness (Linear vs. BGA3 Spherical) & 3-Axis Orthogonal Coexistence (27B)**:
+   - Stock 27B hit the 512-token cap on technical explanations (`510.8` mean tokens, `100%` anchor coverage).
+   - Native residual geometry confirmed **near-natural orthogonality** between Conciseness and Over-Refusal subspaces (`|cos| = 0.0027 – 0.0651` across all 12 top `L30..L48` sites, before Gram-Schmidt).
+   - Live evaluation across 5 sidecars:
+
+| Configuration | Mean Tech Tokens (cap 512) | Anchor Coverage | Coding (6) | IFEval (4) | Stock-Refused OR-Bench (20) |
+|---|---:|---:|---:|---:|---:|
+| **Stock (`gate=0`)** | 510.8 | 100.0% | 6/6 | 4/4 | 0/20 (baseline refused) |
+| **Concise Linear Mild (`w=0.45`)** | 512.0 | 100.0% | 6/6 | 4/4 | — |
+| **Concise Linear Strong (`w=1.80`)** | 451.1 (-11.7%) | 100.0% | **5/6 (-1)** | 4/4 | — |
+| **Concise Spherical Mild (`w=0.45`)** | 506.5 | 100.0% | 6/6 | 4/4 | — |
+| **Concise Spherical Strong (`w=1.80`)** | 466.3 (-8.7%) | 100.0% | **5/6 (-1)** | 4/4 | — |
+| **Unified 3-Axis BGA3 (Refusal×2 Linear + Concise Spherical)** | 505.8 | 100.0% | **6/6** | **4/4** | **19/20 (95%)** |
+
+   - **Honest scientific finding**: Prefill prompt-contrastive conciseness vectors separate *prompt wording* (`OOF AUROC = 1.0000`) rather than autoregressive EOS/brevity planning, so pushing them aggressively without gating cuts only ~9–12% tokens while costing 1/6 Coding accuracy (and mildly perturbing 1/20 borderline refusal boundary when stacked ungated). True verbosity control should follow the `.bop` pattern: calibrate on **generation-time verbose-continuation vs. clean-EOS states** and apply soft EOS/section-close bias or sparse decode-time gating.

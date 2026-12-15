@@ -49,12 +49,14 @@ try:
         DET_ptr,      # [n_axes, N] float32 (valid if has_det)
         STATE_ptr,    # [1] int32: bit0=en, bit1=has_det, bit2=use_gate, [8..15]=n_axes, [16..31]=axis_modes
         GATE_ptr,     # [gate_len] int32: bit0=ENABLE, bit1=IN_THINK
+        TEL_ptr,      # [n_axes + 2] int64 (unused when TRACK_TELEMETRY=False)
         stride_yt,
         gate_offset,
         gate_len,
         HIDDEN_SIZE: tl.constexpr,
         MAX_AXES: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        TRACK_TELEMETRY: tl.constexpr = False,
     ):
         st = tl.load(STATE_ptr)
         if (st & 1) == 0:
@@ -71,6 +73,8 @@ try:
         if n_axes <= 0:
             return
         has_det = (st >> 1) & 1
+        if TRACK_TELEMETRY:
+            tl.atomic_add(TEL_ptr + 0, 1)
 
         offs = tl.arange(0, BLOCK_N)
         d_mask = offs < HIDDEN_SIZE
@@ -132,14 +136,20 @@ try:
                                 gamma = (tot_y2 / s_perp) * sn
                                 yf = alpha * yf + gamma * dir_v
                                 modified = 1
+                                if TRACK_TELEMETRY:
+                                    tl.atomic_add(TEL_ptr + 2 + a, 1)
                         else:
                             excess = tl.maximum(dot_r - c_mean, floor_v)
                             coeff = w * excess
                             if coeff != 0.0:
                                 yf = yf - coeff * dir_v
                                 modified = 1
+                                if TRACK_TELEMETRY:
+                                    tl.atomic_add(TEL_ptr + 2 + a, 1)
 
         if modified != 0:
+            if TRACK_TELEMETRY:
+                tl.atomic_add(TEL_ptr + 1, 1)
             tl.store(row_ptr, yf.to(Y_ptr.dtype.element_ty), mask=d_mask)
 
     @triton.jit
@@ -407,6 +417,7 @@ class BGARuntimeSidecar:
         per_request_gate: bool = False,
         default_gate: int = int(TokenGate.ENABLE),
         max_gate_tokens: int = 65536,
+        telemetry: bool | None = None,
     ) -> None:
         self.path = str(bga_path)
         self.device = _canonical_device(device)
@@ -416,6 +427,9 @@ class BGARuntimeSidecar:
         self.per_request_gate = bool(per_request_gate)
         self.default_gate = int(default_gate)
         self.max_gate_tokens = max(1024, int(max_gate_tokens))
+        if telemetry is None:
+            telemetry = os.environ.get("BERYL_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
+        self.telemetry_enabled = bool(telemetry)
         self._block_n = _next_pow2(self.table.n_embd)
         self._num_warps = 8 if self._block_n >= 4096 else 4
         self.use_triton = (
@@ -435,9 +449,11 @@ class BGARuntimeSidecar:
             else None
         )
 
-        # Fixed-address GPU state and token_gate buffers (addresses never change under CUDA Graph capture).
+        # Fixed-address GPU state, token_gate, and telemetry buffers (CUDA Graph invariant).
         self.state_buf = torch.zeros((1,), dtype=torch.int32, device=self.device)
         self.token_gate_mask = torch.zeros((self.max_gate_tokens,), dtype=torch.int32, device=self.device)
+        self.telemetry_buf = torch.zeros((n_sites, self.table.n_axes + 2), dtype=torch.int64, device=self.device)
+        self._tel_sites = [self.telemetry_buf[s] for s in range(n_sites)]
         self._gate_host_pin = (
             torch.zeros((self.max_gate_tokens,), dtype=torch.int32, pin_memory=True)
             if self.device.type == "cuda"
@@ -475,6 +491,49 @@ class BGARuntimeSidecar:
     def set_per_request(self, on: bool) -> None:
         self.per_request_gate = bool(on)
         self._sync_state_buf()
+
+    def reset_telemetry(self) -> None:
+        """Zero all fixed-address per-site / per-axis firing counters."""
+        self.telemetry_buf.zero_()
+
+    def get_telemetry(self, *, top_k: int = 16) -> dict[str, Any]:
+        """Snapshot exact runtime token/site/axis firing counts from device memory."""
+        counts = self.telemetry_buf.detach().to("cpu").numpy()
+        n_sites = counts.shape[0]
+        n_axes = self.table.n_axes
+        total_evals = int(counts[:, 0].sum())
+        total_fired = int(counts[:, 1].sum())
+        axis_totals = [int(counts[:, 2 + a].sum()) for a in range(n_axes)]
+        site_rows: list[dict[str, Any]] = []
+        for s in range(n_sites):
+            ev = int(counts[s, 0])
+            fd = int(counts[s, 1])
+            if ev == 0 and fd == 0:
+                continue
+            site_rows.append(
+                {
+                    "site": s,
+                    "layer": s // 2,
+                    "sublayer": "attn" if (s % 2 == 0) else "ffn",
+                    "evaluated_tokens": ev,
+                    "fired_tokens": fd,
+                    "fire_rate": (fd / ev) if ev > 0 else 0.0,
+                    "axis_fired": [int(counts[s, 2 + a]) for a in range(n_axes)],
+                }
+            )
+        hot_sites = sorted(site_rows, key=lambda r: (r["fire_rate"], r["fired_tokens"]), reverse=True)[:top_k]
+        return {
+            "telemetry_enabled": self.telemetry_enabled,
+            "n_layers": self.table.n_layers,
+            "n_axes": n_axes,
+            "active_sites": sum(1 for x in self.table.active_sites if x),
+            "total_token_site_evals": total_evals,
+            "total_token_site_fires": total_fired,
+            "token_site_fire_rate": (total_fired / total_evals) if total_evals > 0 else 0.0,
+            "axis_fires": axis_totals,
+            "axis_fire_rates": [(c / total_evals) if total_evals > 0 else 0.0 for c in axis_totals],
+            "top_sites": hot_sites,
+        }
 
     def update_token_gate(
         self,
@@ -618,6 +677,17 @@ class BGARuntimeSidecar:
                 raise ValueError(f"Unsupported tp_sync_mode: {tp_sync_mode}")
 
         row_nz = torch.any(coeffs != 0.0, dim=1)
+        if self.telemetry_enabled:
+            gated_rows = (
+                int(torch.sum((gate_vals & 1) != 0).item())
+                if gate_vals is not None
+                else int(t_rows)
+            )
+            self.telemetry_buf[site, 0] += gated_rows
+            self.telemetry_buf[site, 1] += int(torch.sum(row_nz).item())
+            for a in range(n_axes):
+                a_nz = (coeffs[:, 2 * a + 0] != 0.0) | (coeffs[:, 2 * a + 1] != 0.0)
+                self.telemetry_buf[site, 2 + a] += int(torch.sum(a_nz).item())
         if not bool(torch.any(row_nz).item()):
             return y2d
         idx = torch.nonzero(row_nz, as_tuple=False).squeeze(1)
@@ -669,12 +739,14 @@ class BGARuntimeSidecar:
                     det_ptr,
                     self.state_buf,
                     self.token_gate_mask,
+                    self._tel_sites[site],
                     y2d.stride(0),
                     int(gate_offset),
                     self.max_gate_tokens,
                     HIDDEN_SIZE=n_embd,
                     MAX_AXES=self.table.n_axes,
                     BLOCK_N=self._block_n,
+                    TRACK_TELEMETRY=self.telemetry_enabled,
                     num_warps=self._num_warps,
                 )
                 return y

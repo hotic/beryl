@@ -22,8 +22,10 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import sys
+import threading
 from typing import Any, Callable, Sequence
 
 import torch
@@ -64,6 +66,8 @@ _STATE: dict[str, Any] = {
     "sidecars": {},        # device_str -> BGARuntimeSidecar
     "patched_mods": set(),
     "active_fb": None,
+    "telemetry_started": False,
+    "capture_buf": {},     # site_id -> numpy float32 [N]
 }
 
 
@@ -106,6 +110,99 @@ def env_header_name() -> str:
 
 def env_body_field() -> str:
     return os.environ.get("BERYL_GATE_FIELD", "").strip() or DEFAULT_BODY_FIELD
+
+
+def env_telemetry_sock() -> str:
+    return os.environ.get("BERYL_TELEMETRY_SOCK", "").strip()
+
+
+def env_capture_dir() -> str:
+    return os.environ.get("BERYL_CAPTURE_DIR", "").strip()
+
+
+def _maybe_capture_last_token(hidden_states: torch.Tensor, site: int, forward_batch: Any) -> None:
+    """Capture last prefill token hidden state per site when BERYL_CAPTURE_DIR is set."""
+    if not env_capture_dir():
+        return
+    if hidden_states.ndim < 2 or hidden_states.shape[0] == 0:
+        return
+    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
+        return
+    fwd_mode = getattr(forward_batch, "forward_mode", None)
+    if fwd_mode is None or not hasattr(fwd_mode, "is_extend") or not fwd_mode.is_extend():
+        return
+    _STATE["capture_buf"][int(site)] = hidden_states[-1].detach().to(torch.float32).cpu().numpy()
+
+
+def _start_telemetry_server_once() -> None:
+    """Start an optional Unix-socket telemetry listener inside the model worker process."""
+    sock_path = env_telemetry_sock()
+    if not sock_path or _STATE["telemetry_started"]:
+        return
+    _STATE["telemetry_started"] = True
+
+    def _serve() -> None:
+        p = Path(sock_path)
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sock_path)
+            srv.listen(8)
+        except OSError as exc:
+            print(f"[beryl-sglang] telemetry socket bind failed ({sock_path}): {exc}", flush=True)
+            return
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                try:
+                    raw = conn.recv(512).decode("utf-8", errors="replace").strip()
+                    cmd = raw.upper()
+                    if cmd == "RESET":
+                        for sc in list(_STATE["sidecars"].values()):
+                            sc.reset_telemetry()
+                        _STATE["capture_buf"].clear()
+                        resp = {"ok": True}
+                    elif cmd.startswith("CAPTURE_SAVE "):
+                        import numpy as np
+
+                        out_name = raw.split(" ", 1)[1].strip()
+                        cap_dir = env_capture_dir()
+                        if not cap_dir:
+                            resp = {"ok": False, "error": "BERYL_CAPTURE_DIR not set"}
+                        else:
+                            buf = _STATE["capture_buf"]
+                            if not buf:
+                                resp = {"ok": False, "error": "capture buffer empty"}
+                            else:
+                                max_site = max(buf.keys()) + 1
+                                dim = next(iter(buf.values())).shape[0]
+                                arr = np.zeros((max_site, dim), dtype=np.float32)
+                                for s_idx, vec in buf.items():
+                                    arr[s_idx] = vec
+                                out_p = Path(cap_dir) / out_name
+                                out_p.parent.mkdir(parents=True, exist_ok=True)
+                                np.save(out_p, arr)
+                                n_cap = len(buf)
+                                buf.clear()
+                                resp = {"ok": True, "path": str(out_p), "shape": list(arr.shape), "sites": n_cap}
+                    else:
+                        snap = {k: sc.get_telemetry() for k, sc in list(_STATE["sidecars"].items())}
+                        resp = {"ok": True, "devices": snap}
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except Exception as exc:
+                    try:
+                        conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+
+    t = threading.Thread(target=_serve, name="beryl-telemetry", daemon=True)
+    t.start()
 
 
 def validate_startup_env() -> str | None:
@@ -365,8 +462,10 @@ def get_or_create_sidecar(
             cuda_graph_safe=True,
             per_request_gate=per_req,
             default_gate=def_gate,
+            telemetry=(bool(env_telemetry_sock()) or None),
         )
         _STATE["sidecars"][key] = sc
+        _start_telemetry_server_once()
         n_act = sum(1 for x in sc.table.active_sites if x)
         print(
             f"[beryl-sglang] loaded {path_str} "
@@ -421,7 +520,7 @@ def _patch_tokenizer_manager(mod: Any) -> None:
         return
     orig_gen = cls.generate_request
 
-    async def _wrapped_generate_request(self, obj, request=None):
+    def _wrapped_generate_request(self, obj, request=None):
         if env_per_request() and hasattr(obj, "cache_salt"):
             gate = _CURRENT_REQ_GATE.get()
             if gate is None and request is not None:
@@ -434,7 +533,7 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                 obj.cache_salt = [salt for _ in obj.cache_salt]
             else:
                 obj.cache_salt = salt
-        return await orig_gen(self, obj, request=request)
+        return orig_gen(self, obj, request=request)
 
     cls.generate_request = _wrapped_generate_request
     _STATE["patched_mods"].add("tokenizer_manager")
@@ -749,6 +848,7 @@ def _patch_qwen3_5(mod: Any) -> None:
                     site0 = 2 * self._beryl_layer_id
 
                     def _beryl_attn_finish(hidden_states, forward_batch, _orig=orig_attn_finish, _site=site0):
+                        _maybe_capture_last_token(hidden_states, _site, forward_batch)
                         sc = get_or_create_sidecar(hidden_states.device)
                         if sc.table.active_sites[_site]:
                             tp_size, _, _ = _resolve_tp_info()
@@ -765,23 +865,32 @@ def _patch_qwen3_5(mod: Any) -> None:
                     orig_ffn_exit = ffn_b.exit
                     site1 = 2 * self._beryl_layer_id + 1
 
+                    class _FfnExitProxy:
+                        __slots__ = ("_inner", "_fb", "_site")
+
+                        def __init__(self, inner: Any, fb: Any, site: int) -> None:
+                            self._inner = inner
+                            self._fb = fb
+                            self._site = site
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(self._inner, name)
+
+                        def finish(self, hidden_states: torch.Tensor) -> torch.Tensor:
+                            _maybe_capture_last_token(hidden_states, self._site, self._fb)
+                            sc = get_or_create_sidecar(hidden_states.device)
+                            if sc.table.active_sites[self._site]:
+                                tp_size, _, _ = _resolve_tp_info()
+                                if tp_size <= 1:
+                                    hidden_states = sc.apply_site(hidden_states, self._site)
+                                else:
+                                    self._fb._beryl_pending_site = self._site
+                            return self._inner.finish(hidden_states)
+
                     @contextlib.contextmanager
-                    def _beryl_ffn_exit(forward_batch, _orig=orig_ffn_exit, _site=site1):
+                    def _beryl_ffn_exit(forward_batch, _orig=orig_ffn_exit, _site=site1, _proxy=_FfnExitProxy):
                         with _orig(forward_batch) as exit_obj:
-                            orig_ex_finish = exit_obj.finish
-
-                            def _beryl_ex_finish(hidden_states, _ef=orig_ex_finish, _fb=forward_batch, _s=_site):
-                                sc = get_or_create_sidecar(hidden_states.device)
-                                if sc.table.active_sites[_s]:
-                                    tp_size, _, _ = _resolve_tp_info()
-                                    if tp_size <= 1:
-                                        hidden_states = sc.apply_site(hidden_states, _s)
-                                    else:
-                                        _fb._beryl_pending_site = _s
-                                return _ef(hidden_states)
-
-                            exit_obj.finish = _beryl_ex_finish
-                            yield exit_obj
+                            yield _proxy(exit_obj, forward_batch, _site)
 
                     ffn_b.exit = _beryl_ffn_exit
 

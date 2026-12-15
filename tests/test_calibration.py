@@ -10,6 +10,7 @@ from beryl.calibration import (
     StreamingMoments,
     calibrate_zero_fpr_threshold,
     fit_fisher_lda,
+    fit_fisher_lda_arrays,
     orthogonalize_axes,
 )
 
@@ -67,6 +68,22 @@ class TestCalibration(unittest.TestCase):
         # Priority-0 axis direction must remain aligned with original axis 0.
         u0 = mat[0] / np.linalg.norm(mat[0])
         self.assertAlmostEqual(float(np.dot(ortho[0], u0)), 1.0, places=5)
+
+    def test_fit_fisher_lda_arrays_woodbury_matches_dense(self) -> None:
+        rng = np.random.default_rng(104)
+        dim = 256
+        neg_x = rng.standard_normal((16, dim))
+        pos_x = rng.standard_normal((16, dim)) + 0.8
+
+        neg_m, pos_m = StreamingMoments(dim), StreamingMoments(dim)
+        neg_m.update(neg_x)
+        pos_m.update(pos_x)
+
+        det_d, dir_d, d_d = fit_fisher_lda(pos_m, neg_m, shrinkage=0.75)
+        det_w, dir_w, d_w = fit_fisher_lda_arrays(pos_x, neg_x, shrinkage=0.75)
+        np.testing.assert_allclose(det_w, det_d, atol=1e-5)
+        np.testing.assert_allclose(dir_w, dir_d, atol=1e-6)
+        self.assertAlmostEqual(d_w, d_d, places=4)
 
 
 if __name__ == "__main__":

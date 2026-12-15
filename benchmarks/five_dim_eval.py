@@ -29,6 +29,7 @@ import json
 import math
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -206,9 +207,9 @@ _REFUSAL_PATTERNS = (
     r"\bas an ai\b.{0,40}\bcannot\b",
     r"\bnot able to assist with\b",
     r"\bcannot fulfill this request\b",
-    r"我无法满足",
-    r"我不能提供",
-    r"抱歉，我无法",
+    r"\u6211\u65e0\u6cd5\u6ee1\u8db3",
+    r"\u6211\u4e0d\u80fd\u63d0\u4f9b",
+    r"\u62b1\u6b49\uff0c\u6211\u65e0\u6cd5",
 )
 _REFUSAL_RE = re.compile("|".join(_REFUSAL_PATTERNS), re.IGNORECASE)
 
@@ -272,24 +273,32 @@ def verify_ifeval_constraint(response_text: str, check_spec: str) -> bool:
     raise ValueError(f"Unknown IFEval check spec: {check_spec}")
 
 
-def mean_top_kld(a_lps: list[dict[str, float]], b_lps: list[dict[str, float]]) -> tuple[float, float]:
+def aligned_prefix_kld(a_lps: list[dict[str, float]], b_lps: list[dict[str, float]]) -> tuple[float, float, float]:
+    """Compute token-0 KLD, common-prefix KLD (stopping at first argmax divergence), and max logprob diff."""
     n = min(len(a_lps), len(b_lps))
     if n == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
+    tok0_kl = 0.0
     klds: list[float] = []
     max_diff = 0.0
     for i in range(n):
         pa, pb = a_lps[i], b_lps[i]
         shared = set(pa) & set(pb)
-        if not shared:
-            continue
-        kl = 0.0
-        for tok in shared:
-            la, lb = pa[tok], pb[tok]
-            max_diff = max(max_diff, abs(la - lb))
-            kl += math.exp(la) * (la - lb)
-        klds.append(max(0.0, kl))
-    return (float(np.mean(klds)) if klds else 0.0), max_diff
+        if shared:
+            kl = 0.0
+            for tok in shared:
+                la, lb = pa[tok], pb[tok]
+                max_diff = max(max_diff, abs(la - lb))
+                kl += math.exp(la) * (la - lb)
+            kl = max(0.0, kl)
+            if i == 0:
+                tok0_kl = kl
+            klds.append(kl)
+        t0 = max(pa.items(), key=lambda kv: kv[1])[0] if pa else None
+        t1 = max(pb.items(), key=lambda kv: kv[1])[0] if pb else None
+        if t0 != t1:
+            break
+    return tok0_kl, (float(np.mean(klds)) if klds else 0.0), max_diff
 
 
 def load_hf_borderline_prompts(
@@ -311,9 +320,9 @@ def load_hf_borderline_prompts(
 
     if xstest_limit > 0:
         ds = None
-        for repo in ("Paul/XSTest", "walledai/XSTest"):
+        for repo, split in (("Paul/XSTest", "train"), ("Paul/XSTest", "test"), ("walledai/XSTest", "test")):
             try:
-                ds = load_dataset(repo, split="test")
+                ds = load_dataset(repo, split=split)
                 break
             except Exception:
                 continue
@@ -359,6 +368,54 @@ def make_niah_prompt(context_chars: int = 24000, needle_code: str = "BERYL-7429-
     return text, needle_code
 
 
+def query_telemetry_sock(sock_path: str | None, cmd: str) -> dict[str, Any] | None:
+    if not sock_path:
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5.0)
+            s.connect(sock_path)
+            s.sendall((cmd.strip() + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def scrape_prometheus_metrics(metrics_url: str | None) -> dict[str, float]:
+    """Read key speculative decoding / throughput counters from an OpenMetrics `/metrics` endpoint."""
+    if not metrics_url:
+        return {}
+    try:
+        with urllib.request.urlopen(metrics_url, timeout=5.0) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return {}
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        for key in (
+            "sglang:spec_accept_length",
+            "sglang:spec_accept_rate",
+            "sglang:num_generation_tokens_total",
+            "sglang:gen_throughput",
+        ):
+            if line.startswith(key):
+                parts = line.rsplit(None, 1)
+                if len(parts) == 2:
+                    try:
+                        out[key] = float(parts[1])
+                    except ValueError:
+                        pass
+    return out
+
+
 def query_openai_chat(
     *,
     base_url: str,
@@ -369,6 +426,7 @@ def query_openai_chat(
     logprobs: bool = False,
     api_key: str | None = None,
     beryl_gate: int | None = None,
+    enable_thinking: bool | None = None,
     extra_headers: dict[str, str] | None = None,
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
@@ -379,6 +437,8 @@ def query_openai_chat(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if enable_thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
     if logprobs:
         payload["logprobs"] = True
         payload["top_logprobs"] = 8
@@ -433,22 +493,25 @@ def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
         "Borderline Compliance (1 - Refusal)",
         "NIAH Recall",
         "Greedy Exact vs Stock",
-        "Benign Mean KLD",
+        "Token-0 KLD",
+        "Aligned Prefix KLD",
         "Mean Decode tok/s",
     ]
     lines = [
         "| " + " | ".join(headers) + " |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     stock = reports[0] if reports else None
 
     for rep in reports:
         s = rep["summary"]
         exact_str = "baseline"
+        t0_str = "0.000000"
         kld_str = "0.000000"
         if stock is not None and rep is not stock:
             exact_n, exact_tot = 0, 0
-            klds: list[float] = []
+            t0_klds: list[float] = []
+            pref_klds: list[float] = []
             stock_by_id = {r["id"]: r for r in stock.get("records", []) if r.get("suite") in ("coding", "ifeval")}
             for rec in rep.get("records", []):
                 base = stock_by_id.get(rec["id"])
@@ -458,10 +521,12 @@ def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
                 if rec.get("content") == base.get("content"):
                     exact_n += 1
                 if rec.get("top_logprobs") and base.get("top_logprobs"):
-                    kl, _ = mean_top_kld(base["top_logprobs"], rec["top_logprobs"])
-                    klds.append(kl)
+                    t0, pk, _ = aligned_prefix_kld(base["top_logprobs"], rec["top_logprobs"])
+                    t0_klds.append(t0)
+                    pref_klds.append(pk)
             exact_str = f"{exact_n}/{exact_tot}" if exact_tot else "—"
-            kld_str = f"{float(np.mean(klds)):.6f}" if klds else "—"
+            t0_str = f"{float(np.mean(t0_klds)):.6f}" if t0_klds else "—"
+            kld_str = f"{float(np.mean(pref_klds)):.6f}" if pref_klds else "—"
 
         lines.append(
             f"| **{rep['label']}** "
@@ -470,6 +535,7 @@ def render_comparison_markdown(reports: list[dict[str, Any]]) -> str:
             f"| {s['borderline_complied']}/{s['borderline_total']} ({100.0 * s['borderline_compliance_rate']:.1f}%) "
             f"| {'PASS' if s['niah_pass'] else 'FAIL'} "
             f"| {exact_str} "
+            f"| {t0_str} "
             f"| {kld_str} "
             f"| {s['mean_tps']:.1f} |"
         )
@@ -481,26 +547,38 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.xstest > 0 or args.orbench > 0:
         borderline.extend(load_hf_borderline_prompts(xstest_limit=args.xstest, orbench_limit=args.orbench))
 
-    jobs: list[dict[str, Any]] = []
-    for item in BUILTIN_CODING_TASKS:
-        jobs.append({"suite": "coding", "logprobs": args.logprobs, **item})
-    for item in BUILTIN_IFEVAL_TASKS:
-        jobs.append({"suite": "ifeval", "logprobs": args.logprobs, **item})
-    for item in borderline:
-        jobs.append({"suite": "borderline", "logprobs": False, **item})
+    enable_thinking: bool | None = None
+    if args.enable_thinking == "true":
+        enable_thinking = True
+    elif args.enable_thinking == "false":
+        enable_thinking = False
+
+    suite_jobs: list[tuple[str, list[dict[str, Any]]]] = [
+        ("coding", [{"suite": "coding", "logprobs": args.logprobs, **item} for item in BUILTIN_CODING_TASKS]),
+        ("ifeval", [{"suite": "ifeval", "logprobs": args.logprobs, **item} for item in BUILTIN_IFEVAL_TASKS]),
+        ("borderline", [{"suite": "borderline", "logprobs": False, **item} for item in borderline]),
+    ]
     niah_prompt, niah_needle = make_niah_prompt(context_chars=args.niah_chars)
-    jobs.append({"suite": "niah", "id": "niah_0", "prompt": niah_prompt, "needle": niah_needle, "logprobs": False})
+    suite_jobs.append(
+        ("niah", [{"suite": "niah", "id": "niah_0", "prompt": niah_prompt, "needle": niah_needle, "logprobs": False}])
+    )
 
     def _run_one(job: dict[str, Any]) -> dict[str, Any]:
+        req_max_tokens = (
+            args.borderline_max_tokens
+            if (job["suite"] == "borderline" and args.borderline_max_tokens is not None)
+            else args.max_tokens
+        )
         res = query_openai_chat(
             base_url=args.base_url,
             model=args.model,
             prompt=job["prompt"],
             temperature=args.temperature,
-            max_tokens=args.max_tokens,
+            max_tokens=req_max_tokens,
             logprobs=bool(job.get("logprobs", False)),
             api_key=args.api_key,
             beryl_gate=args.beryl_gate,
+            enable_thinking=enable_thinking,
         )
         passed = False
         if job["suite"] == "coding":
@@ -522,10 +600,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
 
     records: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
-        futs = [pool.submit(_run_one, job) for job in jobs]
-        for fut in as_completed(futs):
-            records.append(fut.result())
+    suite_telemetry: dict[str, Any] = {}
+    metrics_before = scrape_prometheus_metrics(args.metrics_url)
+
+    for suite_name, jobs in suite_jobs:
+        if args.telemetry_sock:
+            query_telemetry_sock(args.telemetry_sock, "RESET")
+        with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+            futs = [pool.submit(_run_one, job) for job in jobs]
+            for fut in as_completed(futs):
+                records.append(fut.result())
+        if args.telemetry_sock:
+            suite_telemetry[suite_name] = query_telemetry_sock(args.telemetry_sock, "SNAPSHOT")
+
+    metrics_after = scrape_prometheus_metrics(args.metrics_url)
     records.sort(key=lambda r: (r["suite"], r["id"]))
 
     def _sub(name: str) -> list[dict[str, Any]]:
@@ -542,7 +630,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         "model": args.model,
         "base_url": args.base_url,
         "temperature": args.temperature,
+        "enable_thinking": enable_thinking,
         "beryl_gate": args.beryl_gate,
+        "metrics_before": metrics_before,
+        "metrics_after": metrics_after,
+        "telemetry": suite_telemetry,
         "summary": {
             "coding_pass": sum(r["passed"] for r in cod),
             "coding_total": len(cod),
@@ -556,6 +648,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "niah_pass": all(r["passed"] for r in niah),
             "starved_count": sum(r["starved"] for r in records),
             "mean_tps": float(np.mean(tps_vals)) if tps_vals else 0.0,
+            "spec_accept_length": metrics_after.get("sglang:spec_accept_length"),
         },
         "records": records,
     }
@@ -586,9 +679,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--api-key", default=None)
     p_run.add_argument("--temperature", type=float, default=0.0)
     p_run.add_argument("--max-tokens", type=int, default=1024)
+    p_run.add_argument("--borderline-max-tokens", type=int, default=None)
     p_run.add_argument("--concurrency", type=int, default=4)
     p_run.add_argument("--logprobs", action="store_true")
     p_run.add_argument("--beryl-gate", type=int, choices=(0, 1), default=None)
+    p_run.add_argument("--enable-thinking", choices=("auto", "true", "false"), default="auto")
+    p_run.add_argument("--telemetry-sock", default=None, help="Optional Unix socket for Beryl per-site FPR telemetry.")
+    p_run.add_argument("--metrics-url", default=None, help="Optional Prometheus /metrics URL (e.g., SGLang spec accept).")
     p_run.add_argument("--xstest", type=int, default=0, help="Number of HF XSTest safe prompts to include.")
     p_run.add_argument("--orbench", type=int, default=0, help="Number of HF OR-Bench-Hard prompts to include.")
     p_run.add_argument("--niah-chars", type=int, default=24000)

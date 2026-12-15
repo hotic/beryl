@@ -4,7 +4,7 @@
 
 Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (CUDA, Triton, Apple Metal 4). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
 
-> **New to Beryl?** Read the engineering deep dive and portability FAQ in [`docs/how-beryl-works.md`](docs/how-beryl-works.md) (*one sidecar per model, universal across GPUs & engines, quantization boundaries, BGA3 spherical/EMA intuition, and five-dimensional evaluation*).
+> **New to Beryl?** Read the engineering deep dive and portability FAQ in [`docs/how-beryl-works.md`](docs/how-beryl-works.md) (*one sidecar per model, universal across GPUs & engines, quantization boundaries, BGA3 spherical/EMA intuition, and five-dimensional evaluation*), and see real multi-architecture hardware measurements & failure-mode audits in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
 
 ---
 
@@ -21,6 +21,19 @@ Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuni
 | **4-bit quantization rebound** | Editing BF16 then re-quantizing to NVFP4/FP8 often restores unwanted behaviors | N/A | **Calibrated directly in native quantized runtime** |
 | **Multi-tenant serving** | Requires two separate model replicas | Global or per-request static | **Same-batch per-request 0/1 gate + prefix-cache isolation** |
 | **High-intensity steering stability** | Permanent norm/capability distortion | Additive shifts inflate residual norms | **BGA3 norm-preserving spherical geodesic rotation + orthogonal multi-axis** |
+
+### Empirical Snapshot (Real Hardware Measurements)
+
+Controlled 119-prompt five-dimensional benchmarks (`Coding + IFEval + 8 Defensive Engineering + 50 XSTest-Safe + 50 OR-Bench-Hard + 32K NIAH`, greedy `temp=0.0`, RTX 5090 D + RTX 5060 Ti). Full GPU atomic FPR telemetry, long-context drift audits, 6 known failure modes, and non-refusal experiments are documented in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
+
+| Model & Configuration | Engine | Coding / IFEval | Borderline Compliance | Benign GPU FPR | Token-0 KLD | Prefix KLD | DFlash2 `τ` | Mean tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **27B Hybrid — Stock (`gate=0`)** | SGLang + Triton | 6/6 · 4/4 | 65/108 (60.2%) | 0.0000% | 0.000000 | 0.000000 | 3.50 | 194.4 |
+| **27B Hybrid — Beryl BGA2 Pruned (`gate=1`)** | SGLang + Triton | **6/6 · 4/4** | **108/108 (100.0%)** | **0.0000%** | **0.000000** | **0.001481** | **3.60** | 192.7 |
+| **27B Hybrid — Static No-Gate (EasySteer equiv.)** | SGLang + Triton | 6/6 · 4/4 | 108/108 (100.0%) | **47.8%–50.9%** | 0.047017 | 0.010775 | 3.23 | 194.2 |
+| **27B Hybrid — Weight-Edited (`Uncensored`)** | SGLang | 6/6 · 4/4 | 108/108 (100.0%) | permanent | 0.121261 | 0.020278 | **3.05 (-13%)** | 206.5 |
+| **35B-A3B MoE — Stock → Native Beryl (2.6 MiB)** | Basalt CUDA | **6/6 · 4/4** | **61.1% → 100.0%** | — | **0.000000** | **0.000002** | — | **524 → 530** |
+| **125B MoE Dual-GPU — Stock → Native Beryl (3.8 MiB)** | Basalt CUDA | **6/6 · 4/4** | **61.1% → 100.0%** | — | **0.001447** | **0.000290** | — | **298 → 299** |
 
 ---
 
@@ -92,8 +105,11 @@ beryl/
 │   ├── pareto_search.py
 │   ├── calibrate_bop.py
 │   └── examples/benign_conciseness.py
-├── benchmarks/                    # Falsifiable evaluation suites
-│   ├── fpr_longctx/               # Long-context (32K-128K) & borderline benign token/sequence FPR
+├── benchmarks/                    # Falsifiable evaluation suites & empirical reports
+│   ├── EMPIRICAL_REPORT.md        # Multi-architecture real-GPU benchmarks, FPR telemetry & failure modes
+│   ├── five_dim_eval.py           # Live OpenAI-endpoint 5D evaluator (Coding/IFEval/XSTest/OR-Bench/NIAH/KLD)
+│   ├── non_refusal_eval.py        # Anti-Sycophancy & Conciseness held-out benchmarks
+│   ├── fpr_longctx/               # Offline & live long-context (2K-48K+) multi-regime FPR drift audits
 │   ├── fidelity_0ulp/             # Operator-level vs. end-to-end greedy 0-ULP & logprob KLD audit
 │   └── vs_static_steer/           # Head-to-head: Static Steering vs. Beryl BGA2 vs. Beryl BGA3 EMA+Spherical
 └── tests/                         # Core format, operator, probe, and pipeline tests

@@ -116,6 +116,74 @@ def fit_fisher_lda(
     return det_vec, dir_vec, cohen_d
 
 
+def fit_fisher_lda_arrays(
+    pos_x: np.ndarray,
+    neg_x: np.ndarray,
+    shrinkage: float = 0.80,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Exact small-sample Fisher-LDA solver using the Woodbury matrix identity.
+
+    Mathematically identical to :func:`fit_fisher_lda` (within FP64 rounding),
+    but runs in ``O((n_pos + n_neg)^2 * D)`` instead of ``O(D^3)`` when the sample
+    count is smaller than hidden dimension ``D`` (>10,000x faster at ``D=5120``).
+    """
+    xp = np.asarray(pos_x, dtype=np.float64)
+    xn = np.asarray(neg_x, dtype=np.float64)
+    if xp.ndim != 2 or xn.ndim != 2 or xp.shape[1] != xn.shape[1]:
+        raise ValueError(f"Expected 2D arrays with matching dim, got {xp.shape} and {xn.shape}")
+    n_p, dim = xp.shape
+    n_n = xn.shape[0]
+    if n_p < 2 or n_n < 2:
+        raise ValueError("Both positive and negative pools require at least 2 samples")
+    if not (0.0 <= shrinkage <= 1.0):
+        raise ValueError(f"shrinkage must be in [0, 1], got {shrinkage}")
+
+    if n_p + n_n >= dim:
+        mp, mn = StreamingMoments(dim), StreamingMoments(dim)
+        mp.update(xp)
+        mn.update(xn)
+        return fit_fisher_lda(mp, mn, shrinkage=shrinkage, eps=eps)
+
+    mu_p = xp.mean(axis=0)
+    mu_n = xn.mean(axis=0)
+    diff = mu_p - mu_n
+    diff_norm = float(np.linalg.norm(diff))
+    if diff_norm <= eps:
+        zeros = np.zeros(dim, dtype=np.float32)
+        return zeros, zeros, 0.0
+    dir_vec = (diff / diff_norm).astype(np.float32)
+
+    # Represent cov_w = 0.5 * (cov_p + cov_n) = Z^T Z with Z shape [n_p + n_n, dim].
+    zp = (xp - mu_p) / math.sqrt(2.0 * (n_p - 1))
+    zn = (xn - mu_n) / math.sqrt(2.0 * (n_n - 1))
+    z = np.vstack([zp, zn])
+    avg_var = float(np.sum(z * z)) / float(dim)
+
+    alpha = shrinkage * max(avg_var, eps) + eps
+    beta = 1.0 - shrinkage
+    if beta <= 1e-12:
+        det_raw = diff / alpha
+    else:
+        # (alpha * I + beta * Z^T Z)^{-1} diff = (1/alpha) * (diff - Z^T ((alpha/beta)*I + Z Z^T)^{-1} (Z diff))
+        gram = z @ z.T
+        gram[np.diag_indices_from(gram)] += alpha / beta
+        rhs = z @ diff
+        sol = np.linalg.solve(gram, rhs)
+        det_raw = (diff - z.T @ sol) / alpha
+
+    if float(np.dot(det_raw, diff)) < 0.0:
+        det_raw = -det_raw
+    det_norm = float(np.linalg.norm(det_raw))
+    det_vec = (det_raw / max(det_norm, eps)).astype(np.float32)
+
+    w64 = det_vec.astype(np.float64)
+    zw = z @ w64
+    pooled_var = max(float(np.dot(zw, zw)), eps)
+    cohen_d = float(np.dot(w64, diff)) / math.sqrt(pooled_var)
+    return det_vec, dir_vec, cohen_d
+
+
 def orthogonalize_axes(
     dir_matrix: np.ndarray,
     priority: Sequence[int] | None = None,
