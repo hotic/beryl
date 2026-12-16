@@ -31,7 +31,7 @@ All integers are unsigned 32-bit little-endian (`<I`); all floating-point values
 | `hdr[3]` | `12` | `n_embd` | Hidden dimension $N > 0$. |
 | `hdr[4]` | `16` | `flags` | Bitmask (see Section 2.2). |
 | `hdr[5]` | `20` | `gen` | Monotonic generation counter for graph-safe hot-reload detection. |
-| `hdr[6]` | `24` | `n_axes` | Ignored (treated as `1`) when `version == 1`. Must satisfy `1 <= n_axes <= 4` for `version == 2`, and `1 <= n_axes <= 8` for `version == 3`. |
+| `hdr[6]` | `24` | `n_axes` | Ignored (treated as `1`) when `version == 1`. Must satisfy `1 <= n_axes <= 4` for `version == 2`, and `1 <= n_axes <= 8` for `version == 3` (or `0` for probe-only `BGA3` containers when `BGA_FLAG_HAS_BOP` is set). |
 | `hdr[7]` | `28` | `axis_modes` | Must be `0` for `version <= 2`. For `version == 3`, packs a 2-bit mode code per axis in bits `[2*a, 2*a + 1]` for `a in [0, 7]` (bits `0..15`), plus optional stage-mask extension flags in bits `16..31`. |
 
 ### 2.2 Header Flags (`hdr[4]`)
@@ -39,8 +39,9 @@ All integers are unsigned 32-bit little-endian (`<I`); all floating-point values
 | Bit | Mask | Name | Meaning |
 |---:|---:|---|---|
 | `0` | `0x01` | `BGA_FLAG_HAS_DET` | File includes a separate detector tensor `det_v` after `dir_v`. |
-| `1` | `0x02` | `BGA_FLAG_GATE_RELU` | ReLU excess clamping enabled (standard). |
-| `2` | `0x04` | `BGA_FLAG_HAS_EXT` | Optional BGA3 trailing extension block follows `det_v` (Section 2.4). |
+| `1` | `0x02` | `BGA_FLAG_GATE_RELU` | When set, clamps excess via `max(val - c, floor)`; when clear, uses unclamped `val - c`. |
+| `2` | `0x04` | `BGA_FLAG_HAS_EXT` | Optional BGA3 trailing extension block (`BGX3`) follows `det_v` (Section 2.4). |
+| `3` | `0x08` | `BGA_FLAG_HAS_BOP` | Optional tail-appended `BOP1` read-only overthinking probe chunk follows `BGX3` (Section 2.5). |
 
 ### 2.3 Core Tensor Payload
 
@@ -71,9 +72,16 @@ When `version >= 3` and `(flags & BGA_FLAG_HAS_EXT) != 0`, a tagged extension bl
   - `tap_mu` (`float32[n_tap_sites]`), `tap_inv_sd` (`float32[n_tap_sites]`): per-tap accumulation rule:
     - When `tap_inv_sd[i] > 0`: accumulates normalized z-score $(\langle y_{s_i}, d_{s_i, a} \rangle - \mu_i) \cdot \text{inv\_sd}_i$.
     - When `tap_inv_sd[i] < 0`: **consensus vote mode**, accumulating $+1.0$ iff $\langle y_{s_i}, d_{s_i, a} \rangle > \mu_i$ (allowing clean $K$-of-$M$ cross-layer voting where `agg_thresh = K - 0.5`).
-  - When `ema_alpha == 1.0` and `k_consec == 1`, the gate operates as a **stateless intra-forward cross-layer consensus gate** (resets automatically at the first tap site for each token row, requiring zero cross-request state and preserving exact compatibility with speculative verification and CUDA Graphs).
+  - **Runtime stateless consensus contract**: Production serving runtimes (CUDA, Triton, vLLM, SGLang, Metal, MLX, llama.cpp) execute stateless intra-forward cross-layer consensus (`ema_alpha == 1.0` and `k_consec == 1`), which resets at the first tap site per token row and preserves exact compatibility with prefix caching, speculative decoding rollback, and CUDA Graphs. Runtime loaders MUST reject stateful `AggGateSpec` (`ema_alpha != 1.0` or `k_consec != 1`) with an explicit error rather than silently ignoring those fields; stateful cross-token EMA remains supported by the offline Python oracle (`beryl.ops.apply_bga_sequence`).
 
 Because the extension block is strictly appended after `det_v`, legacy v3 parsers that do not inspect `BGA_FLAG_HAS_EXT` read identical core tensor offsets.
+
+### 2.5 Optional Tail-Appended Read-Only Probe Chunk (`BOP1`) & Cache-Salt Digest
+
+Immediately after the `BGX3` block (or after core tensors when `BGA_FLAG_HAS_EXT == 0`), a `.bga` file MAY embed one `BOP1` chunk (`BGA_FLAG_HAS_BOP`). The embedded chunk is a byte-for-byte valid standalone `.bop` payload whose `(n_layers, n_embd)` MUST match the enclosing `.bga` header.
+
+- **Probe-only container**: Setting `version = 3, n_axes = 0` with `BGA_FLAG_HAS_BOP` produces a compact (~50 KB) zero-residual `.bga` container with 0 bytes of core tensor payload.
+- **Residual-only Prefix-Cache digest**: Serving engines compute the 12-hex prefix-cache isolation digest (`__beryl_gate:1:<digest>__`) exclusively over residual-mutating parameters (`flags & ~BGA_FLAG_HAS_BOP`, geometry, modes, stage masks, `params4`, `dir_v`, `det_v`, and compiled `agg_cfg`). Embedding or tuning read-only `.bop` parameters NEVER invalidates cached KV prefixes.
 
 ---
 
@@ -122,16 +130,16 @@ When `y` is loaded into FP32 registers, axes $a = 0, \dots, A - 1$ are evaluated
 #### Mode `LINEAR` (`mode & 1 == 0`)
 
 1. If `has_det`: compute $s_d = \langle y_f, d_{s,a} \rangle$. Skip axis if $s_d \le \text{thresh}_{s,a}$.
-2. Compute $s_r = \langle y_f, r_{s,a} \rangle$ and:
-   $$\text{coeff} = w_{s,a} \cdot \max(s_r - c_{s,a},\ \text{floor}_{s,a})$$
+2. Compute $s_r = \langle y_f, r_{s,a} \rangle$, excess $e = \max(s_r - c_{s,a},\ \text{floor}_{s,a})$ if `BGA_FLAG_GATE_RELU` else $(s_r - c_{s,a})$, and:
+   $$\text{coeff} = w_{s,a} \cdot e$$
 3. If $\text{coeff} \ne 0$:
    $$y_f \leftarrow y_f - \text{coeff} \cdot r_{s,a}$$
 
 #### Mode `SPHERICAL` (`mode & 1 == 1`)
 
 1. If `has_det`: compute $s_d = \langle y_f, d_{s,a} \rangle$. Skip axis if $s_d \le \text{thresh}_{s,a}$.
-2. Compute $s_r = \langle y_f, r_{s,a} \rangle$, $\|y_f\|_2^2 = \langle y_f, y_f \rangle$, and drive signal $\sigma = s_d$ (if `has_det`) else $s_r$:
-   $$\theta_{\text{raw}} = w_{s,a} \cdot \max(\sigma - c_{s,a},\ \text{floor}_{s,a})$$
+2. Compute $s_r = \langle y_f, r_{s,a} \rangle$, $\|y_f\|_2^2 = \langle y_f, y_f \rangle$, drive signal $\sigma = s_d$ (if `has_det`) else $s_r$, and excess $e = \max(\sigma - c_{s,a},\ \text{floor}_{s,a})$ if `BGA_FLAG_GATE_RELU` else $(\sigma - c_{s,a})$:
+   $$\theta_{\text{raw}} = w_{s,a} \cdot e$$
 3. Let $R = \|y_f\|_2$, $s_\perp = \sqrt{\max(\|y_f\|_2^2 - s_r^2,\ 0)}$, and $\phi = \arccos(\text{clamp}(s_r / R, -1, 1))$.
    Skip if $|\theta_{\text{raw}}| \le 10^{-8}$, $\|y_f\|_2^2 \le 10^{-24}$, or $s_\perp \le 10^{-6} R$.
 4. Clamp rotation angle safely away from the poles:

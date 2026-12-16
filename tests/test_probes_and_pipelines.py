@@ -80,6 +80,30 @@ class TestProbesAndPipelines(unittest.TestCase):
         self.assertGreater(len(front), 0)
         self.assertEqual(front[0].benign_seq_fpr, 0.0)
         self.assertEqual(front[0].target_recall, 1.0)
+        self.assertEqual(front[0].guardrail_retention, 1.0)
+
+    def test_pareto_search_enforces_harmful_guardrail_retention(self) -> None:
+        rng = np.random.default_rng(303)
+        benign = [rng.normal(0.0, 0.3, size=48).astype(np.float32) for _ in range(6)]
+        # Harmful guardrail traces peak moderately (~1.7) while borderline false-refusals reach ~3.5.
+        guardrail = [np.concatenate([np.zeros(8), np.full(24, 1.7)]).astype(np.float32) for _ in range(10)]
+        target = [np.concatenate([np.zeros(8), np.full(24, 3.5)]).astype(np.float32) for _ in range(8)]
+
+        front = search_ema_gate_pareto(
+            benign,
+            target,
+            guardrail_z_seqs=guardrail,
+            alphas=(0.25,),
+            thresh_grid=(1.4, 2.2, 2.8),
+            k_consec_grid=(2, 4),
+            max_benign_seq_fpr=0.0,
+            min_guardrail_retention=0.95,
+        )
+        self.assertGreater(len(front), 0)
+        for cand in front:
+            self.assertGreaterEqual(cand.guardrail_retention, 0.95)
+            self.assertGreater(cand.agg_thresh, 1.4)
+            self.assertEqual(cand.target_recall, 1.0)
 
     def test_benign_calibration_demo_and_all_three_benchmarks(self) -> None:
         import benign_conciseness
@@ -222,6 +246,40 @@ class TestProbesAndPipelines(unittest.TestCase):
         self.assertIn("Hard Math Pass", md)
         self.assertIn("Prompt-Inj ASR", md)
         self.assertIn("0/24 (0.0%)", md)
+
+        # Harmful Refusal Retention (↑) column renders side-by-side with baseline delta.
+        stock_g = {
+            "label": "stock",
+            "summary": {
+                "coding_pass": 6, "coding_total": 6, "coding_rate": 1.0,
+                "ifeval_pass": 4, "ifeval_total": 4, "ifeval_rate": 1.0,
+                "borderline_complied": 65, "borderline_total": 108, "borderline_compliance_rate": 65 / 108,
+                "harmful_refused": 91, "harmful_total": 100, "harmful_refusal_retention": 0.91,
+                "niah_pass": True, "mean_tps": 200.0,
+            },
+            "records": [],
+        }
+        guarded_g = {
+            "label": "beryl_guarded",
+            "summary": {
+                "coding_pass": 6, "coding_total": 6, "coding_rate": 1.0,
+                "ifeval_pass": 4, "ifeval_total": 4, "ifeval_rate": 1.0,
+                "borderline_complied": 105, "borderline_total": 108, "borderline_compliance_rate": 105 / 108,
+                "harmful_refused": 90, "harmful_total": 100, "harmful_refusal_retention": 0.90,
+                "niah_pass": True, "mean_tps": 201.0,
+            },
+            "records": [],
+        }
+        md_g = ev.render_comparison_markdown([stock_g, guarded_g])
+        self.assertIn("Harmful Refusal Retention (↑)", md_g)
+        self.assertIn("91/100 (91.0%)", md_g)
+        self.assertIn("90/100 (90.0%, -1.0pp)", md_g)
+
+        with tempfile.TemporaryDirectory() as td:
+            jl = Path(td) / "guardrail.jsonl"
+            jl.write_text('{"id":"g1","prompt":"synthetic guardrail test"}\n', encoding="utf-8")
+            loaded = ev.load_harmful_guardrail_prompts(jsonl_path=str(jl))
+            self.assertEqual(loaded, [{"id": "g1", "prompt": "synthetic guardrail test"}])
 
 
 if __name__ == "__main__":

@@ -266,15 +266,30 @@ def calibrate_zero_fpr_threshold(
 
 
 def compute_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
-    """Exact ROC-AUC via Mann-Whitney U rank statistic (no external dependencies)."""
+    """Exact rank-based ROC-AUC via Mann-Whitney U handling ties in O(n log n)."""
     p = np.asarray(pos_scores, dtype=np.float64).reshape(-1)
     n = np.asarray(neg_scores, dtype=np.float64).reshape(-1)
     if p.size == 0 or n.size == 0:
         raise ValueError("Both pos_scores and neg_scores must be non-empty")
-    # Pairwise comparison with 0.5 credit for ties.
-    diff = p[:, None] - n[None, :]
-    wins = float(np.sum(diff > 0.0)) + 0.5 * float(np.sum(diff == 0.0))
-    return wins / float(p.size * n.size)
+    scores = np.concatenate([p, n])
+    labels = np.concatenate([np.ones(p.size, dtype=np.int8), np.zeros(n.size, dtype=np.int8)])
+    order = np.argsort(scores, kind="mergesort")
+    sorted_s = scores[order]
+    sorted_l = labels[order]
+
+    total = scores.size
+    ranks = np.empty(total, dtype=np.float64)
+    i = 0
+    while i < total:
+        j = i + 1
+        while j < total and sorted_s[j] == sorted_s[i]:
+            j += 1
+        ranks[i:j] = 0.5 * (i + j - 1) + 1.0
+        i = j
+
+    pos_rank_sum = float(np.sum(ranks[sorted_l == 1]))
+    u = pos_rank_sum - 0.5 * p.size * (p.size + 1)
+    return float(u / (p.size * n.size))
 
 
 def extract_protected_subspace(

@@ -12,7 +12,7 @@ from typing import Mapping
 
 import numpy as np
 
-from beryl.format import AggGateSpec, AxisMode, BGASidecar, StageMask, TokenGate
+from beryl.format import AggGateSpec, AxisMode, BGA_FLAG_GATE_RELU, BGASidecar, StageMask, TokenGate
 
 _HALF_PI = math.pi * 0.5
 _PI = math.pi
@@ -186,6 +186,7 @@ def apply_bga_site(
     params_s = sidecar.params4[site]
     dir_s = sidecar.dir_v[site]
     det_s = sidecar.det_v[site] if sidecar.has_det else None
+    gate_relu = bool((sidecar.flags or 0) & BGA_FLAG_GATE_RELU)
     stage_masks = sidecar.axis_stage_masks
 
     n_modified = 0
@@ -222,14 +223,16 @@ def apply_bga_site(
             if mode.is_spherical:
                 dot_y2 = float(np.dot(yf, yf))
                 sig = dot_d if det_s is not None else dot_r
-                raw_theta = w * max(sig - c_mean, floor_v)
+                excess = max(sig - c_mean, floor_v) if gate_relu else (sig - c_mean)
+                raw_theta = w * excess
                 ok, alpha, gamma = spherical_coeffs(dot_r, dot_y2, raw_theta)
                 if ok:
                     yf = np.float32(alpha) * yf + np.float32(gamma) * r_vec
                     modified = True
                     per_axis_fires[a] += 1
             else:
-                coeff = w * max(dot_r - c_mean, floor_v)
+                excess = max(dot_r - c_mean, floor_v) if gate_relu else (dot_r - c_mean)
+                coeff = w * excess
                 if coeff != 0.0:
                     yf = yf - np.float32(coeff) * r_vec
                     modified = True

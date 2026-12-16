@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
+import hashlib
 from pathlib import Path
 import struct
 from typing import Sequence
@@ -21,6 +22,8 @@ BGA_EXT_VERSION = 1
 BGA_FLAG_HAS_DET = 1 << 0
 BGA_FLAG_GATE_RELU = 1 << 1
 BGA_FLAG_HAS_EXT = 1 << 2
+BGA_FLAG_HAS_BOP = 1 << 3
+BGA_PROBE_TAIL_FLAGS = BGA_FLAG_HAS_BOP
 
 BGA_MAX_AXES_V2 = 4
 BGA_MAX_AXES_V3 = 8
@@ -261,6 +264,37 @@ class BGASidecar:
         if self.det_v is not None and not np.all(np.isfinite(self.det_v)):
             raise ValueError("det_v contains NaN or Inf")
 
+    @property
+    def is_stateless_runtime_compatible(self) -> bool:
+        """Return True iff every BGX3 AggGateSpec uses stateless intra-forward consensus."""
+        return all(
+            abs(float(g.ema_alpha) - 1.0) <= 1e-6 and int(g.k_consec) == 1
+            for g in self.agg_gates
+        )
+
+    def residual_digest(self, length: int = 12) -> str:
+        """Deterministic content hash over residual-mutating parameters only.
+
+        Excludes read-only probe tail flags (`BGA_FLAG_HAS_BOP`) so
+        embedding or tuning `.bop` probes never busts Prefix/Radix KV caches.
+        """
+        eff_flags = int(self.flags or 0) & ~BGA_PROBE_TAIL_FLAGS
+        axis_modes_word = pack_axis_modes(self.axis_modes) if self.version >= 3 else 0
+        stage_masks_word = pack_stage_masks(self.axis_stage_masks, self.n_axes)
+        agg_cfg, _ = compile_agg_cfg(self, require_stateless=False)
+
+        h = hashlib.sha256()
+        h.update(
+            f"v{self.version}:{self.n_layers}:{self.n_embd}:{self.n_axes}:"
+            f"{eff_flags}:{axis_modes_word}:{stage_masks_word}".encode("ascii")
+        )
+        h.update(np.ascontiguousarray(self.params4, dtype="<f4").tobytes())
+        h.update(np.ascontiguousarray(self.dir_v, dtype="<f4").tobytes())
+        if self.has_det and self.det_v is not None:
+            h.update(np.ascontiguousarray(self.det_v, dtype="<f4").tobytes())
+        h.update(np.ascontiguousarray(agg_cfg, dtype="<f4").tobytes())
+        return h.hexdigest()[:length]
+
     def summary(self) -> dict[str, object]:
         per_axis_active = [int(np.count_nonzero(self.params4[:, a, 0] != 0.0)) for a in range(self.n_axes)]
         return {
@@ -271,6 +305,7 @@ class BGASidecar:
             "n_axes": self.n_axes,
             "flags": int(self.flags or 0),
             "has_det": self.has_det,
+            "gate_relu": bool(int(self.flags or 0) & BGA_FLAG_GATE_RELU),
             "has_extension": self.has_extension,
             "gen": self.gen,
             "active_sites": sum(self.active_sites),
@@ -280,13 +315,69 @@ class BGASidecar:
                 [int(m) for m in self.axis_stage_masks] if self.axis_stage_masks is not None else None
             ),
             "n_agg_gates": len(self.agg_gates),
+            "stateless_runtime_compatible": self.is_stateless_runtime_compatible,
+            "residual_digest": self.residual_digest(),
         }
 
 
-def save_bga(path: str | Path, sidecar: BGASidecar) -> Path:
-    """Serialize a validated BGASidecar to disk in BGA v1 / v2 / v3 wire format."""
+def validate_stateless_agg_gates(agg_gates: Sequence[AggGateSpec]) -> None:
+    """Enforce that all BGX3 consensus gates are stateless (`ema_alpha == 1.0`, `k_consec == 1`).
+
+    Production serving runtimes (CUDA, Triton, vLLM, SGLang, Metal, MLX, llama.cpp) execute
+    stateless intra-forward cross-layer consensus to preserve exact compatibility with prefix
+    caching, speculative decoding rollback, and CUDA Graphs. Stateful cross-token EMA gates
+    remain supported by the Python offline oracle (`beryl.ops.apply_bga_sequence`).
+    """
+    for spec in agg_gates:
+        if abs(float(spec.ema_alpha) - 1.0) > 1e-6 or int(spec.k_consec) != 1:
+            raise ValueError(
+                f"Runtime backends only support stateless intra-forward BGX3 consensus "
+                f"(ema_alpha=1.0, k_consec=1); axis {spec.axis_id} has "
+                f"ema_alpha={spec.ema_alpha}, k_consec={spec.k_consec}. "
+                f"Use beryl.ops.apply_bga_sequence for offline cross-token EMA experiments."
+            )
+
+
+def compile_agg_cfg(
+    sidecar: BGASidecar,
+    *,
+    require_stateless: bool = True,
+) -> tuple[np.ndarray, bool]:
+    """Compile BGX3 AggGateSpec list into dense `[2*L, A, 4]` float32 runtime table.
+
+    Shared single source of truth across Triton, vLLM, and MLX backends.
+    Columns per `(site, axis)`: `(flags_f, tap_mu, tap_inv_sd, agg_thresh)` where
+    `flags_f` packs bit0=`IS_TAP`, bit1=`IS_FIRST`, bit2=`REQ_CONSENSUS`.
+    """
+    if require_stateless and sidecar.agg_gates:
+        validate_stateless_agg_gates(sidecar.agg_gates)
+
+    cfg = np.zeros((sidecar.n_sites, sidecar.n_axes, 4), dtype=np.float32)
+    if not sidecar.agg_gates:
+        return cfg, False
+
+    for spec in sidecar.agg_gates:
+        a = int(spec.axis_id)
+        taps = [int(s) for s in spec.tap_sites.tolist()]
+        if not taps:
+            continue
+        first_tap = min(taps)
+        for s_idx, mu, inv_sd in zip(taps, spec.tap_mu.tolist(), spec.tap_inv_sd.tolist()):
+            f = 1 | (2 if s_idx == first_tap else 0)
+            cfg[s_idx, a, 0] = float(f)
+            cfg[s_idx, a, 1] = float(mu)
+            cfg[s_idx, a, 2] = float(inv_sd)
+        for s_idx in range(first_tap, sidecar.n_sites):
+            f_prev = int(cfg[s_idx, a, 0])
+            cfg[s_idx, a, 0] = float(f_prev | 4)
+            cfg[s_idx, a, 3] = float(spec.agg_thresh)
+    return cfg, True
+
+
+def encode_bga_bytes(sidecar: BGASidecar, *, extra_flags: int = 0) -> bytes:
+    """Serialize a validated BGASidecar into BGA v1 / v2 / v3 wire bytes."""
     sidecar.validate()
-    flags = int(sidecar.flags or 0)
+    flags = (int(sidecar.flags or 0) & ~BGA_PROBE_TAIL_FLAGS) | (int(extra_flags) & BGA_PROBE_TAIL_FLAGS)
     if sidecar.det_v is not None:
         flags |= BGA_FLAG_HAS_DET
     if sidecar.has_extension:
@@ -339,39 +430,52 @@ def save_bga(path: str | Path, sidecar: BGASidecar) -> Path:
             chunks.append(np.ascontiguousarray(agg.tap_mu, dtype="<f4").tobytes())
             chunks.append(np.ascontiguousarray(agg.tap_inv_sd, dtype="<f4").tobytes())
 
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(b"".join(chunks))
-    return out_path
+    return b"".join(chunks)
 
 
-def load_bga(
-    path: str | Path,
+def decode_bga_bytes(
+    raw: bytes | memoryview,
+    *,
     expected_layers: int | None = None,
     expected_embd: int | None = None,
-) -> BGASidecar:
-    """Deserialize and validate a BGA v1 / v2 / v3 binary file."""
-    in_path = Path(path)
-    raw = in_path.read_bytes()
+    allow_probe_only: bool = False,
+    source_label: str = "",
+) -> tuple[BGASidecar | None, int, int, int, int]:
+    """Deserialize BGA core + optional BGX3 extension from raw bytes.
+
+    Returns ``(sidecar_or_none, tail_offset, n_layers, n_embd, flags)``.
+    When ``allow_probe_only=True`` and ``version == 3, n_axes == 0`` with probe tail flags
+    set (`BGA_FLAG_HAS_BOP`), returns ``sidecar=None`` with
+    ``tail_offset=32`` so unified bundle loaders can unpack probe-only `.bga` files.
+    """
+    suffix = f" in {source_label}" if source_label else ""
     if len(raw) < 32:
-        raise ValueError(f"BGA file too small ({len(raw)} bytes): {in_path}")
+        raise ValueError(f"BGA file too small ({len(raw)} bytes){suffix}")
 
     magic, version, n_layers, n_embd, flags, gen, hdr_axes, hdr_modes = struct.unpack_from("<8I", raw, 0)
     if magic not in BGA_VALID_MAGICS:
-        raise ValueError(f"Invalid BGA magic {hex(magic)} in {in_path}")
+        raise ValueError(f"Invalid BGA magic {hex(magic)}{suffix}")
     if version not in (1, 2, 3):
-        raise ValueError(f"Unsupported BGA version {version} in {in_path}")
+        raise ValueError(f"Unsupported BGA version {version}{suffix}")
 
     n_axes = 1 if version == 1 else hdr_axes
     max_axes = 1 if version == 1 else (BGA_MAX_AXES_V2 if version == 2 else BGA_MAX_AXES_V3)
-    if n_layers <= 0 or n_embd <= 0 or not (1 <= n_axes <= max_axes):
-        raise ValueError(
-            f"Invalid BGA header geometry (L={n_layers}, N={n_embd}, A={n_axes}) in {in_path}"
-        )
+    if n_layers <= 0 or n_embd <= 0:
+        raise ValueError(f"Invalid BGA header geometry (L={n_layers}, N={n_embd}, A={n_axes}){suffix}")
     if expected_layers is not None and n_layers != expected_layers:
-        raise ValueError(f"Layer count mismatch: file has {n_layers}, expected {expected_layers}")
+        raise ValueError(f"Layer count mismatch: file has {n_layers}, expected {expected_layers}{suffix}")
     if expected_embd is not None and n_embd != expected_embd:
-        raise ValueError(f"Hidden dim mismatch: file has {n_embd}, expected {expected_embd}")
+        raise ValueError(f"Hidden dim mismatch: file has {n_embd}, expected {expected_embd}{suffix}")
+
+    if version == 3 and n_axes == 0 and (flags & BGA_PROBE_TAIL_FLAGS) != 0:
+        if not allow_probe_only:
+            raise ValueError(
+                f"Probe-only BGA container (n_axes=0) requires beryl.load_bundle(){suffix}"
+            )
+        return None, 32, n_layers, n_embd, flags
+
+    if not (1 <= n_axes <= max_axes):
+        raise ValueError(f"Invalid BGA header geometry (L={n_layers}, N={n_embd}, A={n_axes}){suffix}")
 
     n_sites = 2 * n_layers
     p4_count = n_sites * n_axes * 4
@@ -379,7 +483,7 @@ def load_bga(
     has_det = bool(flags & BGA_FLAG_HAS_DET)
     core_bytes = 32 + (p4_count + vec_count + (vec_count if has_det else 0)) * 4
     if len(raw) < core_bytes:
-        raise ValueError(f"Truncated BGA file {in_path}: got {len(raw)} bytes, need >= {core_bytes}")
+        raise ValueError(f"Truncated BGA file{suffix}: got {len(raw)} bytes, need >= {core_bytes}")
 
     off = 32
     params4 = np.frombuffer(raw, dtype="<f4", count=p4_count, offset=off).reshape(n_sites, n_axes, 4).copy()
@@ -402,11 +506,11 @@ def load_bga(
 
     if version >= 3 and (flags & BGA_FLAG_HAS_EXT):
         if len(raw) < off + 20:
-            raise ValueError(f"Truncated BGA3 extension header in {in_path}")
+            raise ValueError(f"Truncated BGA3 extension header{suffix}")
         ext_magic, ext_ver = struct.unpack_from("<2I", raw, off)
         off += 8
         if ext_magic != BGA_EXT_MAGIC_V3 or ext_ver != BGA_EXT_VERSION:
-            raise ValueError(f"Unsupported BGA3 extension header ({hex(ext_magic)}, v{ext_ver})")
+            raise ValueError(f"Unsupported BGA3 extension header ({hex(ext_magic)}, v{ext_ver}){suffix}")
         raw_masks = raw[off : off + BGA_MAX_AXES_V3]
         off += BGA_MAX_AXES_V3
         axis_stage_masks = [StageMask(raw_masks[idx]) for idx in range(n_axes)]
@@ -414,14 +518,14 @@ def load_bga(
         off += 4
         for _ in range(n_agg_gates):
             if len(raw) < off + 24:
-                raise ValueError(f"Truncated AggGateSpec header in {in_path}")
+                raise ValueError(f"Truncated AggGateSpec header{suffix}")
             axis_id, n_taps, ema_alpha, agg_thresh, k_consec, decay_rate = struct.unpack_from(
                 "<2I2f2I", raw, off
             )
             off += 24
             need = n_taps * 12
             if len(raw) < off + need:
-                raise ValueError(f"Truncated AggGateSpec payload in {in_path}")
+                raise ValueError(f"Truncated AggGateSpec payload{suffix}")
             tap_sites = np.frombuffer(raw, dtype="<u4", count=n_taps, offset=off).copy()
             off += n_taps * 4
             tap_mu = np.frombuffer(raw, dtype="<f4", count=n_taps, offset=off).copy()
@@ -441,7 +545,7 @@ def load_bga(
                 )
             )
 
-    return BGASidecar(
+    sidecar = BGASidecar(
         version=version,
         n_layers=n_layers,
         n_embd=n_embd,
@@ -455,3 +559,30 @@ def load_bga(
         agg_gates=agg_gates,
         magic=magic,
     )
+    return sidecar, off, n_layers, n_embd, flags
+
+
+def save_bga(path: str | Path, sidecar: BGASidecar) -> Path:
+    """Serialize a validated BGASidecar to disk in BGA v1 / v2 / v3 wire format."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(encode_bga_bytes(sidecar))
+    return out_path
+
+
+def load_bga(
+    path: str | Path,
+    expected_layers: int | None = None,
+    expected_embd: int | None = None,
+) -> BGASidecar:
+    """Deserialize and validate a BGA v1 / v2 / v3 binary file."""
+    in_path = Path(path)
+    sidecar, _, _, _, _ = decode_bga_bytes(
+        in_path.read_bytes(),
+        expected_layers=expected_layers,
+        expected_embd=expected_embd,
+        allow_probe_only=False,
+        source_label=str(in_path),
+    )
+    assert sidecar is not None
+    return sidecar
