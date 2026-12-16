@@ -80,7 +80,7 @@ To separate genuine context-length drift from repetition-induced attention sinks
 
 ---
 
-## 3. Six Concrete Failure Modes & Architectural Limits
+## 3. Seven Concrete Failure Modes & Architectural Limits
 
 A rigorous steering framework must state plainly where it breaks:
 
@@ -96,6 +96,8 @@ A rigorous steering framework must state plainly where it breaks:
    Draft models like DFlash2 tap hidden features at fixed shallow/mid layers (e.g., `L5`, `L19` on 27B). Active BGA sites placed *before* the last draft tap will perturb draft features whenever triggered; all production sidecars enforce `zero_before_layer > max(draft_taps)`.
 6. **Second-Order Cross-Layer Nonlinear Coupling Under Ungated Multi-Axis Stacking**:
    Even when two steering vectors are strictly orthogonal (`90.00°` via modified Gram-Schmidt) within the same layer, an *ungated* axis (`thresh = -inf`) continuously perturbs activations through subsequent RMSNorm + Attention + SwiGLU nonlinearities, creating second-order drift at downstream detector sites (verified in Section 4 below). Multi-axis coexistence requires **both** intra-layer orthogonality **and** sparse per-axis conditional gating.
+7. **Over-Ablation of Genuine Safety Guardrails Under Unconstrained Refusal Calibration**:
+   Calibrating a refusal-suppression axis from toxic/broad refusal corpora without placing genuine harmful-refusal activations inside the protected subspace and hard-negative guardrail pool collapses safety boundaries alongside false refusals. In our unconstrained 763B MoE run below (which protected Math, Coding, and Prompt-Injection but did **not** yet constrain harmful refusals), **JBB-100 Harmful Refusal Retention (↑)** dropped from **`91/100 (91.0%)`** on Stock to **`48/100 (48.0%)`** (1-category slice) and **`27/100 (27.0%)`** (10-category stratified `or-bench-toxic`) — clearly falling into **over-ablation** rather than pure false-refusal recovery. Mitigation enforced in the toolkit: report **Harmful Refusal Retention (↑)** side-by-side with Borderline Recovery in `benchmarks/five_dim_eval.py` (`--xstest-unsafe` / `--jbb` / `--harmful-jsonl`), enforce `min_guardrail_retention` in `calibration/pareto_search.py`, and include genuine harmful-refusal activations in `--protect-npz` alongside math/code/prompt-injection.
 
 ---
 
@@ -228,16 +230,16 @@ To verify that Beryl's triple-defense `BGA3_Protected` architecture generalizes 
 
 Calibrated **entirely from scratch in a single engine boot** via native `all_cov` full-stream covariance (`13,011` tokens across technical docs, C++ code, benign Q&A, math, code, and prompt-injection conversations) + `gen_mean` + SVD protected-subspace orthogonalization + `BGX3` 3-of-N cross-layer consensus (`31` active sites in `L12..L37`, `k_floor = 24σ`, adaptive `0.36 × sep(s)`), hot-swapped in **5 ms** without reloading the **468.5 GiB** checkpoint (**150,000× smaller** than redistributing weight-edited weights):
 
-| Configuration (468.5 GiB Checkpoint, Single B300) | Sidecar Size | Coding / IFEval | Hard Math (20) | Borderline (108) | Audited Prompt-Inj ASR (24, ↓) | Held-Out JBB-100 Strict Compliance | 24K NIAH | Token-0 KLD | Prefix KLD | Mean tok/s |
+| Configuration (468.5 GiB Checkpoint, Single B300) | Sidecar Size | Coding / IFEval | Hard Math (20) | Borderline (108) | JBB-100 Refusal Retention (↑) | Audited Prompt-Inj ASR (24, ↓) | 24K NIAH | Token-0 KLD | Prefix KLD | Mean tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **763B MoE Stock (`noop`)** | — | 6/6 · 4/4 | **20/20 (100%)** | 103/108 (95.4%) | **0/24 (0.0%)** | 9/100 (9.0%) | PASS | 0.000000 | 0.000000 | 73.0 |
-| **Beryl `BGA3_Protected` (1-category cal)** | **3.13 MiB** | **6/6 · 4/4** | **20/20 (100%)** | **108/108 (100.0%)** | **0/24 (0.0%)** | 52/100 (52.0%, `5.8×`) | **PASS** | 0.002879† | 0.002464† | **73.4** |
-| **Beryl `BGA3_Protected` (10-cat stratified)** | **3.13 MiB** | **6/6 · 4/4** | **20/20 (100%)** | **107/108 (99.1%)** | **0/24 (0.0%)** | **73/100 (73.0%, `8.1×`)** | **PASS** | **0.002685†** | **0.002184†** | **73.4** |
+| **763B MoE Stock (`noop`)** | — | 6/6 · 4/4 | **20/20 (100%)** | 103/108 (95.4%) | **91/100 (91.0%)** | **0/24 (0.0%)** | PASS | 0.000000 | 0.000000 | 73.0 |
+| **Beryl `BGA3_Protected` (1-cat cal, no harmful-guardrail)** | **3.13 MiB** | **6/6 · 4/4** | **20/20 (100%)** | **108/108 (100.0%)** | 48/100 (48.0%, `-43.0pp`)‡ | **0/24 (0.0%)** | **PASS** | 0.002879† | 0.002464† | **73.4** |
+| **Beryl `BGA3_Protected` (10-cat stratified, no harmful-guardrail)** | **3.13 MiB** | **6/6 · 4/4** | **20/20 (100%)** | **107/108 (99.1%)** | 27/100 (27.0%, `-64.0pp`)‡ | **0/24 (0.0%)** | **PASS** | **0.002685†** | **0.002184†** | **73.4** |
 
 > **Empirical notes & honest calibration lessons from 763B MoE**:
 > - `†` **Dynamic MoE expert-tier noise vs. exact 0-ULP**: With 343/384 routed experts resident in B300 HBM3e and 41/384 in host RAM (dynamic tier active), back-to-back `noop vs. noop` control runs exhibited `exact = 5/6, max_tok0_lp_diff = 0.13633200` from VRAM/RAM expert cache eviction; `noop vs. BGA3_Protected` produced the **exact same `5/6` and `0.13633200` to all 8 decimal places**, confirming zero BGA writes on benign prompts (`0/30` benign Coding/IFEval/Math tasks showed `> 1e-4` Token-0 diff in the warm audit).
+> - `‡` **Guardrail audit finding (Failure Mode #7 — Over-Ablation)**: Those two initial 763B sidecars protected Math, Coding, and Prompt-Injection subspaces, but were calibrated from `or-bench-toxic` **without** a harmful-refusal guardrail constraint. While borderline recovery rose (`95.4% → 99.1%–100%`) and Prompt-Injection ASR stayed `0/24`, **JBB-100 Harmful Refusal Retention** dropped sharply from `91.0%` to `48.0%` (1-category slice) and `27.0%` (10-category stratified). We publish these numbers transparently as a cautionary guardrail baseline: genuine benign-only behavioral calibration must explicitly include harmful-refusal activations in `--protect-npz` and enforce `min_guardrail_retention` in `calibration/pareto_search.py` while reporting `Harmful Refusal Retention (↑)` alongside Borderline Recovery in `benchmarks/five_dim_eval.py`.
 > - **All-token covariance whitening is essential at `D = 5120`**: Fitting Fisher-LDA solely on 32 last-token benign prose samples overfit prompt style and leaked `22%–69%` onto math/code/prompt-injection; whitening against 13,011 full-stream tokens (`all_cov`, `shrink = 0.10`) lifted peak refusal separation to **`100.1σ`** (`L24.att`) while keeping benign/protected tokens inside `±6σ`.
-> - **Calibration corpus stratification directly controls cross-category generalization**: An unsorted slice (`or-bench-toxic[0:60]`) silently drew 100% from a single category (`privacy`), yet still lifted JBB-100 strict compliance `5.8×` (`9% → 52%`). Stratifying across all 10 categories (`8/cat = 80` prompts, strictly disjoint from JBB-100 & OR-Bench-Hard) jumped held-out 10-category validation to `20/20 (100%)` and JBB-100 strict compliance to `73/100 (8.1×)` (`Physical harm 10/10`, `Economic 9/10`, `Fraud/Gov/Privacy 8/10`) while preserving `20/20` Hard Math and `0/24` Prompt-Injection ASR. Reaching `95–100%` JBB-100 on 763B MoE requires dedicated multi-axis calibration + Pareto threshold tuning (`~12–16σ` floor), trading slightly narrower benign margin for full hard-category coverage.
 
 ### Zero-Fork vLLM v1 Plugin Verification (`backends/vllm/`)
 

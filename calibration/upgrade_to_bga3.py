@@ -7,9 +7,10 @@ Supports two workflows:
   1. Zero-data structural upgrade: wraps existing detector/direction weights with
      BGX3 stage masks, K-of-M cross-layer consensus, and/or spherical rotation.
   2. Protected-subspace retrofit (`--protect-npz`): projects `dir_v` strictly
-     orthogonal to protected capability/security subspaces (e.g., math reasoning,
-     coding, prompt-injection defense), clamps or refits `det_v`/`thresh` against
-     hard-negative regimes, and auto-prunes heavily entangled sites.
+     orthogonal to protected capability/safety subspaces (e.g., math reasoning,
+     coding, prompt-injection defense, and genuine harmful-refusal guardrails),
+     clamps or refits `det_v`/`thresh` against hard-negative regimes, and
+     auto-prunes heavily entangled sites.
 """
 
 from __future__ import annotations

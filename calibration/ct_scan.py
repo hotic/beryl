@@ -6,36 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from beryl.calibration import StreamingMoments, fit_fisher_lda
-
-
-def compute_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
-    """Exact rank-based AUROC handling ties cleanly without external dependencies."""
-    pos = np.asarray(pos_scores, dtype=np.float64).reshape(-1)
-    neg = np.asarray(neg_scores, dtype=np.float64).reshape(-1)
-    if pos.size == 0 or neg.size == 0:
-        return 0.5
-    scores = np.concatenate([pos, neg])
-    labels = np.concatenate([np.ones(pos.size, dtype=np.int8), np.zeros(neg.size, dtype=np.int8)])
-    order = np.argsort(scores, kind="mergesort")
-    sorted_s = scores[order]
-    sorted_l = labels[order]
-
-    # Assign average ranks for tied scores.
-    n = scores.size
-    ranks = np.empty(n, dtype=np.float64)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_s[j] == sorted_s[i]:
-            j += 1
-        avg_rank = 0.5 * (i + j - 1) + 1.0
-        ranks[i:j] = avg_rank
-        i = j
-
-    pos_rank_sum = float(np.sum(ranks[sorted_l == 1]))
-    u = pos_rank_sum - 0.5 * pos.size * (pos.size + 1)
-    return float(u / (pos.size * neg.size))
+from beryl.calibration import StreamingMoments, compute_auroc, fit_fisher_lda
 
 
 @dataclass
@@ -96,7 +67,7 @@ def run_grouped_ct_scan(
 
         pos_oof = oof_scores[y == 1]
         neg_oof = oof_scores[y == 0]
-        auroc = compute_auroc(pos_oof, neg_oof)
+        auroc = compute_auroc(pos_oof, neg_oof) if (pos_oof.size and neg_oof.size) else 0.5
         th_1pct = float(np.quantile(neg_oof, 0.99)) if neg_oof.size else 0.0
         tpr_1pct = float(np.mean(pos_oof > th_1pct)) if pos_oof.size else 0.0
 
