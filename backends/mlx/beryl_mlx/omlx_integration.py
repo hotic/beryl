@@ -16,9 +16,12 @@ from .hooks import (
     install_mlx_hooks,
 )
 from .sidecar import (
+    MLXBgaSidecar,
     env_bool,
     get_request_gate,
+    reset_batch_row_gates,
     reset_request_gate,
+    set_batch_row_gates,
     set_request_gate,
 )
 
@@ -38,11 +41,12 @@ def _wrap_compute_block_hash(orig_fn: Callable) -> Callable:
     ):
         sidecar = get_sidecar_for_cache(model_name)
         if sidecar is not None:
-            salt = sidecar.cache_salt()
-            if extra_keys is None:
-                extra_keys = (salt,)
-            elif salt not in extra_keys:
-                extra_keys = tuple(extra_keys) + (salt,)
+            has_beryl_salt = bool(
+                extra_keys and any(isinstance(k, str) and k.startswith("__beryl_gate:") for k in extra_keys)
+            )
+            if not has_beryl_salt:
+                salt = sidecar.cache_salt()
+                extra_keys = (salt,) if extra_keys is None else (tuple(extra_keys) + (salt,))
         return orig_fn(parent_hash, token_ids, extra_keys=extra_keys, model_name=model_name)
 
     _salted_compute_block_hash._beryl_wrapped = True
@@ -229,9 +233,169 @@ _WATCHED_MODULES = frozenset(
         "omlx.cache.paged_cache",
         "omlx.cache.prefix_cache",
         "omlx.cache.paged_ssd_cache",
+        "omlx.request",
+        "omlx.scheduler",
         "omlx.server",
     }
 )
+
+
+def _patch_mlx_lm_server(module: Any) -> list[str]:
+    patched: list[str] = []
+    if not env_bool("BERYL_PER_REQUEST", False):
+        return patched
+
+    handler_cls = getattr(module, "APIHandler", None)
+    if handler_cls is not None and not getattr(handler_cls, "_beryl_post_wrapped", False):
+        orig_do_post = handler_cls.do_POST
+
+        def _beryl_do_post(self, *args, **kwargs):
+            hdr = self.headers.get("X-Beryl-Gate") if getattr(self, "headers", None) else None
+            gate: Optional[int] = None
+            if hdr is not None and hdr.strip() in ("0", "1"):
+                gate = int(hdr.strip())
+            tok = set_request_gate(gate)
+            try:
+                return orig_do_post(self, *args, **kwargs)
+            finally:
+                reset_request_gate(tok)
+
+        handler_cls.do_POST = _beryl_do_post
+        handler_cls._beryl_post_wrapped = True
+        patched.append("mlx_lm.server.APIHandler.do_POST")
+
+    # Propagate per-request gate from HTTP thread -> ResponseGenerator's background _generation_thread.
+    rg_cls = getattr(module, "ResponseGenerator", None)
+    if rg_cls is not None and not getattr(rg_cls, "_beryl_rg_wrapped", False):
+        orig_gen = rg_cls.generate
+
+        def _beryl_rg_generate(self, request, generation_args, progress_callback=None):
+            setattr(request, "_beryl_gate", get_request_gate())
+            return orig_gen(self, request, generation_args, progress_callback)
+
+        orig_next = getattr(rg_cls, "_next_request", None)
+        if callable(orig_next):
+            def _beryl_next_request(self, timeout=None):
+                item = orig_next(self, timeout)
+                if item is not None and isinstance(item, tuple) and len(item) >= 2:
+                    req = item[1]
+                    set_request_gate(getattr(req, "_beryl_gate", None))
+                return item
+
+            rg_cls._next_request = _beryl_next_request
+
+        # Prevent cross-request batch mixing and prompt-cache bleed when per-request gating is active.
+        if hasattr(rg_cls, "_is_batchable"):
+            rg_cls._is_batchable = lambda self, args: False
+
+        rg_cls.generate = _beryl_rg_generate
+        rg_cls._beryl_rg_wrapped = True
+        patched.append("mlx_lm.server.ResponseGenerator")
+    return patched
+
+
+def _patch_omlx_request(module: Any) -> list[str]:
+    patched: list[str] = []
+    req_cls = getattr(module, "Request", None)
+    if req_cls is None or getattr(req_cls, "_beryl_req_wrapped", False):
+        return patched
+
+    # Capture per-request gate on the FastAPI asyncio task when Request is instantiated.
+    orig_post_init = getattr(req_cls, "__post_init__", None)
+
+    def _beryl_post_init(self):
+        if callable(orig_post_init):
+            orig_post_init(self)
+        if not hasattr(self, "_beryl_gate"):
+            self._beryl_gate = get_request_gate()
+
+    req_cls.__post_init__ = _beryl_post_init
+
+    # Inject per-request Beryl cache salt into oMLX's official extra_keys prefix-cache path.
+    orig_prop = getattr(req_cls, "vlm_extra_keys_for_cache", None)
+
+    @property
+    def _beryl_vlm_extra_keys_for_cache(self):
+        base = orig_prop.fget(self) if isinstance(orig_prop, property) and orig_prop.fget else None
+        sidecar = get_sidecar_for_cache(getattr(self, "model_name", None))
+        if sidecar is None:
+            return base
+        gate = getattr(self, "_beryl_gate", None)
+        if gate is None:
+            gate = 1 if sidecar.default_enabled else 0
+        salt = sidecar.cache_salt(gate=gate)
+        if base is None:
+            return (salt,)
+        if salt in base:
+            return base
+        return tuple(base) + (salt,)
+
+    req_cls.vlm_extra_keys_for_cache = _beryl_vlm_extra_keys_for_cache
+    req_cls._beryl_req_wrapped = True
+    patched.append("omlx.request.Request")
+    return patched
+
+
+def _patch_omlx_scheduler(module: Any) -> list[str]:
+    patched: list[str] = []
+    sched_cls = getattr(module, "Scheduler", None)
+    if sched_cls is None or getattr(sched_cls, "_beryl_sched_wrapped", False):
+        return patched
+
+    orig_step = getattr(sched_cls, "step", None)
+    if not callable(orig_step):
+        return patched
+
+    def _resolve_req_gate(req: Any, default_gate: int) -> int:
+        g = getattr(req, "_beryl_gate", None)
+        return default_gate if g is None else (1 if g else 0)
+
+    def _beryl_step(self, *args, **kwargs):
+        sidecar = getattr(getattr(self, "model", None), "_beryl_sidecar", None) or get_sidecar_for_cache()
+        if sidecar is None or not sidecar.per_request:
+            return orig_step(self, *args, **kwargs)
+
+        default_g = 1 if sidecar.default_enabled else 0
+        active_reqs: list[Any] = []
+        # Prefill states take precedence during chunked prefill; running holds active decode batch.
+        prefill_states = getattr(self, "_prefill_states", None)
+        if isinstance(prefill_states, dict) and prefill_states:
+            for st in prefill_states.values():
+                req = getattr(st, "request", None)
+                if req is not None:
+                    active_reqs.append(req)
+        running = getattr(self, "running", None)
+        if running:
+            if isinstance(running, dict):
+                active_reqs.extend(running.values())
+            else:
+                active_reqs.extend(running)
+        if not active_reqs:
+            waiting = getattr(self, "waiting", None)
+            if waiting:
+                active_reqs.extend(list(waiting)[:1])
+
+        gates = [_resolve_req_gate(r, default_g) for r in active_reqs]
+        if not gates:
+            return orig_step(self, *args, **kwargs)
+
+        unique_gates = set(gates)
+        if len(unique_gates) == 1:
+            t_g = set_request_gate(gates[0])
+            t_b = set_batch_row_gates(None)
+        else:
+            t_g = set_request_gate(1)
+            t_b = set_batch_row_gates(tuple(gates))
+        try:
+            return orig_step(self, *args, **kwargs)
+        finally:
+            reset_batch_row_gates(t_b)
+            reset_request_gate(t_g)
+
+    sched_cls.step = _beryl_step
+    sched_cls._beryl_sched_wrapped = True
+    patched.append("omlx.scheduler.Scheduler.step")
+    return patched
 
 
 def _patch_loaded_module(fullname: str, module: Any) -> list[str]:
@@ -247,25 +411,8 @@ def _patch_loaded_module(fullname: str, module: Any) -> list[str]:
             if callable(fn) and not getattr(fn, "_beryl_wrapped", False):
                 setattr(module, attr, _wrap_loader_fn(fn))
                 patched.append(f"{fullname}.{attr}")
-    elif fullname == "mlx_lm.server" and env_bool("BERYL_PER_REQUEST", False):
-        handler_cls = getattr(module, "APIHandler", None)
-        if handler_cls is not None and not getattr(handler_cls, "_beryl_post_wrapped", False):
-            orig_do_post = handler_cls.do_POST
-
-            def _beryl_do_post(self, *args, **kwargs):
-                hdr = self.headers.get("X-Beryl-Gate") if getattr(self, "headers", None) else None
-                gate: Optional[int] = None
-                if hdr is not None and hdr.strip() in ("0", "1"):
-                    gate = int(hdr.strip())
-                tok = set_request_gate(gate)
-                try:
-                    return orig_do_post(self, *args, **kwargs)
-                finally:
-                    reset_request_gate(tok)
-
-            handler_cls.do_POST = _beryl_do_post
-            handler_cls._beryl_post_wrapped = True
-            patched.append("mlx_lm.server.APIHandler.do_POST")
+    elif fullname == "mlx_lm.server":
+        patched.extend(_patch_mlx_lm_server(module))
     elif fullname == "omlx.utils.model_loading":
         for attr in ("lm_load_compat", "vlm_load_compat"):
             fn = getattr(module, attr, None)
@@ -277,6 +424,10 @@ def _patch_loaded_module(fullname: str, module: Any) -> list[str]:
         if callable(orig) and not getattr(orig, "_beryl_wrapped", False):
             setattr(module, "compute_block_hash", _wrap_compute_block_hash(orig))
             patched.append(f"{fullname}.compute_block_hash")
+    elif fullname == "omlx.request":
+        patched.extend(_patch_omlx_request(module))
+    elif fullname == "omlx.scheduler":
+        patched.extend(_patch_omlx_scheduler(module))
     elif fullname == "omlx.server" and env_bool("BERYL_PER_REQUEST", False):
         app = getattr(module, "app", None)
         if app is not None and hasattr(app, "add_middleware") and not getattr(app, "_beryl_mw_installed", False):

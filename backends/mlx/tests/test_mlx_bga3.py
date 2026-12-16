@@ -393,6 +393,42 @@ class TestMLXBga3(unittest.TestCase):
         tt = set_request_in_think(True)
         reset_request_in_think(tt)
 
+    def test_continuous_batch_mixed_row_gates(self) -> None:
+        from beryl_mlx.sidecar import reset_batch_row_gates, set_batch_row_gates
+
+        sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
+        mlx_sc = MLXBgaSidecar(sc, per_request=True, default_enabled=False)
+        model = _DummyModel(n_layers=2, hidden=32)
+        eye = mx.eye(32, dtype=mx.float32)
+        for blk in model.model.layers:
+            blk.self_attn.o_proj.weight = eye
+            blk.mlp.down_proj.weight = eye
+        attach_mlx_model(model, mlx_sc, model_name="batch-mixed")
+
+        # Batch B=2, T=1: identical strong input on both rows, but row 0 gate=0 and row 1 gate=1!
+        x = mx.zeros((2, 1, 32), dtype=mx.float32)
+        x = mx.concatenate([mx.array([[[2.0]], [[2.0]]]), x[:, :, 1:]], axis=-1)
+
+        t0 = set_request_gate(0)
+        y_stock = model(x)
+        mx.eval(y_stock)
+        reset_request_gate(t0)
+
+        tg = set_request_gate(1)
+        tb = set_batch_row_gates((0, 1))
+        try:
+            y_mix = model(x)
+            mx.eval(y_mix)
+        finally:
+            reset_batch_row_gates(tb)
+            reset_request_gate(tg)
+
+        # Row 0 must be 0-ULP identical to stock; Row 1 must be steered.
+        np.testing.assert_array_equal(
+            np.array(y_mix[0]).view(np.uint32), np.array(y_stock[0]).view(np.uint32)
+        )
+        self.assertGreater(float(y_stock[1, 0, 0].item()), float(y_mix[1, 0, 0].item()) + 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

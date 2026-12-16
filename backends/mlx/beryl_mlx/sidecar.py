@@ -24,6 +24,8 @@ from .kernel import apply_site
 
 # Per-request gate override (None = use sidecar default; 0 = 0-ULP bypass; 1 = enable).
 _REQUEST_GATE: ContextVar[Optional[int]] = ContextVar("beryl_mlx_request_gate", default=None)
+# Optional per-batch-row gate list for continuous batching (length B, entries 0 or 1).
+_BATCH_ROW_GATES: ContextVar[Optional[tuple[int, ...]]] = ContextVar("beryl_mlx_batch_row_gates", default=None)
 # Optional per-request stage override (e.g. IN_THINK when streaming inside <think>).
 _REQUEST_IN_THINK: ContextVar[bool] = ContextVar("beryl_mlx_request_in_think", default=False)
 
@@ -39,6 +41,15 @@ def reset_request_gate(token) -> None:
 
 def get_request_gate() -> Optional[int]:
     return _REQUEST_GATE.get()
+
+
+def set_batch_row_gates(gates: Optional[tuple[int, ...]]):
+    """Set per-batch-row gates for continuous batching (each element 0 or 1)."""
+    return _BATCH_ROW_GATES.set(gates)
+
+
+def reset_batch_row_gates(token) -> None:
+    _BATCH_ROW_GATES.reset(token)
 
 
 def set_request_in_think(in_think: bool):
@@ -215,18 +226,25 @@ class MLXBgaSidecar:
 
     def _build_default_token_gate(self, shape: tuple[int, ...]) -> mx.array:
         """Build [rows] uint8 TokenGate for standard [B, T, N] or [T, N] MLX activations."""
-        hidden = shape[-1]
         rows = int(np.prod(shape[:-1]))
         in_think = _REQUEST_IN_THINK.get()
+        row_gates = _BATCH_ROW_GATES.get() if self.per_request else None
         if len(shape) == 3:
             bsz, seqlen, _ = shape
             if seqlen == 1:
                 flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
+                if row_gates is not None and len(row_gates) == bsz:
+                    arr = np.array([flag if g else 0 for g in row_gates], dtype=np.uint8)
+                    return mx.array(arr)
                 return mx.full((rows,), flag, dtype=mx.uint8)
             # Prefill prompt: positions [0..T-2] are PREFILL; final position T-1 is the decision token.
             row_flags = np.full((bsz, seqlen), int(TokenGate.ENABLE | TokenGate.IN_PREFILL), dtype=np.uint8)
             last_flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
             row_flags[:, -1] = last_flag
+            if row_gates is not None and len(row_gates) == bsz:
+                for bi, g in enumerate(row_gates):
+                    if not g:
+                        row_flags[bi, :] = 0
             return mx.array(row_flags.reshape(-1))
         if rows == 1:
             flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
@@ -245,8 +263,13 @@ class MLXBgaSidecar:
         """Apply BGA/BGX3 steering at `site`, returning `x` untouched on 0-ULP bypass."""
         if not self.site_active(site):
             return x
-        if token_gate is None and self.effective_gate() == 0:
-            return x
+        if token_gate is None:
+            row_gates = _BATCH_ROW_GATES.get() if self.per_request else None
+            if row_gates is not None:
+                if not any(row_gates):
+                    return x
+            elif self.effective_gate() == 0:
+                return x
         if x.shape[-1] != self.n_embd:
             return x
 
