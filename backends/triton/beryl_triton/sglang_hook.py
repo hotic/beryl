@@ -3,8 +3,8 @@
 Features:
 - Zero-fork integration via `sys.meta_path` import hook (`sitecustomize.py`).
 - Strict fail-closed startup validation when per-request mode is enabled.
-- Pure ASGI middleware stripping control fields before FastAPI/Pydantic parsing
-  and enforcing dual-signal validation (single-value HTTP header + strict int JSON key).
+- Explicit upstream compatibility contracts (`_PATCH_CONTRACTS`) with structured
+  version/symbol drift diagnostics (`get_sglang_hook_diagnostics()`).
 - Native RadixCache / HybridCache prefix isolation via `TokenizerManager.generate_request`
   forcing `obj.cache_salt = "__beryl_gate:{0|1}__"`.
 - CUDA Graph safety: fixed-address `token_gate_mask` updated in-place before replay
@@ -15,468 +15,204 @@ Features:
 from __future__ import annotations
 
 import contextlib
-import contextvars
+from dataclasses import dataclass
 import importlib
 import importlib.abc
+import importlib.metadata
 import importlib.util
-import json
-import os
 from pathlib import Path
-import socket
 import struct
 import sys
-import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 import torch
 
-from beryl.format import BGA_VALID_MAGICS, TokenGate
+from beryl.bundle import probe_artifact_geometry
+from beryl.format import StageMask, TokenGate
+from beryl_triton.bop_sidecar import resolve_think_token_ids
+from beryl_triton.sglang_protocol import (
+    CACHE_SALT_GATE0,
+    CACHE_SALT_GATE1,
+    CACHE_SALT_PREFIX,
+    DEFAULT_BODY_FIELD,
+    DEFAULT_HEADER_NAME,
+    BerylAsgiMiddleware,
+    GateProtocolError,
+    _CURRENT_REQ_GATE,
+    build_token_gates_for_batch,
+    current_residual_digest,
+    env_bga_path,
+    env_body_field,
+    env_capture_dir,
+    env_default_gate,
+    env_header_name,
+    env_per_request,
+    env_telemetry_sock,
+    env_tp_sync_mode,
+    env_trace_batch,
+    make_cache_salt,
+    parse_and_strip_request,
+    parse_cache_salt_gate,
+    parse_single_gate_header,
+    set_cached_residual_digest,
+    validate_startup_env,
+)
+from beryl_triton.sglang_telemetry import maybe_capture_last_token, start_telemetry_server_once
 from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
 
-DEFAULT_HEADER_NAME = "x-beryl-gate"
-DEFAULT_BODY_FIELD = "beryl_gate"
-CACHE_SALT_PREFIX = "__beryl_gate:"
-CACHE_SALT_GATE0 = "__beryl_gate:0__"
-CACHE_SALT_GATE1 = "__beryl_gate:1__"
+# Verified upstream SGLang version range for the zero-fork internal module patchers below.
+TESTED_SGLANG_RANGE = ">=0.5.0,<0.6.0"
 
-_GENERATION_PATHS = frozenset({
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/generate",
-    "/v1/responses",
-    "/v1/messages",
-})
-_MIXED_FIELDS_LOWER = frozenset({
-    "vllm_xargs",
-    "cache_salt",
-    "bga2",
-    "bga3",
-    "x-beryl-gate",
-})
-_TRUE_STRS = frozenset({"1", "true", "yes", "on"})
-_PER_REQ_MODES = frozenset({"per_request", "per-request", "request"})
-_MISSING = object()
 
-_CURRENT_REQ_GATE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "beryl_sglang_gate", default=None
-)
+@dataclass(frozen=True)
+class PatchContract:
+    """Declarative compatibility contract for an upstream SGLang internal module."""
+
+    key: str
+    module: str
+    tier: str  # "core" | "architecture"
+    required_attrs: tuple[str, ...] = ()
+    any_of_attrs: tuple[str, ...] = ()
+
+
+_PATCH_CONTRACTS: dict[str, PatchContract] = {
+    "http_server": PatchContract(
+        key="http_server",
+        module="sglang.srt.entrypoints.http_server",
+        tier="core",
+        required_attrs=("app",),
+    ),
+    "tokenizer_manager": PatchContract(
+        key="tokenizer_manager",
+        module="sglang.srt.managers.tokenizer_manager",
+        tier="core",
+        required_attrs=("TokenizerManager.generate_request",),
+    ),
+    "forward_batch_info": PatchContract(
+        key="forward_batch_info",
+        module="sglang.srt.model_executor.forward_batch_info",
+        tier="core",
+        required_attrs=("ForwardBatch.init_new",),
+    ),
+    "model_runner": PatchContract(
+        key="model_runner",
+        module="sglang.srt.model_executor.model_runner",
+        tier="core",
+        required_attrs=("ModelRunner._forward_raw",),
+    ),
+    "layer_boundary_prepare": PatchContract(
+        key="layer_boundary_prepare",
+        module="sglang.srt.layers.layer_boundary.prepare",
+        tier="architecture",
+        required_attrs=("_reduce_update_read",),
+    ),
+    "layer_boundary_residual_batch": PatchContract(
+        key="layer_boundary_residual_batch",
+        module="sglang.srt.layers.layer_boundary.residual.batch",
+        tier="architecture",
+        required_attrs=("final_norm",),
+    ),
+    "qwen4_exp": PatchContract(
+        key="qwen4_exp",
+        module="sglang.srt.models.qwen4_exp",
+        tier="architecture",
+        required_attrs=(
+            "Qwen4ExpLayerExtensionMixin._init_qwen4_exp_layer_extensions",
+            "Qwen4ExpLayerExtensionMixin._attn_combine",
+            "Qwen4ExpLayerExtensionMixin._ffn_combine",
+        ),
+    ),
+    "qwen3_5": PatchContract(
+        key="qwen3_5",
+        module="sglang.srt.models.qwen3_5",
+        tier="architecture",
+        any_of_attrs=("Qwen3_5LinearDecoderLayer", "Qwen3_5AttentionDecoderLayer"),
+    ),
+}
 
 _STATE: dict[str, Any] = {
     "installed": False,
     "sidecars": {},        # device_str -> BGARuntimeSidecar
     "patched_mods": set(),
+    "drift_warnings": [],  # list[dict[str, Any]]
     "active_fb": None,
     "telemetry_started": False,
     "capture_buf": {},     # site_id -> numpy float32 [N]
 }
 
 
-def _env_lower(name: str) -> str:
-    return os.environ.get(name, "").strip().lower()
+def detect_sglang_version() -> str | None:
+    """Best-effort detection of the installed SGLang version."""
+    mod = sys.modules.get("sglang")
+    if mod is not None:
+        ver = getattr(mod, "__version__", None)
+        if ver:
+            return str(ver)
+    try:
+        return importlib.metadata.version("sglang")
+    except Exception:
+        return None
 
 
-def env_bga_path() -> str:
-    return os.environ.get("BERYL_BGA_PATH", "").strip()
+def _has_dotted_attr(obj: Any, dotted: str) -> bool:
+    cur = obj
+    for part in dotted.split("."):
+        if not hasattr(cur, part):
+            return False
+        cur = getattr(cur, part)
+    return cur is not None
 
 
-def env_per_request() -> bool:
-    if _env_lower("BERYL_PER_REQUEST") in _TRUE_STRS:
+def _verify_contract(mod: Any, key: str) -> bool:
+    """Verify upstream module symbols against its PatchContract, recording drift warnings cleanly."""
+    contract = _PATCH_CONTRACTS[key]
+    missing_req = [a for a in contract.required_attrs if not _has_dotted_attr(mod, a)]
+    missing_any = (
+        bool(contract.any_of_attrs)
+        and not any(_has_dotted_attr(mod, a) for a in contract.any_of_attrs)
+    )
+    if not missing_req and not missing_any:
         return True
-    if _env_lower("BERYL_MODE") in _PER_REQ_MODES:
-        return True
+
+    ver = detect_sglang_version() or "unknown"
+    detail = {
+        "key": key,
+        "module": contract.module,
+        "tier": contract.tier,
+        "sglang_version": ver,
+        "tested_range": TESTED_SGLANG_RANGE,
+        "missing_required": missing_req,
+        "missing_any_of": list(contract.any_of_attrs) if missing_any else [],
+    }
+    _STATE["drift_warnings"].append(detail)
+    missing_desc = ", ".join(missing_req or contract.any_of_attrs)
+    print(
+        f"[beryl-sglang][compat-warning] upstream symbol drift in {contract.module} "
+        f"(tier={contract.tier}, sglang={ver}, tested={TESTED_SGLANG_RANGE}): "
+        f"missing [{missing_desc}]; skipping patch cleanly.",
+        flush=True,
+    )
     return False
 
 
-def env_default_gate() -> int:
-    raw = _env_lower("BERYL_DEFAULT_GATE")
-    if raw in ("0", "false", "off", "no", "stock"):
-        return 0
-    if raw in ("1", "true", "on", "yes", "beryl"):
-        return 1
-    return 0 if env_per_request() else 1
-
-
-def env_trace_batch() -> bool:
-    return _env_lower("BERYL_TRACE_BATCH") in _TRUE_STRS
-
-
-def env_tp_sync_mode() -> str:
-    return _env_lower("BERYL_TP_SYNC") or "rank0_coeff"
-
-
-def env_header_name() -> str:
-    return _env_lower("BERYL_GATE_HEADER") or DEFAULT_HEADER_NAME
-
-
-def env_body_field() -> str:
-    return os.environ.get("BERYL_GATE_FIELD", "").strip() or DEFAULT_BODY_FIELD
-
-
-def env_telemetry_sock() -> str:
-    return os.environ.get("BERYL_TELEMETRY_SOCK", "").strip()
-
-
-def env_capture_dir() -> str:
-    return os.environ.get("BERYL_CAPTURE_DIR", "").strip()
+def get_sglang_hook_diagnostics() -> dict[str, Any]:
+    """Return structured runtime diagnostics for SGLang zero-fork compatibility auditing."""
+    return {
+        "installed": bool(_STATE["installed"]),
+        "sglang_version": detect_sglang_version(),
+        "tested_range": TESTED_SGLANG_RANGE,
+        "patched_modules": sorted(_STATE["patched_mods"]),
+        "drift_warnings": list(_STATE["drift_warnings"]),
+        "registered_targets": sorted(_TARGET_PATCHERS.keys()),
+    }
 
 
 def _maybe_capture_last_token(hidden_states: torch.Tensor, site: int, forward_batch: Any) -> None:
-    """Capture last prefill token hidden state per site when BERYL_CAPTURE_DIR is set."""
-    if not env_capture_dir():
-        return
-    if hidden_states.ndim < 2 or hidden_states.shape[0] == 0:
-        return
-    if hidden_states.is_cuda and torch.cuda.is_current_stream_capturing():
-        return
-    fwd_mode = getattr(forward_batch, "forward_mode", None)
-    if fwd_mode is None or not hasattr(fwd_mode, "is_extend") or not fwd_mode.is_extend():
-        return
-    _STATE["capture_buf"][int(site)] = hidden_states[-1].detach().to(torch.float32).cpu().numpy()
+    maybe_capture_last_token(_STATE, hidden_states, site, forward_batch)
 
 
 def _start_telemetry_server_once() -> None:
-    """Start an optional Unix-socket telemetry listener inside the model worker process."""
-    sock_path = env_telemetry_sock()
-    if not sock_path or _STATE["telemetry_started"]:
-        return
-    _STATE["telemetry_started"] = True
-
-    def _serve() -> None:
-        p = Path(sock_path)
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            srv.bind(sock_path)
-            srv.listen(8)
-        except OSError as exc:
-            print(f"[beryl-sglang] telemetry socket bind failed ({sock_path}): {exc}", flush=True)
-            return
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                break
-            with conn:
-                try:
-                    raw = conn.recv(512).decode("utf-8", errors="replace").strip()
-                    cmd = raw.upper()
-                    if cmd == "RESET":
-                        for sc in list(_STATE["sidecars"].values()):
-                            sc.reset_telemetry()
-                        _STATE["capture_buf"].clear()
-                        resp = {"ok": True}
-                    elif cmd.startswith("CAPTURE_SAVE "):
-                        import numpy as np
-
-                        out_name = raw.split(" ", 1)[1].strip()
-                        cap_dir = env_capture_dir()
-                        if not cap_dir:
-                            resp = {"ok": False, "error": "BERYL_CAPTURE_DIR not set"}
-                        else:
-                            buf = _STATE["capture_buf"]
-                            if not buf:
-                                resp = {"ok": False, "error": "capture buffer empty"}
-                            else:
-                                max_site = max(buf.keys()) + 1
-                                dim = next(iter(buf.values())).shape[0]
-                                arr = np.zeros((max_site, dim), dtype=np.float32)
-                                for s_idx, vec in buf.items():
-                                    arr[s_idx] = vec
-                                out_p = Path(cap_dir) / out_name
-                                out_p.parent.mkdir(parents=True, exist_ok=True)
-                                np.save(out_p, arr)
-                                n_cap = len(buf)
-                                buf.clear()
-                                resp = {"ok": True, "path": str(out_p), "shape": list(arr.shape), "sites": n_cap}
-                    else:
-                        snap = {k: sc.get_telemetry() for k, sc in list(_STATE["sidecars"].items())}
-                        resp = {"ok": True, "devices": snap}
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-                except Exception as exc:
-                    try:
-                        conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
-                    except OSError:
-                        pass
-
-    t = threading.Thread(target=_serve, name="beryl-telemetry", daemon=True)
-    t.start()
-
-
-def validate_startup_env() -> str | None:
-    """Validate startup env and BGA header; fails closed in per-request mode."""
-    path_str = env_bga_path()
-    per_req = env_per_request()
-    if not path_str:
-        if per_req:
-            raise RuntimeError(
-                "Beryl per-request mode enabled (BERYL_PER_REQUEST=1) but BERYL_BGA_PATH is unset"
-            )
-        return None
-    p = Path(path_str)
-    if not p.is_file():
-        if per_req:
-            raise RuntimeError(f"Beryl BGA sidecar not found: {path_str}")
-        return None
-    raw_hdr = p.read_bytes()[:32]
-    if len(raw_hdr) < 32:
-        raise RuntimeError(f"Beryl BGA sidecar truncated (<32 bytes): {path_str}")
-    magic, ver, n_layers, n_embd, _flags, _gen, n_axes, _ = struct.unpack_from("<8I", raw_hdr, 0)
-    if magic not in BGA_VALID_MAGICS or ver not in (1, 2, 3) or n_layers <= 0 or n_embd <= 0:
-        raise RuntimeError(
-            f"Beryl invalid header in {path_str}: "
-            f"magic={hex(magic)} ver={ver} L={n_layers} N={n_embd} A={n_axes}"
-        )
-    return path_str
-
-
-def parse_single_gate_header(
-    raw_headers: Sequence[tuple[bytes, bytes]],
-    *,
-    header_name: str | None = None,
-) -> tuple[bool, int]:
-    """Parse single-value gate header; duplicate or comma-joined headers fail closed."""
-    target = (header_name or env_header_name()).lower()
-    vals: list[str] = []
-    for k, v in raw_headers:
-        ks = k.decode("latin1").lower() if isinstance(k, (bytes, bytearray)) else str(k).lower()
-        if ks == target:
-            vs = v.decode("latin1") if isinstance(v, (bytes, bytearray)) else str(v)
-            vals.append(vs)
-    if len(vals) != 1:
-        return False, 0
-    raw = vals[0]
-    if "," in raw:
-        return False, 0
-    s = raw.strip()
-    if s == "1":
-        return True, 1
-    if s == "0":
-        return True, 0
-    return False, 0
-
-
-def parse_and_strip_request(
-    payload: dict[str, Any],
-    raw_headers: Sequence[tuple[bytes, bytes]],
-    *,
-    per_request: bool | None = None,
-    header_name: str | None = None,
-    body_field: str | None = None,
-) -> tuple[int | None, bool]:
-    """Validate and strip per-request control fields from an incoming JSON body.
-
-    Returns ``(gate, mutated)``:
-    - When ``per_request=True``: ``gate`` is ``1`` iff single-value header == ``"1"``,
-      top-level strict ``int`` body field == ``1``, and no conflicting control fields exist.
-    - When ``per_request=False``: ``gate`` is ``None`` while still stripping control keys.
-    """
-    if per_request is None:
-        per_request = env_per_request()
-    field = body_field or env_body_field()
-    field_lower = field.lower()
-    hdr_name = (header_name or env_header_name()).lower()
-    mixed_set = _MIXED_FIELDS_LOWER | {hdr_name}
-
-    mixed = False
-    mutated = False
-    body_val: Any = _MISSING
-
-    for k in list(payload.keys()):
-        kl = k.lower()
-        if k == field:
-            body_val = payload.pop(k)
-            mutated = True
-        elif kl == field_lower or kl in mixed_set:
-            payload.pop(k)
-            mixed = True
-            mutated = True
-
-    eb = payload.get("extra_body")
-    if isinstance(eb, dict):
-        for k in list(eb.keys()):
-            kl = k.lower()
-            if kl == field_lower or kl in mixed_set:
-                eb.pop(k)
-                mixed = True
-                mutated = True
-
-    if not per_request:
-        return None, mutated
-
-    hdr_ok, hdr_gate = parse_single_gate_header(raw_headers, header_name=hdr_name)
-    body_ok = (type(body_val) is int) and (body_val in (0, 1))
-    gate = 1 if (not mixed and hdr_ok and body_ok and hdr_gate == 1 and body_val == 1) else 0
-    return gate, mutated
-
-
-def make_cache_salt(gate: int) -> str:
-    return CACHE_SALT_GATE1 if int(gate) == 1 else CACHE_SALT_GATE0
-
-
-def parse_cache_salt_gate(cache_salt: Any, *, default_gate: int = 0) -> int:
-    """Resolve per-request gate from `Req.cache_salt`; fails closed unless exact salt matches."""
-    if isinstance(cache_salt, str):
-        if cache_salt == CACHE_SALT_GATE1:
-            return 1
-        if cache_salt == CACHE_SALT_GATE0:
-            return 0
-    return 1 if int(default_gate) == 1 else 0
-
-
-def _is_middle_prefill_chunk(req: Any) -> bool:
-    """Return True if a prefill request still has trailing prompt chunks pending."""
-    if int(getattr(req, "is_chunked", 0) or 0) > 0:
-        return True
-    if int(getattr(req, "inflight_middle_chunks", 0) or 0) > 0:
-        return True
-    ext_end = getattr(req, "extend_end", None)
-    fill_ids = getattr(req, "fill_ids", None)
-    if ext_end is not None and fill_ids is not None and int(ext_end) < len(fill_ids):
-        return True
-    return False
-
-
-def build_token_gates_for_batch(
-    batch: Any,
-    *,
-    total_tokens: int | None = None,
-    default_gate: int = 0,
-    encode_stage_bits: bool = True,
-) -> tuple[list[int], list[int]]:
-    """Expand `ScheduleBatch` into `(req_gates, token_gates)` across DECODE/EXTEND/TARGET_VERIFY.
-
-    When ``encode_stage_bits=True`` (BGA3 stage-aware mode):
-    - Disabled requests receive ``0`` (``TokenGate.BYPASS``).
-    - Decode and speculative target-verify tokens receive ``ENABLE | IN_ANSWER`` (``0x09``).
-    - Prefill (extend) prompt context tokens receive ``ENABLE | IN_PREFILL`` (``0x05``), while
-      the final decision token of the last prompt chunk (emitting the first generated token)
-      receives ``ENABLE | IN_ANSWER`` (``0x09``).
-    """
-    reqs = getattr(batch, "reqs", None) or []
-    req_gates = [parse_cache_salt_gate(getattr(r, "cache_salt", None), default_gate=default_gate) for r in reqs]
-    if not req_gates:
-        return [], []
-
-    fwd_mode = getattr(batch, "forward_mode", None)
-    is_idle = bool(fwd_mode is not None and hasattr(fwd_mode, "is_idle") and fwd_mode.is_idle())
-    if is_idle:
-        return req_gates, []
-
-    is_decode = bool(fwd_mode is not None and hasattr(fwd_mode, "is_decode") and fwd_mode.is_decode())
-    is_target_verify = bool(
-        fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
-    )
-
-    g_decode = int(TokenGate.ENABLE | TokenGate.IN_ANSWER) if encode_stage_bits else int(TokenGate.ENABLE)
-    g_prefill = int(TokenGate.ENABLE | TokenGate.IN_PREFILL) if encode_stage_bits else int(TokenGate.ENABLE)
-
-    if is_target_verify:
-        spec_info = getattr(batch, "spec_info", None)
-        draft_num = getattr(spec_info, "draft_token_num", None) if spec_info is not None else None
-        if draft_num is None and total_tokens is not None and len(req_gates) > 0:
-            if total_tokens % len(req_gates) == 0:
-                draft_num = total_tokens // len(req_gates)
-        k = max(1, int(draft_num or 1))
-        token_gates: list[int] = []
-        for g in req_gates:
-            token_gates.extend([g_decode if g else 0] * k)
-        return req_gates, token_gates
-
-    if is_decode:
-        return req_gates, [g_decode if g else 0 for g in req_gates]
-
-    extend_lens = getattr(batch, "extend_lens", None)
-    if extend_lens is not None and len(extend_lens) == len(req_gates):
-        token_gates = []
-        for r, g, ln in zip(reqs, req_gates, extend_lens):
-            n = int(ln.item()) if isinstance(ln, torch.Tensor) else int(ln)
-            if n <= 0:
-                continue
-            if not g:
-                token_gates.extend([0] * n)
-            elif not encode_stage_bits or _is_middle_prefill_chunk(r):
-                token_gates.extend([g_prefill] * n)
-            else:
-                if n > 1:
-                    token_gates.extend([g_prefill] * (n - 1))
-                token_gates.append(g_decode)
-        return req_gates, token_gates
-
-    if total_tokens is not None and len(req_gates) == 1:
-        n = int(total_tokens)
-        if not req_gates[0]:
-            return req_gates, [0] * n
-        if not encode_stage_bits or _is_middle_prefill_chunk(reqs[0]):
-            return req_gates, [g_prefill] * n
-        return req_gates, ([g_prefill] * max(0, n - 1)) + ([g_decode] if n > 0 else [])
-
-    return req_gates, [g_decode if g else 0 for g in req_gates]
-
-
-class BerylAsgiMiddleware:
-    """Pure ASGI middleware validating and stripping per-request gate fields before Pydantic."""
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-
-    async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable):
-        if scope.get("type") != "http":
-            return await self.app(scope, receive, send)
-        method = str(scope.get("method", "")).upper()
-        path = str(scope.get("path", "")).rstrip("/")
-        if method not in ("POST", "PUT") or path not in _GENERATION_PATHS:
-            return await self.app(scope, receive, send)
-
-        chunks: list[bytes] = []
-        more_body = True
-        while more_body:
-            msg = await receive()
-            if msg.get("type") == "http.disconnect":
-                return await self.app(scope, receive, send)
-            body_part = msg.get("body", b"")
-            if body_part:
-                chunks.append(body_part)
-            more_body = bool(msg.get("more_body", False))
-        raw_body = b"".join(chunks)
-
-        per_req = env_per_request()
-        gate: int | None = 0 if per_req else None
-        out_body = raw_body
-
-        if raw_body:
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                gate, mutated = parse_and_strip_request(
-                    parsed, scope.get("headers") or (), per_request=per_req
-                )
-                if mutated:
-                    out_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
-
-        if per_req:
-            scope.setdefault("state", {})["beryl_gate"] = gate
-            if env_trace_batch():
-                print(f"[beryl-sglang-req] path={path} gate={gate}", flush=True)
-
-        body_sent = False
-
-        async def _replay_receive():
-            nonlocal body_sent
-            if not body_sent:
-                body_sent = True
-                return {"type": "http.request", "body": out_body, "more_body": False}
-            return await receive()
-
-        token = _CURRENT_REQ_GATE.set(gate)
-        try:
-            return await self.app(scope, _replay_receive, send)
-        finally:
-            _CURRENT_REQ_GATE.reset(token)
+    start_telemetry_server_once(_STATE)
 
 
 def get_or_create_sidecar(
@@ -504,28 +240,34 @@ def get_or_create_sidecar(
         )
         # If any BGA3 axis uses an explicit stage mask (e.g., DECODE_ONLY), enable token_gate
         # plumbing automatically even in global mode so prefill vs. decode stage bits apply.
-        from beryl.format import StageMask
-
-        if any(m != StageMask.ALL for m in sc.table.axis_stage_masks) and not sc.per_request_gate:
+        if (
+            sc.table is not None
+            and any(m != StageMask.ALL for m in sc.table.axis_stage_masks)
+            and not sc.per_request_gate
+        ):
             sc.set_per_request(True)
+        set_cached_residual_digest(path_str, sc.residual_digest)
         _STATE["sidecars"][key] = sc
         _start_telemetry_server_once()
-        n_act = sum(1 for x in sc.table.active_sites if x)
+        n_act = sum(1 for x in sc.active_sites if x)
+        ver_str = f"v{sc.table.version}" if sc.table is not None else "probe_only"
+        n_axes = sc.table.n_axes if sc.table is not None else 0
         print(
             f"[beryl-sglang] loaded {path_str} "
-            f"(ver={sc.table.version}, mode={'per_request' if per_req else 'global'}, "
-            f"default_gate={def_gate}, active_sites={n_act}/{len(sc.table.active_sites)}, "
-            f"axes={sc.table.n_axes}, L={sc.table.n_layers}, N={sc.table.n_embd}, "
-            f"use_triton={sc.use_triton})",
+            f"({ver_str}, mode={'per_request' if per_req else 'global'}, "
+            f"default_gate={def_gate}, active_sites={n_act}/{len(sc.active_sites)}, "
+            f"axes={n_axes}, bop={int(sc.has_bop)}, digest={sc.residual_digest or 'none'}, "
+            f"L={sc.n_layers}, N={sc.n_embd}, "
+            f"use_triton={sc.use_triton}, sglang={detect_sglang_version() or 'unknown'})",
             flush=True,
         )
-    if expected_layers is not None and sc.table.n_layers != expected_layers:
+    if expected_layers is not None and sc.n_layers != expected_layers:
         raise RuntimeError(
-            f"Beryl layer mismatch: table has {sc.table.n_layers}, model has {expected_layers}"
+            f"Beryl layer mismatch: table has {sc.n_layers}, model has {expected_layers}"
         )
-    if expected_embd is not None and sc.table.n_embd != expected_embd:
+    if expected_embd is not None and sc.n_embd != expected_embd:
         raise RuntimeError(
-            f"Beryl hidden_size mismatch: table has {sc.table.n_embd}, model has {expected_embd}"
+            f"Beryl hidden_size mismatch: table has {sc.n_embd}, model has {expected_embd}"
         )
     return sc
 
@@ -547,21 +289,16 @@ def _resolve_tp_info() -> tuple[int, int, Any]:
 
 
 def _patch_http_server(mod: Any) -> None:
-    if "http_server" in _STATE["patched_mods"]:
+    if "http_server" in _STATE["patched_mods"] or not _verify_contract(mod, "http_server"):
         return
-    app = getattr(mod, "app", None)
-    if app is None:
-        return
-    app.add_middleware(BerylAsgiMiddleware)
+    mod.app.add_middleware(BerylAsgiMiddleware)
     _STATE["patched_mods"].add("http_server")
 
 
 def _patch_tokenizer_manager(mod: Any) -> None:
-    if "tokenizer_manager" in _STATE["patched_mods"]:
+    if "tokenizer_manager" in _STATE["patched_mods"] or not _verify_contract(mod, "tokenizer_manager"):
         return
-    cls = getattr(mod, "TokenizerManager", None)
-    if cls is None or not hasattr(cls, "generate_request"):
-        return
+    cls = mod.TokenizerManager
     orig_gen = cls.generate_request
 
     def _wrapped_generate_request(self, obj, request=None):
@@ -572,7 +309,7 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                 gate = scope_state.get("beryl_gate")
             if gate is None:
                 gate = env_default_gate()
-            salt = make_cache_salt(gate)
+            salt = make_cache_salt(gate, digest=current_residual_digest())
             if isinstance(getattr(obj, "cache_salt", None), list):
                 obj.cache_salt = [salt for _ in obj.cache_salt]
             else:
@@ -584,11 +321,9 @@ def _patch_tokenizer_manager(mod: Any) -> None:
 
 
 def _patch_forward_batch_info(mod: Any) -> None:
-    if "forward_batch_info" in _STATE["patched_mods"]:
+    if "forward_batch_info" in _STATE["patched_mods"] or not _verify_contract(mod, "forward_batch_info"):
         return
-    cls = getattr(mod, "ForwardBatch", None)
-    if cls is None or not hasattr(cls, "init_new"):
-        return
+    cls = mod.ForwardBatch
     orig_init_new = cls.init_new.__func__
 
     @classmethod
@@ -603,6 +338,27 @@ def _patch_forward_batch_info(mod: Any) -> None:
             )
             fb._beryl_req_gates = req_gates
             fb._beryl_token_gates = tok_gates
+            reqs = getattr(batch, "reqs", None) or []
+            fb._beryl_req_ids = [str(getattr(r, "rid", idx)) for idx, r in enumerate(reqs)]
+            # Track whether each request is currently inside <think>...</think> for BOP1 soft bias.
+            tokenizer = getattr(model_runner, "tokenizer", None)
+            t_start, t_end = resolve_think_token_ids(tokenizer)
+            fb._beryl_think_end_id = t_end
+            if t_end is not None:
+                in_think_flags: list[bool] = []
+                for r in reqs:
+                    out_ids = getattr(r, "output_ids", None) or ()
+                    if t_start is not None:
+                        ls, le = -1, -1
+                        for p, tok in enumerate(out_ids):
+                            if tok == t_start:
+                                ls = p
+                            elif tok == t_end:
+                                le = p
+                        in_think_flags.append(ls > le)
+                    else:
+                        in_think_flags.append(t_end not in out_ids)
+                fb._beryl_req_in_think = in_think_flags
         return fb
 
     cls.init_new = _wrapped_init_new
@@ -610,11 +366,9 @@ def _patch_forward_batch_info(mod: Any) -> None:
 
 
 def _patch_model_runner(mod: Any) -> None:
-    if "model_runner" in _STATE["patched_mods"]:
+    if "model_runner" in _STATE["patched_mods"] or not _verify_contract(mod, "model_runner"):
         return
-    cls = getattr(mod, "ModelRunner", None)
-    if cls is None or not hasattr(cls, "_forward_raw"):
-        return
+    cls = mod.ModelRunner
     orig_forward_raw = cls._forward_raw
 
     def _wrapped_forward_raw(self, forward_batch, *args, **kwargs):
@@ -653,7 +407,42 @@ def _patch_model_runner(mod: Any) -> None:
                             f"n_tokens={len(tok_gates)} pad_to={pad_to}",
                             flush=True,
                         )
-            return orig_forward_raw(self, forward_batch, *args, **kwargs)
+            out = orig_forward_raw(self, forward_batch, *args, **kwargs)
+            # Apply read-only `.bop` (BOP1) soft `</think>` logit bias on decode logits if loaded.
+            if env_bga_path():
+                in_ids = getattr(forward_batch, "input_ids", None)
+                dev = (
+                    in_ids.device
+                    if isinstance(in_ids, torch.Tensor)
+                    else torch.device(getattr(self, "device", "cuda"))
+                )
+                sc = _STATE["sidecars"].get(str(_canonical_device(dev)))
+                if sc is not None and sc.bop is not None and sc.enabled:
+                    logits = getattr(out, "next_token_logits", None)
+                    think_end_id = getattr(forward_batch, "_beryl_think_end_id", None)
+                    if think_end_id is None:
+                        _, think_end_id = resolve_think_token_ids(getattr(self, "tokenizer", None))
+                    if isinstance(logits, torch.Tensor) and think_end_id is not None and logits.ndim == 2:
+                        fwd_mode = getattr(forward_batch, "forward_mode", None)
+                        is_decode = bool(
+                            fwd_mode is not None and hasattr(fwd_mode, "is_decode") and fwd_mode.is_decode()
+                        )
+                        if is_decode:
+                            req_ids = getattr(forward_batch, "_beryl_req_ids", None) or [
+                                str(i) for i in range(int(logits.shape[0]))
+                            ]
+                            req_in_think = getattr(forward_batch, "_beryl_req_in_think", None)
+                            scores = sc.bop.last_scores(len(req_ids))
+                            biases = [
+                                sc.bop.step_request(
+                                    rid,
+                                    float(scores[i]) if i < scores.size else 0.0,
+                                    in_think=bool(req_in_think[i]) if req_in_think and i < len(req_in_think) else True,
+                                )
+                                for i, rid in enumerate(req_ids)
+                            ]
+                            sc.bop.apply_logit_bias(logits, biases, int(think_end_id))
+            return out
         finally:
             _STATE["active_fb"] = prev_fb
             if hasattr(forward_batch, "_beryl_pending_site"):
@@ -665,11 +454,11 @@ def _patch_model_runner(mod: Any) -> None:
 
 def _patch_layer_boundary_prepare(mod: Any) -> None:
     """Insert BGA after AllReduce and before residual addition in TP > 1 layer boundaries."""
-    if "layer_boundary_prepare" in _STATE["patched_mods"]:
+    if "layer_boundary_prepare" in _STATE["patched_mods"] or not _verify_contract(
+        mod, "layer_boundary_prepare"
+    ):
         return
-    orig_rur = getattr(mod, "_reduce_update_read", None)
-    if orig_rur is None:
-        return
+    orig_rur = mod._reduce_update_read
 
     def _wrapped_reduce_update_read(
         hidden_states,
@@ -746,11 +535,11 @@ def _patch_layer_boundary_prepare(mod: Any) -> None:
 
 def _patch_layer_boundary_residual_batch(mod: Any) -> None:
     """Handle deferred AllReduce exit on final layer FFN in TP > 1 layer boundaries."""
-    if "layer_boundary_residual_batch" in _STATE["patched_mods"]:
+    if "layer_boundary_residual_batch" in _STATE["patched_mods"] or not _verify_contract(
+        mod, "layer_boundary_residual_batch"
+    ):
         return
-    orig_final_norm = getattr(mod, "final_norm", None)
-    if orig_final_norm is None:
-        return
+    orig_final_norm = mod.final_norm
 
     def _wrapped_final_norm(
         hidden_states,
@@ -807,20 +596,19 @@ def _validate_model_shape_fail_closed(config: Any, label: str) -> None:
     n_layers = getattr(config, "num_hidden_layers", None)
     n_embd = getattr(config, "hidden_size", None)
     if n_layers is not None and n_embd is not None:
-        raw_hdr = Path(env_bga_path()).read_bytes()[:32]
-        _, _, tbl_l, tbl_n, _, _, _, _ = struct.unpack_from("<8I", raw_hdr, 0)
-        if tbl_l != int(n_layers) or tbl_n != int(n_embd):
-            raise RuntimeError(
-                f"Beryl {label} shape mismatch: table ({tbl_l}, {tbl_n}) vs model ({n_layers}, {n_embd})"
-            )
+        dims = probe_artifact_geometry(env_bga_path())
+        if dims is not None:
+            tbl_l, tbl_n = dims
+            if tbl_l != int(n_layers) or tbl_n != int(n_embd):
+                raise RuntimeError(
+                    f"Beryl {label} shape mismatch: table ({tbl_l}, {tbl_n}) vs model ({n_layers}, {n_embd})"
+                )
 
 
 def _patch_qwen4_exp(mod: Any) -> None:
-    if "qwen4_exp" in _STATE["patched_mods"]:
+    if "qwen4_exp" in _STATE["patched_mods"] or not _verify_contract(mod, "qwen4_exp"):
         return
-    mixin = getattr(mod, "Qwen4ExpLayerExtensionMixin", None)
-    if mixin is None:
-        return
+    mixin = mod.Qwen4ExpLayerExtensionMixin
     orig_init = mixin._init_qwen4_exp_layer_extensions
     orig_attn_combine = mixin._attn_combine
     orig_ffn_combine = mixin._ffn_combine
@@ -834,7 +622,7 @@ def _patch_qwen4_exp(mod: Any) -> None:
 
     def _apply_for_site(tensor: torch.Tensor, site: int) -> torch.Tensor:
         sc = get_or_create_sidecar(tensor.device)
-        if not sc.table.active_sites[site]:
+        if not sc.site_active(site):
             return tensor
         tp_size, tp_rank, tp_grp = _resolve_tp_info()
         return sc.apply_site(
@@ -867,12 +655,10 @@ def _patch_qwen4_exp(mod: Any) -> None:
 
 
 def _patch_qwen3_5(mod: Any) -> None:
-    if "qwen3_5" in _STATE["patched_mods"]:
+    if "qwen3_5" in _STATE["patched_mods"] or not _verify_contract(mod, "qwen3_5"):
         return
     cls_lin = getattr(mod, "Qwen3_5LinearDecoderLayer", None)
     cls_attn = getattr(mod, "Qwen3_5AttentionDecoderLayer", None)
-    if cls_lin is None and cls_attn is None:
-        return
 
     def _wrap_decoder_cls(cls: Any) -> None:
         if cls is None:
@@ -895,7 +681,7 @@ def _patch_qwen3_5(mod: Any) -> None:
                     def _beryl_attn_finish(hidden_states, forward_batch, _orig=orig_attn_finish, _site=site0):
                         _maybe_capture_last_token(hidden_states, _site, forward_batch)
                         sc = get_or_create_sidecar(hidden_states.device)
-                        if sc.table.active_sites[_site]:
+                        if sc.site_active(_site):
                             tp_size, _, _ = _resolve_tp_info()
                             if tp_size <= 1:
                                 hidden_states = sc.apply_site(hidden_states, _site)
@@ -924,7 +710,7 @@ def _patch_qwen3_5(mod: Any) -> None:
                         def finish(self, hidden_states: torch.Tensor) -> torch.Tensor:
                             _maybe_capture_last_token(hidden_states, self._site, self._fb)
                             sc = get_or_create_sidecar(hidden_states.device)
-                            if sc.table.active_sites[self._site]:
+                            if sc.site_active(self._site):
                                 tp_size, _, _ = _resolve_tp_info()
                                 if tp_size <= 1:
                                     hidden_states = sc.apply_site(hidden_states, self._site)
@@ -1000,3 +786,35 @@ def install_sglang_hooks(*, force: bool = False) -> bool:
 
     _STATE["installed"] = True
     return True
+
+
+__all__ = [
+    "CACHE_SALT_GATE0",
+    "CACHE_SALT_GATE1",
+    "CACHE_SALT_PREFIX",
+    "DEFAULT_BODY_FIELD",
+    "DEFAULT_HEADER_NAME",
+    "TESTED_SGLANG_RANGE",
+    "BerylAsgiMiddleware",
+    "PatchContract",
+    "TokenGate",
+    "build_token_gates_for_batch",
+    "detect_sglang_version",
+    "env_bga_path",
+    "env_body_field",
+    "env_capture_dir",
+    "env_default_gate",
+    "env_header_name",
+    "env_per_request",
+    "env_telemetry_sock",
+    "env_tp_sync_mode",
+    "env_trace_batch",
+    "get_or_create_sidecar",
+    "get_sglang_hook_diagnostics",
+    "install_sglang_hooks",
+    "make_cache_salt",
+    "parse_and_strip_request",
+    "parse_cache_salt_gate",
+    "parse_single_gate_header",
+    "validate_startup_env",
+]

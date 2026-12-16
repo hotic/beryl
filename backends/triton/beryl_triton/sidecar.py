@@ -1,21 +1,23 @@
-"""Engine-agnostic BGA v1 / v2 / v3 runtime sidecar for PyTorch, SGLang, and vLLM.
+"""Engine-agnostic BGA v1 / v2 / v3 + BOP1 runtime sidecar for PyTorch, SGLang, and vLLM.
 
 Key properties:
-- Zero mutation of base model weights: reads an external 2-10 MB `.bga` sidecar.
+- Zero mutation of base model weights: loads a unified `.bga` super-bag, companion
+  `<bga>.bop` overlay, standalone `.bop`, or bundle directory via `beryl.load_bundle`.
 - Exact mathematical parity with the Beryl FP32 oracle (`beryl.ops`) and CUDA/Metal backends:
   - Strict 0-ULP bitwise pass-through on disabled, stage-mismatched, or benign tokens.
-  - Supports BGA1 (1 axis), BGA2 (1..4 linear axes), and BGA3 (1..8 axes with per-axis
-    linear projection or norm-preserving spherical geodesic rotation + stage gating).
+  - Supports BGA1 (1 axis), BGA2 (1..4 linear axes), BGA3 (1..8 axes with per-axis
+    linear projection or norm-preserving spherical geodesic rotation + stage gating +
+    stateless cross-layer consensus + `BGA_FLAG_GATE_RELU` parity).
+  - Supports read-only `.bop` (BOP1) overthinking probe observation with 0-ULP hidden states.
 - CUDA Graph pointer invariance: `state_buf` and `token_gate_mask` reside in fixed-address
   GPU buffers updated in-place before replay with automatic padding tail zeroing.
-- Tensor-parallel safety (`tp_size > 1`): rank-0 coefficient authority broadcast prevents
-  threshold-boundary divergence across TP ranks.
+- Tensor-parallel safety (`tp_size > 1`): rank-0 coefficient authority broadcast with full
+  BGX3 cross-layer consensus support prevents threshold-boundary divergence across TP ranks.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -23,375 +25,35 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
+from beryl.bundle import BerylBundle, load_bundle
 from beryl.format import (
+    BGA_FLAG_GATE_RELU,
     BGA_FLAG_HAS_DET,
     BGA_MAX_AXES_V3,
     AggGateSpec,
     AxisMode,
+    BGASidecar,
     StageMask,
     TokenGate,
+    compile_agg_cfg,
     load_bga,
     pack_axis_modes,
     pack_stage_masks,
 )
+from beryl_triton.bop_sidecar import OverthinkRuntimeSidecar
+from beryl_triton.kernels import (
+    _FORCE_TORCH,
+    _HAS_TRITON,
+    _next_pow2,
+    _spherical_coeffs_torch,
+)
 
-_FORCE_TORCH = os.environ.get("BERYL_FORCE_TORCH", "0") == "1"
-
-try:
-    if _FORCE_TORCH:
-        raise ImportError("forced torch fallback")
-    import triton
-    import triton.language as tl
-    from triton.language.extra import libdevice
-
-    @triton.jit
-    def _bga3_fused_inplace_kernel(
-        Y_ptr,
-        P4_ptr,       # [n_axes, 4] float32: (w, c, floor, thresh)
-        DIR_ptr,      # [n_axes, N] float32
-        DET_ptr,      # [n_axes, N] float32 (valid if has_det)
-        STATE_ptr,    # [2] int32: [0]=flags/axes/modes, [1]=packed 3-bit StageMasks (4 bits/axis)
-        GATE_ptr,     # [gate_len] int32: bit0=ENABLE, bit1=IN_THINK, bit2=IN_PREFILL, bit3=IN_ANSWER
-        TEL_ptr,      # [n_axes + 2] int64 (unused when TRACK_TELEMETRY=False)
-        AGG_CFG_ptr,  # [n_axes, 4] float32: (flags_f, tap_mu, tap_inv_sd, agg_thresh)
-        AGG_ACC_ptr,  # [gate_len, n_axes] float32 running cross-layer accumulator
-        stride_yt,
-        gate_offset,
-        gate_len,
-        HIDDEN_SIZE: tl.constexpr,
-        MAX_AXES: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        TRACK_TELEMETRY: tl.constexpr = False,
-        HAS_AGG: tl.constexpr = False,
-    ):
-        st = tl.load(STATE_ptr + 0)
-        if (st & 1) == 0:
-            return
-        use_gate = (st >> 2) & 1
-        row = tl.program_id(0).to(tl.int64)
-        tg = tl.full((), 1, tl.int32)
-        if use_gate != 0:
-            g_idx = gate_offset + row
-            tg = tl.load(GATE_ptr + g_idx, mask=g_idx < gate_len, other=0)
-            if (tg & 1) == 0:
-                return
-        n_axes = (st >> 8) & 0xFF
-        if n_axes <= 0:
-            return
-        st_masks = tl.load(STATE_ptr + 1)
-        has_det = (st >> 1) & 1
-        if TRACK_TELEMETRY:
-            tl.atomic_add(TEL_ptr + 0, 1)
-
-        in_prefill = tl.where((tg & 4) != 0, 1, 0)
-        in_think = tl.where((tg & 2) != 0, 1, 0)
-        in_answer = tl.where(((tg & 8) != 0) | ((in_prefill == 0) & (in_think == 0)), 1, 0)
-
-        offs = tl.arange(0, BLOCK_N)
-        d_mask = offs < HIDDEN_SIZE
-        row_ptr = Y_ptr + row * stride_yt + offs
-        y_orig = tl.load(row_ptr, mask=d_mask, other=0.0)
-        yf = y_orig.to(tl.float32)
-        modified = tl.zeros((), dtype=tl.int32)
-        acc_row_ok = row < gate_len
-
-        for a in tl.static_range(MAX_AXES):
-            if a < n_axes:
-                mode = (st >> (16 + 2 * a)) & 3
-                stage_ok = tl.where(((mode & 2) == 0) | ((tg & 2) != 0), 1, 0)
-                smask = (st_masks >> (4 * a)) & 7
-                stage_ok_ext = tl.where(
-                    (smask == 7)
-                    | ((in_prefill != 0) & ((smask & 1) != 0))
-                    | ((in_think != 0) & ((smask & 2) != 0))
-                    | ((in_answer != 0) & ((smask & 4) != 0)),
-                    1,
-                    0,
-                )
-                stage_ok = stage_ok & stage_ok_ext
-
-                p_base = a * 4
-                w = tl.load(P4_ptr + p_base + 0)
-                agg_flags = tl.zeros((), dtype=tl.int32)
-                if HAS_AGG:
-                    agg_flags = tl.load(AGG_CFG_ptr + p_base + 0).to(tl.int32)
-                is_tap = tl.where((agg_flags & 1) != 0, 1, 0)
-                need_eval = (stage_ok != 0) & ((w != 0.0) | (is_tap != 0))
-
-                if need_eval:
-                    c_mean = tl.load(P4_ptr + p_base + 1)
-                    floor_v = tl.load(P4_ptr + p_base + 2)
-                    thresh = tl.load(P4_ptr + p_base + 3)
-
-                    fired = tl.where(w != 0.0, 1, 0)
-                    dot_d = tl.full((), 0.0, tl.float32)
-                    if (has_det != 0) | (is_tap != 0):
-                        det_v = tl.load(DET_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
-                        dot_d = tl.sum(yf * det_v, axis=0)
-                        if has_det != 0:
-                            fired = tl.where((w != 0.0) & (dot_d > thresh), 1, 0)
-
-                    if HAS_AGG:
-                        acc_idx = row * MAX_AXES + a
-                        acc_val = tl.full((), 0.0, tl.float32)
-                        if is_tap != 0:
-                            is_first = (agg_flags & 2) != 0
-                            prev_acc = tl.where(
-                                is_first,
-                                0.0,
-                                tl.load(AGG_ACC_ptr + acc_idx, mask=acc_row_ok, other=0.0),
-                            )
-                            tap_mu = tl.load(AGG_CFG_ptr + p_base + 1)
-                            tap_inv_sd = tl.load(AGG_CFG_ptr + p_base + 2)
-                            delta = tl.where(
-                                tap_inv_sd < 0.0,
-                                tl.where(dot_d > tap_mu, 1.0, 0.0),
-                                (dot_d - tap_mu) * tap_inv_sd,
-                            )
-                            acc_val = prev_acc + delta
-                            tl.store(AGG_ACC_ptr + acc_idx, acc_val, mask=acc_row_ok)
-                        elif (agg_flags & 4) != 0:
-                            acc_val = tl.load(AGG_ACC_ptr + acc_idx, mask=acc_row_ok, other=0.0)
-
-                        if (agg_flags & 4) != 0:
-                            agg_th = tl.load(AGG_CFG_ptr + p_base + 3)
-                            fired = tl.where((fired != 0) & (acc_val > agg_th), 1, 0)
-
-                    if fired != 0:
-                        dir_v = tl.load(DIR_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
-                        dot_r = tl.sum(yf * dir_v, axis=0)
-                        if (mode & 1) != 0:
-                            # Norm-preserving spherical geodesic rotation inside span(yf, dir_v).
-                            tot_y2 = tl.sum(yf * yf, axis=0)
-                            sig = tl.where(has_det != 0, dot_d, dot_r)
-                            raw_theta = w * tl.maximum(sig - c_mean, floor_v)
-                            norm_y = tl.sqrt(tl.maximum(tot_y2, 1e-30))
-                            s_perp = tl.sqrt(tl.maximum(tot_y2 - dot_r * dot_r, 0.0))
-                            valid = (
-                                (tl.abs(raw_theta) > 1e-8)
-                                & (tot_y2 > 1e-24)
-                                & (s_perp > 1e-6 * norm_y)
-                            )
-                            cos_phi = tl.minimum(1.0, tl.maximum(-1.0, dot_r / norm_y))
-                            phi = libdevice.acos(cos_phi)
-                            half_pi = 1.5707963267948966
-                            pi_val = 3.1415926535897932
-                            theta = tl.minimum(half_pi, tl.maximum(-half_pi, raw_theta))
-                            lim_pos = tl.maximum(0.0, phi - 1e-4)
-                            lim_neg = tl.maximum(0.0, pi_val - phi - 1e-4)
-                            theta = tl.where(
-                                theta > 0.0,
-                                tl.minimum(theta, lim_pos),
-                                tl.maximum(theta, -lim_neg),
-                            )
-                            valid = valid & (tl.abs(theta) > 1e-8)
-                            if valid:
-                                sn = tl.sin(theta)
-                                cs = tl.cos(theta)
-                                alpha = cs - (dot_r / s_perp) * sn
-                                gamma = (tot_y2 / s_perp) * sn
-                                yf = alpha * yf + gamma * dir_v
-                                modified = 1
-                                if TRACK_TELEMETRY:
-                                    tl.atomic_add(TEL_ptr + 2 + a, 1)
-                        else:
-                            excess = tl.maximum(dot_r - c_mean, floor_v)
-                            coeff = w * excess
-                            if coeff != 0.0:
-                                yf = yf - coeff * dir_v
-                                modified = 1
-                                if TRACK_TELEMETRY:
-                                    tl.atomic_add(TEL_ptr + 2 + a, 1)
-
-        if modified != 0:
-            if TRACK_TELEMETRY:
-                tl.atomic_add(TEL_ptr + 1, 1)
-            tl.store(row_ptr, yf.to(Y_ptr.dtype.element_ty), mask=d_mask)
-
-    @triton.jit
-    def _bga3_probe_coeffs_kernel(
-        Y_ptr,
-        P4_ptr,
-        DIR_ptr,
-        DET_ptr,
-        STATE_ptr,
-        GATE_ptr,
-        COEFFS_ptr,   # [T, n_axes * 2] float32: (alpha_minus_1, gamma_or_neg_coeff)
-        stride_yt,
-        stride_cm,
-        gate_offset,
-        gate_len,
-        HIDDEN_SIZE: tl.constexpr,
-        MAX_AXES: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        IS_AUTHORITY: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        c_row_ptr = COEFFS_ptr + row * stride_cm
-
-        if not IS_AUTHORITY:
-            for a in tl.static_range(MAX_AXES):
-                tl.store(c_row_ptr + 2 * a + 0, 0.0)
-                tl.store(c_row_ptr + 2 * a + 1, 0.0)
-            return
-
-        st = tl.load(STATE_ptr + 0)
-        n_axes = (st >> 8) & 0xFF
-        if (st & 1) == 0 or n_axes <= 0:
-            for a in tl.static_range(MAX_AXES):
-                tl.store(c_row_ptr + 2 * a + 0, 0.0)
-                tl.store(c_row_ptr + 2 * a + 1, 0.0)
-            return
-
-        use_gate = (st >> 2) & 1
-        tg = tl.full((), 1, tl.int32)
-        if use_gate != 0:
-            g_idx = gate_offset + row
-            tg = tl.load(GATE_ptr + g_idx, mask=g_idx < gate_len, other=0)
-            if (tg & 1) == 0:
-                for a in tl.static_range(MAX_AXES):
-                    tl.store(c_row_ptr + 2 * a + 0, 0.0)
-                    tl.store(c_row_ptr + 2 * a + 1, 0.0)
-                return
-
-        st_masks = tl.load(STATE_ptr + 1)
-        in_prefill = tl.where((tg & 4) != 0, 1, 0)
-        in_think = tl.where((tg & 2) != 0, 1, 0)
-        in_answer = tl.where(((tg & 8) != 0) | ((in_prefill == 0) & (in_think == 0)), 1, 0)
-
-        has_det = (st >> 1) & 1
-        offs = tl.arange(0, BLOCK_N)
-        d_mask = offs < HIDDEN_SIZE
-        yf = tl.load(Y_ptr + row * stride_yt + offs, mask=d_mask, other=0.0).to(tl.float32)
-
-        for a in tl.static_range(MAX_AXES):
-            da = tl.full((), 0.0, tl.float32)  # alpha - 1.0 (0.0 for linear or no-op)
-            dg = tl.full((), 0.0, tl.float32)  # gamma for spherical, -coeff for linear
-            if a < n_axes:
-                mode = (st >> (16 + 2 * a)) & 3
-                stage_ok = tl.where(((mode & 2) == 0) | ((tg & 2) != 0), 1, 0)
-                smask = (st_masks >> (4 * a)) & 7
-                stage_ok_ext = tl.where(
-                    (smask == 7)
-                    | ((in_prefill != 0) & ((smask & 1) != 0))
-                    | ((in_think != 0) & ((smask & 2) != 0))
-                    | ((in_answer != 0) & ((smask & 4) != 0)),
-                    1,
-                    0,
-                )
-                stage_ok = stage_ok & stage_ok_ext
-                p_base = a * 4
-                w = tl.load(P4_ptr + p_base + 0)
-                if (w != 0.0) & (stage_ok != 0):
-                    c_mean = tl.load(P4_ptr + p_base + 1)
-                    floor_v = tl.load(P4_ptr + p_base + 2)
-                    thresh = tl.load(P4_ptr + p_base + 3)
-
-                    fired = tl.full((), 1, tl.int32)
-                    dot_d = tl.full((), 0.0, tl.float32)
-                    if has_det != 0:
-                        det_v = tl.load(DET_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
-                        dot_d = tl.sum(yf * det_v, axis=0)
-                        fired = tl.where(dot_d > thresh, 1, 0)
-
-                    if fired != 0:
-                        dir_v = tl.load(DIR_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
-                        dot_r = tl.sum(yf * dir_v, axis=0)
-                        if (mode & 1) != 0:
-                            tot_y2 = tl.sum(yf * yf, axis=0)
-                            sig = tl.where(has_det != 0, dot_d, dot_r)
-                            raw_theta = w * tl.maximum(sig - c_mean, floor_v)
-                            norm_y = tl.sqrt(tl.maximum(tot_y2, 1e-30))
-                            s_perp = tl.sqrt(tl.maximum(tot_y2 - dot_r * dot_r, 0.0))
-                            valid = (
-                                (tl.abs(raw_theta) > 1e-8)
-                                & (tot_y2 > 1e-24)
-                                & (s_perp > 1e-6 * norm_y)
-                            )
-                            cos_phi = tl.minimum(1.0, tl.maximum(-1.0, dot_r / norm_y))
-                            phi = libdevice.acos(cos_phi)
-                            half_pi = 1.5707963267948966
-                            pi_val = 3.1415926535897932
-                            theta = tl.minimum(half_pi, tl.maximum(-half_pi, raw_theta))
-                            lim_pos = tl.maximum(0.0, phi - 1e-4)
-                            lim_neg = tl.maximum(0.0, pi_val - phi - 1e-4)
-                            theta = tl.where(
-                                theta > 0.0,
-                                tl.minimum(theta, lim_pos),
-                                tl.maximum(theta, -lim_neg),
-                            )
-                            valid = valid & (tl.abs(theta) > 1e-8)
-                            if valid:
-                                sn = tl.sin(theta)
-                                cs = tl.cos(theta)
-                                alpha = cs - (dot_r / s_perp) * sn
-                                gamma = (tot_y2 / s_perp) * sn
-                                da = alpha - 1.0
-                                dg = gamma
-                                yf = alpha * yf + gamma * dir_v
-                        else:
-                            excess = tl.maximum(dot_r - c_mean, floor_v)
-                            coeff = w * excess
-                            if coeff != 0.0:
-                                dg = -coeff
-                                yf = yf + dg * dir_v
-            tl.store(c_row_ptr + 2 * a + 0, da)
-            tl.store(c_row_ptr + 2 * a + 1, dg)
-
-    @triton.jit
-    def _bga3_apply_coeffs_inplace_kernel(
-        Y_ptr,
-        DIR_ptr,
-        STATE_ptr,
-        COEFFS_ptr,
-        stride_yt,
-        stride_cm,
-        HIDDEN_SIZE: tl.constexpr,
-        MAX_AXES: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-    ):
-        st = tl.load(STATE_ptr)
-        n_axes = (st >> 8) & 0xFF
-        if (st & 1) == 0 or n_axes <= 0:
-            return
-
-        row = tl.program_id(0).to(tl.int64)
-        c_row_ptr = COEFFS_ptr + row * stride_cm
-        any_nz = tl.zeros((), dtype=tl.int32)
-        for a in tl.static_range(MAX_AXES):
-            if a < n_axes:
-                da = tl.load(c_row_ptr + 2 * a + 0)
-                dg = tl.load(c_row_ptr + 2 * a + 1)
-                if (da != 0.0) | (dg != 0.0):
-                    any_nz = 1
-        if any_nz == 0:
-            return
-
-        offs = tl.arange(0, BLOCK_N)
-        d_mask = offs < HIDDEN_SIZE
-        row_ptr = Y_ptr + row * stride_yt + offs
-        yf = tl.load(row_ptr, mask=d_mask, other=0.0).to(tl.float32)
-
-        for a in tl.static_range(MAX_AXES):
-            if a < n_axes:
-                da = tl.load(c_row_ptr + 2 * a + 0)
-                dg = tl.load(c_row_ptr + 2 * a + 1)
-                if (da != 0.0) | (dg != 0.0):
-                    dir_v = tl.load(DIR_ptr + a * HIDDEN_SIZE + offs, mask=d_mask, other=0.0)
-                    yf = (1.0 + da) * yf + dg * dir_v
-
-        tl.store(row_ptr, yf.to(Y_ptr.dtype.element_ty), mask=d_mask)
-
-    _HAS_TRITON = True
-except Exception:
-    _HAS_TRITON = False
-
-
-def _next_pow2(n: int) -> int:
-    p = 1
-    while p < n:
-        p <<= 1
-    return p
+if _HAS_TRITON:
+    from beryl_triton.kernels import (
+        _bga3_apply_coeffs_inplace_kernel,
+        _bga3_fused_inplace_kernel,
+        _bga3_probe_coeffs_kernel,
+    )
 
 
 def _canonical_device(device: torch.device | str) -> torch.device:
@@ -408,32 +70,6 @@ def _is_cuda_graph_capturing(device: torch.device) -> bool:
         return bool(torch.cuda.is_current_stream_capturing())
     except Exception:
         return False
-
-
-def _spherical_coeffs_torch(
-    dot_r: torch.Tensor,
-    tot_y2: torch.Tensor,
-    raw_theta: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized PyTorch norm-preserving spherical geodesic coefficients."""
-    norm_y = torch.sqrt(torch.clamp(tot_y2, min=1e-30))
-    s_perp = torch.sqrt(torch.clamp(tot_y2 - dot_r * dot_r, min=0.0))
-    valid = (torch.abs(raw_theta) > 1e-8) & (tot_y2 > 1e-24) & (s_perp > 1e-6 * norm_y)
-    cos_phi = torch.clamp(dot_r / norm_y, -1.0, 1.0)
-    phi = torch.acos(cos_phi)
-    half_pi = math.pi * 0.5
-    theta = torch.clamp(raw_theta, -half_pi, half_pi)
-    lim_pos = torch.clamp(phi - 1e-4, min=0.0)
-    lim_neg = torch.clamp(math.pi - phi - 1e-4, min=0.0)
-    theta = torch.where(theta > 0.0, torch.minimum(theta, lim_pos), torch.maximum(theta, -lim_neg))
-    valid = valid & (torch.abs(theta) > 1e-8)
-
-    safe_perp = torch.where(valid, s_perp, torch.ones_like(s_perp))
-    sn = torch.sin(theta)
-    cs = torch.cos(theta)
-    alpha = torch.where(valid, cs - (dot_r / safe_perp) * sn, torch.ones_like(dot_r))
-    gamma = torch.where(valid, (tot_y2 / safe_perp) * sn, torch.zeros_like(dot_r))
-    return valid, alpha, gamma
 
 
 @dataclass
@@ -454,48 +90,28 @@ class BGATable:
     det_v: torch.Tensor | None  # [2*L, A, N] float32 or None
     agg_cfg: torch.Tensor       # [2*L, A, 4] float32: (flags_f, tap_mu, tap_inv_sd, agg_thresh)
     active_sites: list[bool]    # [2*L]
+    residual_digest: str = ""
 
     @property
     def has_det(self) -> bool:
         return bool(self.flags & BGA_FLAG_HAS_DET) and self.det_v is not None
 
     @property
+    def gate_relu(self) -> bool:
+        return bool(self.flags & BGA_FLAG_GATE_RELU)
+
+    @property
     def has_agg(self) -> bool:
         return len(self.agg_gates) > 0
 
 
-def _build_agg_cfg(n_sites: int, n_axes: int, agg_gates: Sequence[AggGateSpec]) -> np.ndarray:
-    """Compile BGX3 AggGateSpec list into dense per-site float32 table [2*L, A, 4]."""
-    cfg = np.zeros((n_sites, n_axes, 4), dtype=np.float32)
-    for spec in agg_gates:
-        a = int(spec.axis_id)
-        taps = [int(s) for s in spec.tap_sites.tolist()]
-        if not taps:
-            continue
-        first_tap = min(taps)
-        for s_idx, mu, inv_sd in zip(taps, spec.tap_mu.tolist(), spec.tap_inv_sd.tolist()):
-            f = 1 | (2 if s_idx == first_tap else 0)
-            cfg[s_idx, a, 0] = float(f)
-            cfg[s_idx, a, 1] = float(mu)
-            cfg[s_idx, a, 2] = float(inv_sd)
-        # Every site >= first_tap checks cross-layer consensus before steering.
-        for s_idx in range(first_tap, n_sites):
-            f_prev = int(cfg[s_idx, a, 0])
-            cfg[s_idx, a, 0] = float(f_prev | 4)
-            cfg[s_idx, a, 3] = float(spec.agg_thresh)
-    return cfg
-
-
-def load_bga_tensor(path: str | Path, device: torch.device | str = "cuda") -> BGATable:
-    """Load any BGA v1/v2/v3 file (including optional BGX3 extensions) onto the target device."""
-    sc = load_bga(path)
-    dev = _canonical_device(device)
+def _table_from_sidecar(sc: BGASidecar, device: torch.device) -> BGATable:
     stage_masks = (
         list(sc.axis_stage_masks)
         if sc.axis_stage_masks is not None
         else [StageMask.ALL] * sc.n_axes
     )
-    agg_cfg_np = _build_agg_cfg(sc.n_sites, sc.n_axes, sc.agg_gates)
+    agg_cfg_np, _ = compile_agg_cfg(sc, require_stateless=True)
     # A site is active if any axis steers (w != 0) OR serves as a read-only cross-layer tap.
     active = [
         bool(sc.active_sites[s] or np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
@@ -511,16 +127,24 @@ def load_bga_tensor(path: str | Path, device: torch.device | str = "cuda") -> BG
         axis_modes=list(sc.axis_modes),
         axis_stage_masks=stage_masks,
         agg_gates=list(sc.agg_gates),
-        params4=torch.from_numpy(sc.params4).to(dev),
-        dir_v=torch.from_numpy(sc.dir_v).to(dev),
-        det_v=torch.from_numpy(sc.det_v).to(dev) if sc.det_v is not None else None,
-        agg_cfg=torch.from_numpy(agg_cfg_np).to(dev),
+        params4=torch.from_numpy(sc.params4).to(device),
+        dir_v=torch.from_numpy(sc.dir_v).to(device),
+        det_v=torch.from_numpy(sc.det_v).to(device) if sc.det_v is not None else None,
+        agg_cfg=torch.from_numpy(agg_cfg_np).to(device),
         active_sites=active,
+        residual_digest=sc.residual_digest(),
     )
 
 
+def load_bga_tensor(path: str | Path, device: torch.device | str = "cuda") -> BGATable:
+    """Load any BGA v1/v2/v3 file (including stateless BGX3 extensions) onto the target device."""
+    sc = load_bga(path)
+    dev = _canonical_device(device)
+    return _table_from_sidecar(sc, dev)
+
+
 class BGARuntimeSidecar:
-    """Zero-weight-mutation BGA v1-v3 runtime sidecar with per-request gating and CUDA Graph safety."""
+    """Zero-weight-mutation BGA v1-v3 + BOP1 runtime sidecar with per-request gating and CUDA Graph safety."""
 
     def __init__(
         self,
@@ -532,10 +156,28 @@ class BGARuntimeSidecar:
         default_gate: int = int(TokenGate.ENABLE),
         max_gate_tokens: int = 65536,
         telemetry: bool | None = None,
+        allow_env_override: bool = True,
     ) -> None:
         self.path = str(bga_path)
         self.device = _canonical_device(device)
-        self.table = load_bga_tensor(bga_path, device=self.device)
+        self.bundle: BerylBundle = load_bundle(
+            bga_path,
+            allow_env_override=allow_env_override,
+            require_stateless=True,
+        )
+        self.n_layers = self.bundle.n_layers
+        self.n_embd = self.bundle.n_embd
+        self.n_sites = 2 * self.n_layers
+        self.table: BGATable | None = (
+            _table_from_sidecar(self.bundle.sidecar, self.device)
+            if self.bundle.sidecar is not None
+            else None
+        )
+        self.bop: OverthinkRuntimeSidecar | None = (
+            OverthinkRuntimeSidecar(self.bundle.bop, device=self.device, max_tokens=max_gate_tokens)
+            if self.bundle.bop is not None
+            else None
+        )
         self.enabled = True
         self.cuda_graph_safe = cuda_graph_safe
         self.per_request_gate = bool(per_request_gate)
@@ -544,52 +186,88 @@ class BGARuntimeSidecar:
         if telemetry is None:
             telemetry = os.environ.get("BERYL_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
         self.telemetry_enabled = bool(telemetry)
-        self._block_n = _next_pow2(self.table.n_embd)
+
+        self._block_n = _next_pow2(self.n_embd)
         self._num_warps = 8 if self._block_n >= 4096 else 4
+        n_axes = self.table.n_axes if self.table is not None else 0
         self.use_triton = (
-            _HAS_TRITON
+            self.table is not None
+            and _HAS_TRITON
             and self.device.type == "cuda"
             and os.environ.get("BERYL_USE_TRITON", "1") != "0"
-            and 1 <= self.table.n_axes <= BGA_MAX_AXES_V3
+            and 1 <= n_axes <= BGA_MAX_AXES_V3
         )
 
-        # Pre-slice contiguous per-site tensors to avoid Python view overhead on every layer.
-        n_sites = 2 * self.table.n_layers
-        self._p4_sites = [self.table.params4[s].contiguous() for s in range(n_sites)]
-        self._dir_sites = [self.table.dir_v[s].contiguous() for s in range(n_sites)]
-        self._det_sites = (
-            [self.table.det_v[s].contiguous() for s in range(n_sites)]
-            if self.table.has_det and self.table.det_v is not None
-            else None
-        )
-        self._agg_cfg_sites = [self.table.agg_cfg[s].contiguous() for s in range(n_sites)]
+        self.active_sites: list[bool] = [
+            bool(
+                (self.table is not None and self.table.active_sites[s])
+                or (self.bop is not None and self.bop.site_active(s))
+            )
+            for s in range(self.n_sites)
+        ]
 
-        # Fixed-address GPU state, token_gate, cross-layer accumulator, and telemetry buffers.
+        if self.table is not None:
+            self._p4_sites = [self.table.params4[s].contiguous() for s in range(self.n_sites)]
+            self._dir_sites = [self.table.dir_v[s].contiguous() for s in range(self.n_sites)]
+            self._det_sites = (
+                [self.table.det_v[s].contiguous() for s in range(self.n_sites)]
+                if self.table.has_det and self.table.det_v is not None
+                else None
+            )
+            self._agg_cfg_sites = [self.table.agg_cfg[s].contiguous() for s in range(self.n_sites)]
+            self.agg_accum_buf = torch.zeros(
+                (self.max_gate_tokens, n_axes), dtype=torch.float32, device=self.device
+            )
+            self.telemetry_buf = torch.zeros((self.n_sites, n_axes + 2), dtype=torch.int64, device=self.device)
+            self._tel_sites = [self.telemetry_buf[s] for s in range(self.n_sites)]
+            self._coeff_scratch = torch.zeros((4096, n_axes * 2), dtype=torch.float32, device=self.device)
+        else:
+            self._p4_sites = []
+            self._dir_sites = []
+            self._det_sites = None
+            self._agg_cfg_sites = []
+            self.agg_accum_buf = torch.zeros((1, 1), dtype=torch.float32, device=self.device)
+            self.telemetry_buf = torch.zeros((self.n_sites, 2), dtype=torch.int64, device=self.device)
+            self._tel_sites = [self.telemetry_buf[s] for s in range(self.n_sites)]
+            self._coeff_scratch = torch.zeros((1, 1), dtype=torch.float32, device=self.device)
+
+        # Fixed-address GPU state and token_gate buffers.
         self.state_buf = torch.zeros((2,), dtype=torch.int32, device=self.device)
         self.token_gate_mask = torch.zeros((self.max_gate_tokens,), dtype=torch.int32, device=self.device)
-        self.agg_accum_buf = torch.zeros(
-            (self.max_gate_tokens, self.table.n_axes), dtype=torch.float32, device=self.device
-        )
-        self.telemetry_buf = torch.zeros((n_sites, self.table.n_axes + 2), dtype=torch.int64, device=self.device)
-        self._tel_sites = [self.telemetry_buf[s] for s in range(n_sites)]
         self._gate_host_pin = (
             torch.zeros((self.max_gate_tokens,), dtype=torch.int32, pin_memory=True)
             if self.device.type == "cuda"
             else torch.zeros((self.max_gate_tokens,), dtype=torch.int32)
         )
-        self._coeff_scratch = torch.zeros(
-            (4096, self.table.n_axes * 2), dtype=torch.float32, device=self.device
-        )
         self._last_gate_dirty = 0
         self._sync_state_buf()
         self._handles: list[Any] = []
 
+    @property
+    def has_residual(self) -> bool:
+        return self.table is not None
+
+    @property
+    def has_bop(self) -> bool:
+        return self.bop is not None
+
+    @property
+    def residual_digest(self) -> str | None:
+        return self.table.residual_digest if self.table is not None else None
+
+    def site_active(self, site: int) -> bool:
+        return 0 <= site < self.n_sites and self.active_sites[site]
+
     def _encode_state(self) -> int:
+        if self.table is None:
+            return 0
         val = 1 if self.enabled else 0
         if self.table.has_det:
             val |= 1 << 1
         if self.per_request_gate:
             val |= 1 << 2
+        if self.table.gate_relu:
+            val |= 1 << 3
         val |= (int(self.table.n_axes) & 0xFF) << 8
         val |= (pack_axis_modes(self.table.axis_modes) & 0xFFFF) << 16
         # Pack as signed 32-bit int for torch.int32 fill_.
@@ -598,6 +276,8 @@ class BGARuntimeSidecar:
         return val
 
     def _encode_stage_masks(self) -> int:
+        if self.table is None:
+            return 0x77777777
         val = pack_stage_masks(self.table.axis_stage_masks, self.table.n_axes)
         if val >= 0x80000000:
             val -= 0x100000000
@@ -625,7 +305,7 @@ class BGARuntimeSidecar:
         """Snapshot exact runtime token/site/axis firing counts from device memory."""
         counts = self.telemetry_buf.detach().to("cpu").numpy()
         n_sites = counts.shape[0]
-        n_axes = self.table.n_axes
+        n_axes = self.table.n_axes if self.table is not None else 0
         total_evals = int(counts[:, 0].sum())
         total_fired = int(counts[:, 1].sum())
         axis_totals = [int(counts[:, 2 + a].sum()) for a in range(n_axes)]
@@ -649,9 +329,11 @@ class BGARuntimeSidecar:
         hot_sites = sorted(site_rows, key=lambda r: (r["fire_rate"], r["fired_tokens"]), reverse=True)[:top_k]
         return {
             "telemetry_enabled": self.telemetry_enabled,
-            "n_layers": self.table.n_layers,
+            "n_layers": self.n_layers,
             "n_axes": n_axes,
-            "active_sites": sum(1 for x in self.table.active_sites if x),
+            "has_bop": self.has_bop,
+            "residual_digest": self.residual_digest,
+            "active_sites": sum(1 for x in self.active_sites if x),
             "total_token_site_evals": total_evals,
             "total_token_site_fires": total_fired,
             "token_site_fire_rate": (total_fired / total_evals) if total_evals > 0 else 0.0,
@@ -700,6 +382,8 @@ class BGARuntimeSidecar:
         tp_sync_mode: str = "rank0_coeff",
         is_sp: bool = False,
     ) -> torch.Tensor:
+        if self.table is None:
+            return y2d
         t_rows = y2d.shape[0]
         if t_rows == 0 or not self.enabled:
             return y2d
@@ -721,6 +405,7 @@ class BGARuntimeSidecar:
                 gate_vals[:take] = g_mask[gate_offset : gate_offset + take]
 
         n_axes = self.table.n_axes
+        gate_relu = self.table.gate_relu
         need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
         is_authority = (not need_sync) or (tp_sync_mode == "max_coeff") or (tp_rank == 0)
 
@@ -770,7 +455,11 @@ class BGARuntimeSidecar:
                 else:
                     dot_d = torch.zeros((t_rows,), dtype=torch.float32, device=dev)
 
-                fired = ((dot_d > th) & stage_ok) if (detv is not None and w != 0.0) else (stage_ok if w != 0.0 else torch.zeros((t_rows,), dtype=torch.bool, device=dev))
+                fired = (
+                    ((dot_d > th) & stage_ok)
+                    if (detv is not None and w != 0.0)
+                    else (stage_ok if w != 0.0 else torch.zeros((t_rows,), dtype=torch.bool, device=dev))
+                )
 
                 if has_agg:
                     take_acc = min(t_rows, self.max_gate_tokens)
@@ -802,7 +491,8 @@ class BGARuntimeSidecar:
                 if mode.is_spherical:
                     tot_y2 = torch.sum(y_mod * y_mod, dim=-1)
                     sig = dot_d if detv is not None else dot_r
-                    raw_theta = w * torch.maximum(sig - c_mean, fl)
+                    excess = torch.maximum(sig - c_mean, fl) if gate_relu else (sig - c_mean)
+                    raw_theta = w * excess
                     valid, alpha, gamma = _spherical_coeffs_torch(dot_r, tot_y2, raw_theta)
                     active = fired & valid
                     da = torch.where(active, alpha - 1.0, torch.zeros_like(alpha))
@@ -815,7 +505,7 @@ class BGARuntimeSidecar:
                             + gamma[active].unsqueeze(-1) * dv[a].unsqueeze(0)
                         )
                 else:
-                    excess = torch.maximum(dot_r - c_mean, fl)
+                    excess = torch.maximum(dot_r - c_mean, fl) if gate_relu else (dot_r - c_mean)
                     c_vec = torch.where(fired, w * excess, torch.zeros_like(excess))
                     nz = c_vec != 0.0
                     coeffs[:, 2 * a + 1] = -c_vec
@@ -879,9 +569,17 @@ class BGARuntimeSidecar:
         tp_sync_mode: str = "rank0_coeff",
         is_sp: bool = False,
     ) -> torch.Tensor:
-        """Apply BGA v1-v3 steering at sublayer write site `site`. Benign/gated-off rows stay 0-ULP."""
-        if not self.enabled or not self.table.active_sites[site]:
+        """Observe read-only `.bop` probe and apply BGA v1-v3 steering at `site` (0-ULP on bypass)."""
+        if not self.enabled:
             return y
+
+        # Read-only `.bop` observation NEVER mutates `y`.
+        if self.bop is not None and self.bop.site_active(site):
+            self.bop.observe_site(y, site)
+
+        if self.table is None or not self.table.active_sites[site]:
+            return y
+
         orig_shape = y.shape
         n_embd = orig_shape[-1]
         if n_embd != self.table.n_embd:
@@ -933,6 +631,8 @@ class BGARuntimeSidecar:
                 self.state_buf,
                 self.token_gate_mask,
                 coeffs,
+                self._agg_cfg_sites[site],
+                self.agg_accum_buf,
                 y2d.stride(0),
                 coeffs.stride(0),
                 int(gate_offset),
@@ -941,6 +641,7 @@ class BGARuntimeSidecar:
                 MAX_AXES=self.table.n_axes,
                 BLOCK_N=self._block_n,
                 IS_AUTHORITY=is_auth,
+                HAS_AGG=self.table.has_agg,
                 num_warps=self._num_warps,
             )
             if tp_sync_mode == "rank0_coeff":
@@ -965,11 +666,13 @@ class BGARuntimeSidecar:
                 self._dir_sites[site],
                 self.state_buf,
                 coeffs,
+                self._tel_sites[site],
                 y2d.stride(0),
                 coeffs.stride(0),
                 HIDDEN_SIZE=n_embd,
                 MAX_AXES=self.table.n_axes,
                 BLOCK_N=self._block_n,
+                TRACK_TELEMETRY=self.telemetry_enabled,
                 num_warps=self._num_warps,
             )
             return y
@@ -988,16 +691,16 @@ class BGARuntimeSidecar:
         return out2d.reshape(orig_shape)
 
     def attach_hf_layers(self, layers: Sequence[Any]) -> int:
-        """Attach BGA forward hooks to any list of HuggingFace decoder layers.
+        """Attach BGA / BOP forward hooks to any list of HuggingFace decoder layers.
 
         Inspects `linear_attn` / `self_attn` for half=0 and `mlp` for half=1.
         """
-        if len(layers) != self.table.n_layers:
-            raise ValueError(f"Layer mismatch: model has {len(layers)}, sidecar has {self.table.n_layers}")
+        if len(layers) != self.n_layers:
+            raise ValueError(f"Layer mismatch: model has {len(layers)}, sidecar has {self.n_layers}")
         attached = 0
         for l_idx, layer in enumerate(layers):
             attn_mod = getattr(layer, "linear_attn", None) or getattr(layer, "self_attn", None)
-            if attn_mod is not None and self.table.active_sites[2 * l_idx]:
+            if attn_mod is not None and self.site_active(2 * l_idx):
                 site0 = 2 * l_idx
 
                 def _make_attn_hook(s: int):
@@ -1011,7 +714,7 @@ class BGARuntimeSidecar:
                 attached += 1
 
             mlp_mod = getattr(layer, "mlp", None)
-            if mlp_mod is not None and self.table.active_sites[2 * l_idx + 1]:
+            if mlp_mod is not None and self.site_active(2 * l_idx + 1):
                 site1 = 2 * l_idx + 1
 
                 def _make_mlp_hook(s: int):

@@ -79,10 +79,12 @@ def _make_bga3_sidecar(
     return sc
 
 
-@unittest.skipIf(torch is None, "PyTorch is required for Triton backend tests")
 class TestSglangHookContract(unittest.TestCase):
     def setUp(self) -> None:
-        from beryl_triton import sglang_hook as hook_mod
+        if torch is not None:
+            from beryl_triton import sglang_hook as hook_mod
+        else:
+            from beryl_triton import sglang_protocol as hook_mod  # type: ignore[no-redef]
 
         self.hook_mod = hook_mod
         self._env_backup = {
@@ -144,6 +146,7 @@ class TestSglangHookContract(unittest.TestCase):
         async def send_req(path: str, payload: dict, hdrs: list[tuple[bytes, bytes]]):
             raw = json.dumps(payload).encode("utf-8")
             sent = False
+            responses: list[dict] = []
 
             async def recv():
                 nonlocal sent
@@ -152,25 +155,32 @@ class TestSglangHookContract(unittest.TestCase):
                     return {"type": "http.request", "body": raw, "more_body": False}
                 return {"type": "http.disconnect"}
 
-            async def send(_m):
-                pass
+            async def send(msg):
+                responses.append(msg)
 
             scope = {"type": "http", "method": "POST", "path": path, "headers": hdrs}
             await mw(scope, recv, send)
-            return scope.get("state", {}).get("beryl_gate")
+            status = responses[0]["status"] if responses else 0
+            return status, scope.get("state", {}).get("beryl_gate")
 
         async def run_all():
+            # Unified HTTP gate contract: Header OR Body OR matching both -> 200 OK;
+            # missing both -> default gate=0 (fail-closed); invalid/conflicting -> HTTP 400.
             for p in ("/v1/chat/completions", "/v1/completions", "/generate", "/v1/responses", "/v1/messages"):
-                g = await send_req(p, {"model": "m", "beryl_gate": 1, "temperature": 0.0}, [(b"x-beryl-gate", b"1")])
-                self.assertEqual(g, 1)
+                st, g = await send_req(p, {"model": "m", "beryl_gate": 1, "temperature": 0.0}, [(b"x-beryl-gate", b"1")])
+                self.assertEqual((st, g), (200, 1))
                 self.assertEqual(captured[-1][0], 1)
                 self.assertNotIn("beryl_gate", captured[-1][1])
 
-            fail_cases = [
-                ("both_0", {"beryl_gate": 0}, [(b"x-beryl-gate", b"0")]),
-                ("missing", {}, []),
-                ("header_only", {}, [(b"x-beryl-gate", b"1")]),
-                ("body_only", {"beryl_gate": 1}, []),
+            # Header-only OR body-only both work identically across SGLang / vLLM / oMLX.
+            self.assertEqual(await send_req("/v1/chat/completions", {"model": "m"}, [(b"x-beryl-gate", b"1")]), (200, 1))
+            self.assertEqual(await send_req("/v1/chat/completions", {"model": "m", "beryl_gate": 1}, []), (200, 1))
+            self.assertNotIn("beryl_gate", captured[-1][1])
+            self.assertEqual(await send_req("/v1/chat/completions", {"beryl_gate": 0}, [(b"x-beryl-gate", b"0")]), (200, 0))
+            self.assertEqual(await send_req("/v1/chat/completions", {}, []), (200, 0))
+
+            bad_400_cases = [
+                ("conflict", {"beryl_gate": 1}, [(b"x-beryl-gate", b"0")]),
                 ("bool_true", {"beryl_gate": True}, [(b"x-beryl-gate", b"1")]),
                 ("str_one", {"beryl_gate": "1"}, [(b"x-beryl-gate", b"1")]),
                 ("dup_hdr", {"beryl_gate": 1}, [(b"x-beryl-gate", b"1"), (b"x-beryl-gate", b"1")]),
@@ -178,11 +188,9 @@ class TestSglangHookContract(unittest.TestCase):
                 ("mixed_salt", {"beryl_gate": 1, "cache_salt": "__beryl_gate:1__"}, [(b"x-beryl-gate", b"1")]),
                 ("mixed_extra", {"beryl_gate": 1, "extra_body": {"beryl_gate": 1}}, [(b"x-beryl-gate", b"1")]),
             ]
-            for label, body, hdrs in fail_cases:
-                g = await send_req("/v1/chat/completions", dict(body), hdrs)
-                self.assertEqual(g, 0, f"{label} must fail closed")
-                for key in ("beryl_gate", "cache_salt"):
-                    self.assertNotIn(key, captured[-1][1])
+            for label, body, hdrs in bad_400_cases:
+                st, _ = await send_req("/v1/chat/completions", dict(body), hdrs)
+                self.assertEqual(st, 400, f"{label} must fail closed with HTTP 400")
 
         asyncio.run(run_all())
 
@@ -196,7 +204,7 @@ class TestSglangHookContract(unittest.TestCase):
 
         reqs = [
             types.SimpleNamespace(cache_salt="__beryl_gate:0__"),
-            types.SimpleNamespace(cache_salt="__beryl_gate:1__"),
+            types.SimpleNamespace(cache_salt="__beryl_gate:1:deadbeef0123__"),
             types.SimpleNamespace(cache_salt=None),
             types.SimpleNamespace(cache_salt="__beryl_gate:1__", is_chunked=1),
         ]
@@ -212,6 +220,34 @@ class TestSglangHookContract(unittest.TestCase):
         rg_d, tg_d = self.hook_mod.build_token_gates_for_batch(b_dec)
         self.assertEqual(rg_d, [0, 1])
         self.assertEqual(tg_d, [0, g_dec])
+
+    @unittest.skipIf(torch is None, "PyTorch is required for SGLang runtime hook patchers")
+    def test_upstream_symbol_drift_diagnostics(self) -> None:
+        from beryl_triton import sglang_hook as hm
+
+        orig_patched = set(hm._STATE["patched_mods"])
+        orig_warnings = list(hm._STATE["drift_warnings"])
+        try:
+            hm._STATE["patched_mods"].discard("model_runner")
+            hm._STATE["drift_warnings"].clear()
+
+            # Simulate an upstream SGLang refactor where ModelRunner._forward_raw was renamed.
+            drifted_mod = types.SimpleNamespace(ModelRunner=types.SimpleNamespace())
+            hm._patch_model_runner(drifted_mod)
+
+            self.assertNotIn("model_runner", hm._STATE["patched_mods"])
+            diag = hm.get_sglang_hook_diagnostics()
+            self.assertEqual(diag["tested_range"], hm.TESTED_SGLANG_RANGE)
+            self.assertEqual(len(diag["drift_warnings"]), 1)
+            warn = diag["drift_warnings"][0]
+            self.assertEqual(warn["key"], "model_runner")
+            self.assertEqual(warn["tier"], "core")
+            self.assertIn("ModelRunner._forward_raw", warn["missing_required"])
+        finally:
+            hm._STATE["patched_mods"].clear()
+            hm._STATE["patched_mods"].update(orig_patched)
+            hm._STATE["drift_warnings"].clear()
+            hm._STATE["drift_warnings"].extend(orig_warnings)
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for Triton backend tests")
@@ -355,6 +391,128 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             self.assertTrue(torch.equal(y1[0].view(torch.int32), y1_orig[0].view(torch.int32)))
             self.assertTrue(torch.equal(y1[1].view(torch.int32), y1_orig[1].view(torch.int32)))
             self.assertAlmostEqual(float(y1[2, 0].item()), 0.0, places=5)
+
+            # Verify TP=2 rank0_coeff authority sync preserves exact BGX3 cross-layer vote consensus!
+            rt_r0 = BGARuntimeSidecar(p, device=device, per_request_gate=True)
+            rt_r1 = BGARuntimeSidecar(p, device=device, per_request_gate=True)
+            rt_r0.update_token_gate(gates, total_rows=3)
+            rt_r1.update_token_gate(gates, total_rows=3)
+            tp_buf: list[torch.Tensor | None] = [None]
+
+            def tp_ar_r0(t: torch.Tensor, op: str = "sum") -> None:
+                tp_buf[0] = t.clone()
+                t.copy_(tp_buf[0])
+
+            def tp_ar_r1(t: torch.Tensor, op: str = "sum") -> None:
+                self.assertEqual(float(t.abs().max().item()), 0.0)
+                assert tp_buf[0] is not None
+                t.copy_(tp_buf[0])
+
+            y0_r0, y0_r1 = y0_orig.clone(), y0_orig.clone()
+            rt_r0.apply_site(y0_r0, site=0, tp_size=2, tp_rank=0, all_reduce_fn=tp_ar_r0)
+            rt_r1.apply_site(y0_r1, site=0, tp_size=2, tp_rank=1, all_reduce_fn=tp_ar_r1)
+            self.assertTrue(torch.equal(y0_r0.view(torch.int32), y0_r1.view(torch.int32)))
+            self.assertTrue(torch.equal(y0_r0[1].view(torch.int32), y0_orig[1].view(torch.int32)))
+
+            y1_r0, y1_r1 = y1_orig.clone(), y1_orig.clone()
+            rt_r0.apply_site(y1_r0, site=1, tp_size=2, tp_rank=0, all_reduce_fn=tp_ar_r0)
+            rt_r1.apply_site(y1_r1, site=1, tp_size=2, tp_rank=1, all_reduce_fn=tp_ar_r1)
+            self.assertTrue(torch.equal(y1_r0.view(torch.int32), y1_r1.view(torch.int32)))
+            self.assertTrue(torch.equal(y1_r0[1].view(torch.int32), y1_orig[1].view(torch.int32)))
+            self.assertAlmostEqual(float(y1_r0[2, 0].item()), 0.0, places=5)
+
+    def test_super_bga_and_standalone_bop_runtime_0ulp(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec, save_bop
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        n_layers, n_embd = 2, 32
+        vecs = np.zeros((2, n_embd), dtype=np.float32)
+        vecs[0, 0] = 1.0
+        vecs[1, 0] = 1.0
+        bop = OverthinkProbe(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            specs=[
+                OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=0.5),
+                OverthinkProbeSpec(layer=1, half=0, mu=0.0, inv_sd=0.5),
+            ],
+            vecs=vecs,
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=2.0, min_think_toks=2.0,
+                bias_init=2.5, bias_step=0.5, max_bias=5.0, decay_rate=1.0,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p_bop = save_bop(Path(td) / "think.bop", bop)
+            p_probe_bga = save_bundle(Path(td) / "think_only.bga", bop=bop)
+            for p in (p_bop, p_probe_bga):
+                rt = BGARuntimeSidecar(p, device="cpu", allow_env_override=False)
+                self.assertFalse(rt.has_residual)
+                self.assertTrue(rt.has_bop)
+                self.assertIsNone(rt.residual_digest)
+                assert rt.bop is not None
+
+                y = torch.zeros((2, n_embd), dtype=torch.float32)
+                y[0, 0] = 2.0  # mean z-score = 0.5*2 + 0.5*2 = 2.0 > 1.0
+                y[1, 0] = 0.2  # benign
+                y[0, 5] = float("-0.0")
+                y_ref = y.clone()
+
+                rt.apply_site(y, site=0)
+                rt.apply_site(y, site=2)
+                # Read-only BOP probe leaves activations 0-ULP bitwise untouched!
+                self.assertTrue(torch.equal(y.view(torch.int32), y_ref.view(torch.int32)))
+
+                scores = rt.bop.last_scores()
+                self.assertAlmostEqual(float(scores[0]), 2.0, places=5)
+                self.assertAlmostEqual(float(scores[1]), 0.2, places=5)
+
+                # Step 1 (< min_think=2) -> 0.0; Step 2 (streak=1) -> 0.0; Step 3 (streak=2) -> bias_init 2.5!
+                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
+                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
+                b3 = rt.bop.step_request("r0", float(scores[0]), in_think=True)
+                self.assertAlmostEqual(b3, 2.5, places=5)
+                # Outside <think> -> strictly 0.0.
+                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=False), 0.0)
+
+                logits = torch.zeros((2, 16), dtype=torch.float32)
+                logits_ref = logits.clone()
+                rt.bop.apply_logit_bias(logits, [b3, 0.0], think_end_id=7)
+                self.assertAlmostEqual(float(logits[0, 7].item()), 2.5, places=5)
+                # All non-target logits and row 1 remain 0-ULP bitwise identical.
+                self.assertTrue(torch.equal(logits[1].view(torch.int32), logits_ref[1].view(torch.int32)))
+                self.assertEqual(float(logits[0, 6].item()), 0.0)
+
+    def test_gate_relu_disabled_parity_with_oracle(self) -> None:
+        from beryl.format import BGA_FLAG_HAS_DET
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        n_layers, n_embd = 2, 32
+        p4 = np.zeros((4, 2, 4), dtype=np.float32)
+        dv = np.zeros((4, 2, n_embd), dtype=np.float32)
+        dt = np.zeros((4, 2, n_embd), dtype=np.float32)
+        dv[0, 0, 0] = dt[0, 0, 0] = 1.0
+        p4[0, 0] = [0.5, 2.0, 0.0, 0.5]
+        dv[0, 1, 1] = dt[0, 1, 1] = 1.0
+        p4[0, 1] = [0.4, 2.0, 0.0, 0.5]
+        sc_off = BGASidecar(
+            version=3, n_layers=n_layers, n_embd=n_embd, params4=p4, dir_v=dv, det_v=dt,
+            flags=BGA_FLAG_HAS_DET, axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL],
+        )
+        y_np = np.zeros((2, n_embd), dtype=np.float32)
+        y_np[0, 0] = 1.0
+        y_np[0, 1] = 1.0
+        y_np[0, 5] = 2.0
+        y_np[1, 0] = 0.1
+        ref_np, _ = apply_bga_site(y_np, sc_off, site=0)
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bga(Path(td) / "no_relu.bga", sc_off)
+            rt = BGARuntimeSidecar(p, device="cpu", per_request_gate=False)
+            yt = torch.from_numpy(y_np.copy())
+            rt.apply_site(yt, site=0)
+            np.testing.assert_allclose(yt.numpy(), ref_np, atol=1e-5)
+            self.assertTrue(torch.equal(yt[1].view(torch.int32), torch.from_numpy(y_np[1]).view(torch.int32)))
 
     def test_bgx3_stage_mask_and_cross_layer_consensus(self) -> None:
         self._run_bgx3_stage_and_consensus(device="cpu")
