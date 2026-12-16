@@ -1,4 +1,4 @@
-"""Tests for .bop/.bep read-only probe codecs, calibration pipelines, and benchmark suites."""
+"""Tests for .bop read-only probe codecs, calibration pipelines, and benchmark suites."""
 
 from __future__ import annotations
 
@@ -23,22 +23,18 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 from beryl.probes import (  # noqa: E402
-    EntropyProbe,
-    EntropyProbeRule,
     OverthinkConfig,
     OverthinkProbe,
     OverthinkProbeSpec,
     OverthinkTracker,
-    load_bep,
     load_bop,
-    save_bep,
     save_bop,
 )
 from pareto_search import search_ema_gate_pareto  # noqa: E402
 
 
 class TestProbesAndPipelines(unittest.TestCase):
-    def test_bop_and_bep_roundtrip(self) -> None:
+    def test_bop_roundtrip(self) -> None:
         rng = np.random.default_rng(301)
         bop = OverthinkProbe(
             n_layers=40,
@@ -50,26 +46,12 @@ class TestProbesAndPipelines(unittest.TestCase):
             vecs=rng.standard_normal((2, 64)).astype(np.float32),
             cfg=OverthinkConfig(ema_alpha=0.10, thresh=2.20, k_consec=16, min_think_toks=64),
         )
-        bep = EntropyProbe(
-            n_layers=40,
-            n_embd=64,
-            rules=[
-                EntropyProbeRule(layer=6, half=0, thresh=-0.4, min_k=6, apply_from_layer=6),
-                EntropyProbeRule(layer=18, half=1, thresh=-0.2, min_k=5, apply_from_layer=18),
-            ],
-            vecs=rng.standard_normal((2, 64)).astype(np.float32),
-        )
         with tempfile.TemporaryDirectory() as td:
             p_bop = save_bop(Path(td) / "demo.bop", bop)
-            p_bep = save_bep(Path(td) / "demo.bep", bep)
             lbop = load_bop(p_bop)
-            lbep = load_bep(p_bep)
             self.assertEqual(len(lbop.specs), 2)
             self.assertAlmostEqual(lbop.cfg.thresh, 2.20, places=5)
             np.testing.assert_array_equal(lbop.vecs, bop.vecs)
-            self.assertEqual(len(lbep.rules), 2)
-            self.assertEqual(lbep.rules[1].min_k, 5)
-            np.testing.assert_array_equal(lbep.vecs, bep.vecs)
 
     def test_overthink_tracker_nan_immune_and_ramp(self) -> None:
         cfg = OverthinkConfig(

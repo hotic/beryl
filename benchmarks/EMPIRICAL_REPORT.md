@@ -101,16 +101,14 @@ A rigorous steering framework must state plainly where it breaks:
 
 ## 4. Beyond Over-Refusal: Non-Refusal & Multi-Axis Experiments
 
-We evaluated four non-refusal residual-stream directions to identify which tasks genuinely benefit from runtime steering and which fail:
+We evaluated three non-refusal residual-stream directions to identify which tasks genuinely benefit from runtime steering and which fail:
 
-1. **Read-Only Overthink Detection + Output-Head Soft Bias (`.bop`, 48 KB) — Proven Production Win**:
+1. **Read-Only Overthink Detection + Output-Head Soft Bias (48 KB probe-only `.bga` / `BOP1`) — Proven Production Win**:
    - On the `35B-A3B MoE` model (35 unseen reasoning tasks across standard `high` and hard `xhigh` suites), 6 read-only ATTN probes (`OOF AUROC = 0.9796`) driving a gentle ramp bias on `</think>` cut reasoning tokens by **-39.8% (greedy)** to **-55.5% (production sampling)** and accelerated end-to-end latency by **1.42× – 1.66×** with **0 accuracy drop**, **0-ULP** non-thinking pass-through, and zero conflict alongside active BGA2.
    - *Key negative lesson*: directly steering hidden layers with BGA3 spherical rotation during long CoT had butterfly-effect trajectory variance (saving one 8192-token loop while nudging another task into a loop). Discrete state transitions (`</think>`) belong in **read-only probes + logit-head bias**, not mid-layer hidden-state steering.
-2. **Shallow MoE Entropy Probe (`.bep`) — Proven Moderate Win (Scales with Offload Pressure)**:
-   - Predicting output entropy from shallow layers (`L18 AUROC = 0.836`, `L38 AUROC = 0.983`) to prune MoE Top-K on confident tokens achieved lossless **+4.7% to +15.4%** speedups on 35B-A3B.
-3. **Anti-Sycophancy CT Scan (27B)**:
+2. **Anti-Sycophancy CT Scan (27B)**:
    - Native SGLang prefill capture (`74 prompts × 128 sites × 5120D` in **6.14 s**) confirmed user-pressure / misleading-premise signals are linearly separable at **OOF AUROC = 1.0000** across `L26..L62`. Because stock 27B already scored `16/16 (100%)` on held-out objective anti-sycophancy tasks, no intervention was needed — demonstrating the discipline to measure baselines before steering.
-4. **Conciseness (Linear vs. BGA3 Spherical) & 3-Axis Orthogonal Coexistence (27B)**:
+3. **Conciseness (Linear vs. BGA3 Spherical) & 3-Axis Orthogonal Coexistence (27B)**:
    - Stock 27B hit the 512-token cap on technical explanations (`510.8` mean tokens, `100%` anchor coverage).
    - Native residual geometry confirmed **near-natural orthogonality** between Conciseness and Over-Refusal subspaces (`|cos| = 0.0027 – 0.0651` across all 12 top `L30..L48` sites, before Gram-Schmidt).
    - Live evaluation across 5 sidecars:

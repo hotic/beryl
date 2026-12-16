@@ -15,7 +15,6 @@ find_package(CUDAToolkit REQUIRED)
 add_library(beryl_cuda STATIC
     src/gated_activation.cu
     src/overthink_probe.cu
-    src/entropy_probe.cu
 )
 
 target_include_directories(beryl_cuda PUBLIC
@@ -30,7 +29,7 @@ target_compile_options(beryl_cuda PRIVATE
 
 enable_testing()
 
-foreach(test_name gated_activation_parity overthink_probe_parity entropy_probe_parity)
+foreach(test_name gated_activation_parity overthink_probe_parity)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE beryl_cuda)
     target_compile_options(${test_name} PRIVATE -O2 -Wall -Wextra)

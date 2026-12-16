@@ -1,6 +1,6 @@
 # Beryl Calibration Suite
 
-Engine-agnostic calibration pipelines for producing `.bga` (v1–v3) sidecars and `.bop` / `.bep` read-only probes directly from native engine activation captures (no PyTorch dequantization required for large quantized checkpoints).
+Engine-agnostic calibration pipelines for producing `.bga` (v1–v3) sidecars and `.bop` read-only overthinking probes directly from native engine activation captures (no PyTorch dequantization required for large quantized checkpoints).
 
 ## Components
 

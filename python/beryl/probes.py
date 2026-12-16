@@ -1,7 +1,6 @@
-"""Binary codecs and reference controllers for Beryl read-only probes (.bop / .bep).
+"""Binary codec and reference controller for Beryl read-only overthinking probes (.bop / BOP1).
 
-Wire-compatible with `backends/cuda/src/overthink_probe.cu` (BOP1) and
-`backends/cuda/src/entropy_probe.cu` (BEP1).
+Wire-compatible with `backends/cuda/src/overthink_probe.cu` (BOP1).
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import struct
 import numpy as np
 
 BOP_MAGIC = 0x31504F42  # "BOP1"
-BEP_MAGIC = 0x31504542  # "BEP1"
 BOP_MAX_PROBES = 16
 
 
@@ -151,73 +149,3 @@ def load_bop(path: str | Path) -> OverthinkProbe:
         raise ValueError(f"Truncated BOP1 payload in {path}")
     vecs = np.frombuffer(raw, dtype="<f4", count=vec_count, offset=off).reshape(n_probes, n_embd).copy()
     return OverthinkProbe(n_layers=n_layers, n_embd=n_embd, specs=specs, vecs=vecs, cfg=cfg)
-
-
-@dataclass
-class EntropyProbeRule:
-    layer: int
-    half: int
-    thresh: float
-    min_k: int
-    apply_from_layer: int
-
-
-@dataclass
-class EntropyProbe:
-    """Read-only shallow entropy probe (.bep / BEP1) for dynamic MoE Top-K reduction."""
-
-    n_layers: int
-    n_embd: int
-    rules: list[EntropyProbeRule]
-    vecs: np.ndarray  # [P, N] float32
-
-    def __post_init__(self) -> None:
-        self.vecs = np.ascontiguousarray(self.vecs, dtype=np.float32)
-        if self.vecs.shape != (len(self.rules), self.n_embd):
-            raise ValueError(f"vecs shape {self.vecs.shape} != ({len(self.rules)}, {self.n_embd})")
-
-
-def save_bep(path: str | Path, probe: EntropyProbe) -> Path:
-    """Write a BEP1 binary file wire-compatible with `entropy_probe.cu`."""
-    hdr = struct.pack(
-        "<8I",
-        BEP_MAGIC,
-        1,
-        probe.n_layers,
-        probe.n_embd,
-        len(probe.rules),
-        0,
-        0,
-        0,
-    )
-    rule_chunks = [
-        struct.pack("<2if2i", r.layer, r.half, r.thresh, r.min_k, r.apply_from_layer)
-        for r in probe.rules
-    ]
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(
-        b"".join([hdr, *rule_chunks, np.ascontiguousarray(probe.vecs, dtype="<f4").tobytes()])
-    )
-    return out_path
-
-
-def load_bep(path: str | Path) -> EntropyProbe:
-    """Load and validate a BEP1 binary file."""
-    raw = Path(path).read_bytes()
-    if len(raw) < 32:
-        raise ValueError(f"BEP1 file too small: {path}")
-    magic, ver, n_layers, n_embd, n_rules, _, _, _ = struct.unpack_from("<8I", raw, 0)
-    if magic != BEP_MAGIC or ver != 1:
-        raise ValueError(f"Invalid BEP1 header ({hex(magic)}, v{ver})")
-    off = 32
-    rules: list[EntropyProbeRule] = []
-    for _ in range(n_rules):
-        layer, half, thresh, min_k, apply_from = struct.unpack_from("<2if2i", raw, off)
-        rules.append(EntropyProbeRule(layer, half, thresh, min_k, apply_from))
-        off += 20
-    vec_count = n_rules * n_embd
-    if len(raw) < off + vec_count * 4:
-        raise ValueError(f"Truncated BEP1 payload in {path}")
-    vecs = np.frombuffer(raw, dtype="<f4", count=vec_count, offset=off).reshape(n_rules, n_embd).copy()
-    return EntropyProbe(n_layers=n_layers, n_embd=n_embd, rules=rules, vecs=vecs)

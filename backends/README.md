@@ -18,7 +18,7 @@ All Beryl execution backends execute the exact same `.bga` binary file and must 
 
 ## Backends
 
-- [`cuda/`](cuda/README.md): Standalone `libberyl_cuda` (BGA3 8-axis + `.bop` / `.bep` + 3 GPU parity binaries).
+- [`cuda/`](cuda/README.md): Standalone `libberyl_cuda` (BGA3 8-axis + `BOP1` read-only probe + 2 GPU parity binaries).
 - [`triton/`](triton/README.md): Triton BGA3 fused sidecar + SGLang per-request RadixCache isolation hook + tests.
 - [`metal/`](metal/README.md): Apple Silicon Metal 4 BGA3 register-resident kernels + C++20 host loader.
 - [`vllm/`](vllm/README.md): Planned out-of-tree vLLM fixed-address `in_graph` plugin architecture.

@@ -1,8 +1,8 @@
-# Beryl Read-Only Probe Bus Specification (`.bop` / `.bep`)
+# Beryl Read-Only Probe Specification (`BOP1` / `.bop`)
 
-Not every runtime control task belongs in mid-layer residual mutation. Empirical evaluation shows that mutating hidden states to control long-horizon reasoning termination can introduce trajectory variance ("butterfly effect"), whereas **read-only activation probing coupled with soft output-head or router hints** preserves `0-ULP` transformer activations while providing smooth, high-precision control.
+Not every runtime control task belongs in mid-layer residual mutation. Empirical evaluation shows that mutating hidden states to control long-horizon reasoning termination can introduce trajectory variance ("butterfly effect"), whereas **read-only activation probing coupled with soft output-head logit bias** preserves `0-ULP` transformer activations while providing smooth, high-precision control.
 
-Beryl defines two companion read-only probe formats that share the exact same sublayer site indexing (`site = 2 * layer + half`) as `.bga`:
+Beryl defines a read-only overthinking probe format (`BOP1`) that shares the exact same sublayer site indexing (`site = 2 * layer + half`) as `.bga`:
 
 ---
 
@@ -22,18 +22,10 @@ Beryl defines two companion read-only probe formats that share the exact same su
 
 ---
 
-## 2. `.bep` — Shallow Entropy Routing Probe (`BEP1`)
+## 2. Coexistence Contract
 
-- **Magic**: `0x31504542` (`"BEP1"`).
-- **Purpose**: Predicts low-entropy ("easy / deterministic") tokens from shallow-to-mid sublayer activations (`dot(y, w)`) and emits an advisory per-token `top_k` ceiling for downstream MoE routers.
-- **Safety invariant**: High-entropy tokens (`score > thresh`) take the full stock Top-K route with `0-ULP` parity.
+A serving instance may mount `.bga` (write channel) and `.bop` (read-only sampler controller) simultaneously:
 
----
-
-## 3. Coexistence Contract
-
-A serving instance may mount `.bga` (write channel), `.bop` (read-only sampler controller), and `.bep` (read-only router controller) simultaneously:
-
-1. All three use immutable GPU buffer addresses under CUDA Graph capture (hot-reload updates payloads in-place behind window leases).
+1. Both channels use immutable GPU buffer addresses under CUDA Graph capture (hot-reload updates payloads in-place behind window leases).
 2. All per-request state is keyed by `(slot / session, monotonic req_id)` with zero cross-slot leakage in continuous batching.
 3. Speculative decoding truncates draft acceptance cleanly at `</think>` boundaries so answer tokens never execute under `GATE_IN_THINK`.

@@ -27,7 +27,6 @@ cmake-build-*/
 # Sidecar binaries, activations, and local benchmark dumps
 *.bga
 *.bop
-*.bep
 *.npz
 *.safetensors
 *.gguf

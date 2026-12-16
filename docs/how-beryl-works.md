@@ -76,12 +76,11 @@ BGA3's `BGX3` extension borrows the telemetry principle proven by our read-only 
 ### 4.3 Up to 8 Orthogonalized Axes + Stage Masks
 When stacking multiple axes (e.g., false-refusal recovery, conciseness, anti-sycophancy, formatting discipline), naive sequential updates interfere with one another. BGA3 expands axis capacity to **8 axes**, enforces per-site **modified Gram-Schmidt orthogonalization** during calibration, and gates each axis with hardware stage masks (`Prefill`, `Think`, `Answer`) so reasoning-block steering never touches visible answers.
 
-### 4.4 The Read-Only Probe Bus (`.bop` / `.bep`)
+### 4.4 Built-In Read-Only Probes (`BOP1` / `.bop`)
 Not every control task should mutate hidden states. Empirically, steering mid-layer activations to stop reasoning loops introduces trajectory variance ("butterfly effect") on long greedy chains.
 
-Instead, Beryl pairs `.bga` with a **read-only probe bus** sharing the exact same site indexing:
-- **`.bop` (`BOP1`)**: Taps attention outputs read-only (`0-ULP` hidden states) and applies a bounded, reversible soft logit nudge solely to `</think>` once sustained looping is confirmed.
-- **`.bep` (`BEP1`)**: Taps shallow sublayers read-only to predict low-entropy ("easy") tokens and advise MoE routers to shrink Top-K dynamically while leaving high-entropy tokens 100% untouched.
+Instead, Beryl pairs `.bga` with a **read-only overthinking probe** (`BOP1` / `.bop`) sharing the exact same site indexing:
+- Taps attention outputs read-only (`0-ULP` hidden states) and applies a bounded, reversible soft logit nudge solely to `</think>` once sustained looping is confirmed.
 
 ---
 

@@ -1,6 +1,6 @@
 # Beryl
 
-**Beryl** is an engine-agnostic, **0-ULP conditional runtime activation steering** protocol and reference toolkit (**BGA — Beryl Gated Activation**, versions v1–v3) plus a unified read-only residual-stream probe bus (`.bop` / `.bep`).
+**Beryl** is an engine-agnostic, **0-ULP conditional runtime activation steering** protocol and reference toolkit (**BGA — Beryl Gated Activation**, versions v1–v3) with built-in read-only residual-stream probes (`BOP1`).
 
 Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **2–10 MB portable binary sidecar** directly inside high-throughput inference engines (CUDA, Triton, Apple Metal 4). On benign tokens where no detector fires, the kernel short-circuits with **zero memory writes**, leaving stock model outputs bit-for-bit (`0-ULP`) identical.
 
@@ -42,7 +42,7 @@ Controlled **163-prompt 7-dimensional** hardware benchmarks (`6 Coding + 4 IFEva
 
 ## Architecture Overview
 
-Beryl separates **residual-stream intervention** (`.bga` write channel) from **zero-mutation telemetry and controllers** (`.bop` / `.bep` read-only channel), sharing one consistent site addressing convention (`site = 2 * layer + half`, where `half = 0` is attention/SSM sublayer output and `half = 1` is MoE/MLP sublayer output):
+Beryl separates **residual-stream intervention** (`.bga` write channel) from **zero-mutation telemetry and controllers** (read-only `BOP1` probes), sharing one consistent site addressing convention (`site = 2 * layer + half`, where `half = 0` is attention/SSM sublayer output and `half = 1` is MoE/MLP sublayer output):
 
 ```mermaid
 flowchart LR
@@ -52,8 +52,8 @@ flowchart LR
     DET -- "score <= thresh" --> OUT
     DET -- "fired" --> OP["BGA v2 Linear Projection<br/>or BGA v3 Spherical Geodesic Rotation"]
     OP --> OUT
-    H -. "read-only dot(y, w)" .-> BUS["Read-Only Probe Bus<br/>(.bop Overthink / .bep Entropy)"]
-    BUS -. "soft logit nudge / Top-K hint" .-> CTRL["Sampler / MoE Router"]
+    H -. "read-only dot(y, w)" .-> BUS["Built-In Read-Only Probe<br/>(Overthinking)"]
+    BUS -. "soft logit nudge" .-> CTRL["Sampler (think-end logit)"]
 ```
 
 ### Protocol Evolution: BGA1 → BGA2 → BGA3
@@ -65,7 +65,7 @@ flowchart LR
   - **Expanded axis capacity** (up to 8 orthogonalized axes in a single binary sidecar);
   - **Stage-aware hardware masks** (`Prefill`, `Think`, `Answer` bits in `token_gate`);
   - **Cross-layer multi-site / EMA gating extension** to suppress single-layer false positives on borderline benign technical text (e.g., security engineering, systems code, long-context tool traces);
-  - **Coexistence with read-only probes** (`.bop` soft `</think>` overthinking controller, `.bep` shallow entropy routing hint).
+  - **Coexistence with read-only probes** (`BOP1` soft `</think>` overthinking controller).
 
 ---
 
@@ -91,15 +91,15 @@ Beryl is built to complement academic steering toolkits and engine-specific fork
 beryl/
 ├── spec/
 │   ├── bga-format.md              # Formal BGA v1 / v2 / v3 binary & math specification
-│   └── probe-bus.md               # Read-only probe bus (.bop / .bep) specification
+│   └── probe-bus.md               # Read-only overthinking probe (BOP1) specification
 ├── python/beryl/
 │   ├── format.py                  # Wire-compatible BGA v1/v2/v3 reader, writer, validator
 │   ├── ops.py                     # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
-│   ├── probes.py                  # Read-only .bop (BOP1) & .bep (BEP1) codecs and EMA controller
+│   ├── probes.py                  # Read-only .bop (BOP1) codec and EMA controller
 │   ├── calibration.py             # Streaming & Woodbury Fisher-LDA, SVD protected-subspace orthogonalization, FPR thresholding
 │   └── cli.py                     # `beryl inspect` / `beryl verify` CLI
 ├── backends/                      # Cross-engine implementations & 0-ULP parity contracts
-│   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + BGX3 + .bop/.bep + GPU parity tests)
+│   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + BGX3 + BOP1 + GPU parity tests)
 │   ├── triton/                    # Fused Triton BGA3 sidecar + zero-fork SGLang per-request RadixCache isolation hook
 │   ├── metal/                     # Apple Silicon Metal 4 BGA3 register-resident kernels + C++20 loader
 │   └── vllm/                      # Zero-fork vLLM v1 plugin (`vllm.general_plugins` + `torch.library.custom_op` CUDA Graph safe)
