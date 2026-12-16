@@ -1,62 +1,95 @@
-"""Out-of-tree vLLM v1 plugin for Beryl BGA v1-v3 (BGX3) runtime-gated steering.
+"""Out-of-tree vLLM v1 plugin for Beryl BGA v1-v3 (BGX3) and BOP1 runtime sidecars.
 
 Integration requires ZERO modification to vLLM source files:
   - Auto-discovered via the official ``vllm.general_plugins`` entry point
     (``beryl = "beryl_vllm:register"``) whenever ``BERYL_BGA_PATH`` is set.
+  - Accepts a unified `.bga` super-bag, companion `<bga>.bop` overlay, standalone `.bop`,
+    or bundle directory through the single `BERYL_BGA_PATH` variable.
   - Registers ``torch.ops.beryl.apply_site`` via ``torch.library.custom_op`` (with
     ``register_fake``) so ``torch.compile`` / Inductor and vLLM Piecewise/Full CUDA
     Graphs execute Beryl's fixed-address Triton ``BGX3`` kernel with zero graph breaks.
   - Hooks ``GPUModelRunner.load_model`` to attach per-layer Attention (site ``2*l``)
     and MLP/FFN (site ``2*l + 1``) post-AllReduce, pre-residual-add hooks across
     Llama, Qwen2/3/3.5, Gemma, DeepSeek, Mistral, and Mixtral architectures.
-  - Hooks ``GPUModelRunner.execute_model`` to compute exact per-token ``TokenGate``
-    bitmasks (``ENABLE | IN_PREFILL`` vs ``ENABLE | IN_ANSWER`` + per-request 0/1
-    toggle) and update ``sidecar.token_gate_mask`` in-place before CUDA Graph replay.
-  - Stamps ``cache_salt`` (``__beryl_gate:{0|1}__``) for Prefix-Caching isolation
-    when ``BERYL_PER_REQUEST=1``.
+  - Hooks ``GPUModelRunner._prepare_inputs`` to compute exact per-token ``TokenGate``
+    bitmasks and clean up per-request `.bop` trackers on finished requests.
+  - Stamps content-hashed ``cache_salt`` (``__beryl_gate:1:<residual_digest>__``)
+    and supports unified HTTP Header-OR-Body gating (HTTP 400 on conflict).
 """
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 from pathlib import Path
 import socket
 import sys
 import threading
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
 
-# Ensure monorepo `beryl` and `beryl_triton` packages are importable even without editable install.
-_THIS = Path(__file__).resolve()
-_REPO_ROOT = _THIS.parents[3]
-for _rel in ("python", "backends/triton"):
-    _cand = _REPO_ROOT / _rel
-    if _cand.is_dir() and str(_cand) not in sys.path:
-        sys.path.insert(0, str(_cand))
+try:
+    from beryl.bundle import load_bundle
+    from beryl.format import TokenGate
+    from beryl.http_gate import (
+        CACHE_SALT_GATE0,
+        CACHE_SALT_GATE1,
+        DEFAULT_GATE_FIELD,
+        DEFAULT_GATE_HEADER,
+        GateProtocolError,
+        make_cache_salt,
+        parse_cache_salt_gate,
+        resolve_http_gate,
+    )
+    from beryl_triton.bop_sidecar import resolve_think_token_ids
+    from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
+except ImportError:
+    # Editable monorepo fallback when running directly from source tree without pip install.
+    _THIS = Path(__file__).resolve()
+    if len(_THIS.parents) > 3 and (_THIS.parents[3] / "python" / "beryl").is_dir():
+        for _rel in ("python", "backends/triton"):
+            _cand = _THIS.parents[3] / _rel
+            if _cand.is_dir() and str(_cand) not in sys.path:
+                sys.path.insert(0, str(_cand))
+    from beryl.bundle import load_bundle
+    from beryl.format import TokenGate
+    from beryl.http_gate import (
+        CACHE_SALT_GATE0,
+        CACHE_SALT_GATE1,
+        DEFAULT_GATE_FIELD,
+        DEFAULT_GATE_HEADER,
+        GateProtocolError,
+        make_cache_salt,
+        parse_cache_salt_gate,
+        resolve_http_gate,
+    )
+    from beryl_triton.bop_sidecar import resolve_think_token_ids
+    from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
 
-from beryl.format import TokenGate  # noqa: E402
-from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device  # noqa: E402
-
-
-CACHE_SALT_GATE0 = "__beryl_gate:0__"
-CACHE_SALT_GATE1 = "__beryl_gate:1__"
 _TRUE_STRS = frozenset({"1", "true", "yes", "on"})
 _PER_REQ_MODES = frozenset({"per_request", "per-request", "request"})
+_GENERATION_SUFFIXES = ("/chat/completions", "/completions", "/messages", "/responses")
 
 _ATTN_ATTRS = ("self_attn", "linear_attn", "attn", "mixer", "attention")
 _MLP_ATTRS = ("mlp", "feed_forward", "block_sparse_moe", "ffn")
 
+_CURRENT_REQ_GATE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "beryl_vllm_req_gate", default=None
+)
+
 _STATE: dict[str, Any] = {
     "registered": False,
     "custom_op_registered": False,
-    "sidecars": {},  # canonical device str -> BGARuntimeSidecar
+    "sidecars": {},          # canonical device str -> BGARuntimeSidecar
+    "digest_by_path": {},    # path_str -> residual_digest | None
     "telemetry_started": False,
-    "req_gate_by_id": {},  # req_id -> 0 | 1
+    "req_gate_by_id": {},    # req_id -> 0 | 1
     "patched_runner": False,
     "patched_processor": False,
+    "patched_api_server": False,
 }
 
 
@@ -87,6 +120,33 @@ def env_tp_sync_mode() -> str:
 
 def env_telemetry_sock() -> str:
     return os.environ.get("BERYL_TELEMETRY_SOCK", "").strip()
+
+
+def env_header_name() -> str:
+    return _env_lower("BERYL_GATE_HEADER") or DEFAULT_GATE_HEADER
+
+
+def env_body_field() -> str:
+    return os.environ.get("BERYL_GATE_FIELD", "").strip() or DEFAULT_GATE_FIELD
+
+
+def current_residual_digest(bga_path: str | None = None) -> str | None:
+    """Return cached 12-hex residual-only digest for the active Beryl artifact (None for probe-only)."""
+    path = bga_path if bga_path is not None else env_bga_path()
+    if not path:
+        return None
+    if path in _STATE["digest_by_path"]:
+        return _STATE["digest_by_path"][path]
+    for sc in _STATE["sidecars"].values():
+        if sc.path == path:
+            _STATE["digest_by_path"][path] = sc.residual_digest
+            return sc.residual_digest
+    try:
+        bundle = load_bundle(path, require_stateless=True)
+        _STATE["digest_by_path"][path] = bundle.residual_digest
+        return bundle.residual_digest
+    except Exception:
+        return None
 
 
 def _resolve_tp_info() -> tuple[int, int, Any]:
@@ -157,7 +217,7 @@ def get_or_create_sidecar(
     bga_path: str | None = None,
     per_request_gate: bool | None = None,
 ) -> BGARuntimeSidecar | None:
-    """Return or lazily initialize the persistent device-resident BGA sidecar."""
+    """Return or lazily initialize the persistent device-resident BGA/BOP sidecar."""
     path = bga_path if bga_path is not None else env_bga_path()
     if not path:
         return None
@@ -174,6 +234,7 @@ def get_or_create_sidecar(
             telemetry=(_env_lower("BERYL_TELEMETRY") in _TRUE_STRS or bool(env_telemetry_sock())),
         )
         _STATE["sidecars"][key] = sc
+        _STATE["digest_by_path"][path] = sc.residual_digest
         _start_telemetry_server_once()
     return sc
 
@@ -240,7 +301,6 @@ def discover_decoder_layers(model: nn.Module) -> list[nn.Module]:
         if ok and isinstance(cur, (nn.ModuleList, list, tuple)) and len(cur) > 0:
             return list(cur)
 
-    # Generic fallback: find the longest nn.ModuleList whose elements have an attn/mlp child.
     best: list[nn.Module] = []
     for _, mod in model.named_modules():
         if isinstance(mod, nn.ModuleList) and len(mod) > len(best):
@@ -266,6 +326,7 @@ def attach_beryl_to_model(
 ) -> list[Any]:
     """Attach zero-fork Attention (``2*l``) and MLP (``2*l+1``) hooks to ``model``.
 
+    Covers both residual `.bga` sites and read-only `.bop` observation sites seamlessly.
     Works identically in eager mode, ``torch.compile`` (via ``torch.ops.beryl.apply_site``),
     and vLLM Piecewise/Full CUDA Graph capture. Returns the list of hook handles.
     """
@@ -281,15 +342,14 @@ def attach_beryl_to_model(
         _ensure_custom_op_registered()
 
     handles: list[Any] = []
-    n_sites = 2 * sidecar.table.n_layers
-    active_sites = sidecar.table.active_sites
+    n_sites = sidecar.n_sites
     for layer_idx, layer in enumerate(layers):
         attn_site = 2 * layer_idx
         mlp_site = 2 * layer_idx + 1
         attn_mod = _find_child(layer, _ATTN_ATTRS)
         mlp_mod = _find_child(layer, _MLP_ATTRS)
 
-        if attn_mod is not None and attn_site < n_sites and active_sites[attn_site]:
+        if attn_mod is not None and attn_site < n_sites and sidecar.site_active(attn_site):
             def _make_hook(site_id: int):
                 def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
                     h = _extract_hidden_tensor(out)
@@ -303,7 +363,7 @@ def attach_beryl_to_model(
 
             handles.append(attn_mod.register_forward_hook(_make_hook(attn_site)))
 
-        if mlp_mod is not None and mlp_site < n_sites and active_sites[mlp_site]:
+        if mlp_mod is not None and mlp_site < n_sites and sidecar.site_active(mlp_site):
             def _make_mlp_hook(site_id: int):
                 def _hook(_mod: nn.Module, _inp: Any, out: Any) -> Any:
                     h = _extract_hidden_tensor(out)
@@ -322,6 +382,29 @@ def attach_beryl_to_model(
     return handles
 
 
+def apply_bop_to_logits(
+    sidecar: BGARuntimeSidecar,
+    logits: torch.Tensor,
+    req_ids: Sequence[str],
+    *,
+    think_end_id: int,
+    in_think_flags: Sequence[bool] | None = None,
+) -> torch.Tensor:
+    """Apply per-request `.bop` soft `</think>` logit nudging to batch logits (`0-ULP` when 0)."""
+    if sidecar.bop is None or not sidecar.enabled:
+        return logits
+    scores = sidecar.bop.last_scores(len(req_ids))
+    biases = [
+        sidecar.bop.step_request(
+            rid,
+            float(scores[idx]) if idx < scores.size else 0.0,
+            in_think=bool(in_think_flags[idx]) if in_think_flags is not None and idx < len(in_think_flags) else True,
+        )
+        for idx, rid in enumerate(req_ids)
+    ]
+    return sidecar.bop.apply_logit_bias(logits, biases, think_end_id)
+
+
 def _parse_gate_from_request_data(req_data: Any, default_gate: int) -> int:
     sp = getattr(req_data, "sampling_params", None)
     extra = getattr(sp, "extra_args", None) if sp is not None else None
@@ -329,10 +412,7 @@ def _parse_gate_from_request_data(req_data: Any, default_gate: int) -> int:
         return 1 if int(extra["beryl_gate"]) != 0 else 0
     salt = getattr(req_data, "cache_salt", None)
     if isinstance(salt, str):
-        if salt == CACHE_SALT_GATE1:
-            return 1
-        if salt == CACHE_SALT_GATE0:
-            return 0
+        return parse_cache_salt_gate(salt, default_gate=default_gate)
     return default_gate
 
 
@@ -379,6 +459,84 @@ def build_vllm_token_gates(
     return tok_gates
 
 
+async def _send_json_error(send: Callable, status: int, detail: str) -> None:
+    body = json.dumps({"error": {"message": detail, "type": "invalid_request_error"}}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class BerylVLLMAsgiMiddleware:
+    """Fail-closed ASGI middleware for vLLM's OpenAI FastAPI server (unified Header-OR-Body protocol)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        method = str(scope.get("method", "")).upper()
+        path = str(scope.get("path", "")).rstrip("/")
+        if method != "POST" or not any(path.endswith(sfx) for sfx in _GENERATION_SUFFIXES):
+            return await self.app(scope, receive, send)
+
+        chunks: list[bytes] = []
+        while True:
+            msg = await receive()
+            if msg.get("type") == "http.disconnect":
+                return await self.app(scope, receive, send)
+            chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                break
+        raw_body = b"".join(chunks)
+        out_body = raw_body
+        parsed: dict[str, Any] | None = None
+        if raw_body:
+            try:
+                dec = json.loads(raw_body.decode("utf-8"))
+                if isinstance(dec, dict):
+                    parsed = dec
+            except Exception:
+                parsed = None
+
+        try:
+            gate, mutated = resolve_http_gate(
+                scope.get("headers") or (),
+                parsed,
+                header_name=env_header_name(),
+                body_field=env_body_field(),
+                strip_control_fields=True,
+            )
+            if mutated and parsed is not None:
+                out_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+        except GateProtocolError as exc:
+            await _send_json_error(send, 400, str(exc))
+            return
+
+        sent_body = False
+
+        async def _replay_receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": out_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        tok = _CURRENT_REQ_GATE.set(gate)
+        try:
+            return await self.app(scope, _replay_receive, send)
+        finally:
+            _CURRENT_REQ_GATE.reset(tok)
+
+
 def _patch_gpu_model_runner() -> bool:
     if _STATE["patched_runner"]:
         return True
@@ -397,16 +555,16 @@ def _patch_gpu_model_runner() -> bool:
             sc = get_or_create_sidecar(self.device, bga_path=path)
             if sc is not None:
                 handles = attach_beryl_to_model(self.model, sc, use_custom_op=True)
+                ver_str = f"v{sc.table.version}" if sc.table is not None else "probe_only"
                 print(
-                    f"[beryl-vllm] Attached {len(handles)} active BGA hooks on {self.device} "
-                    f"(v{sc.table.version}, per_req={env_per_request()})",
+                    f"[beryl-vllm] Attached {len(handles)} active hooks on {self.device} "
+                    f"({ver_str}, bop={int(sc.has_bop)}, digest={sc.residual_digest or 'none'}, "
+                    f"per_req={env_per_request()})",
                     flush=True,
                 )
         return res
 
     def _wrapped_prepare_inputs(self, scheduler_output, num_scheduled_tokens, *args, **kwargs):
-        # Runs right after `_update_states(scheduler_output)` and right before `_model_forward` /
-        # CUDA Graph replay, so `self.input_batch` reflects the exact active requests and positions.
         path = env_bga_path()
         if path:
             sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
@@ -418,6 +576,8 @@ def _patch_gpu_model_runner() -> bool:
                         _STATE["req_gate_by_id"][rid] = _parse_gate_from_request_data(req_data, def_gate)
                 for rid in getattr(scheduler_output, "finished_req_ids", []) or []:
                     _STATE["req_gate_by_id"].pop(rid, None)
+                    if sc.bop is not None:
+                        sc.bop.finish_request(str(rid))
 
                 ib = getattr(self, "input_batch", None)
                 req_ids = list(getattr(ib, "req_ids", [])) if ib is not None else []
@@ -440,12 +600,28 @@ def _patch_gpu_model_runner() -> bool:
                                 default_gate=def_gate,
                             )
                             total_tok = int(getattr(scheduler_output, "total_num_scheduled_tokens", len(tok_gates)))
-                            # Pad zero-tail conservatively for CUDA Graph padded batch sizes.
                             pad_to = max(total_tok, len(tok_gates))
                             if pad_to <= 512:
                                 pad_to = max(pad_to, 512)
                             sc.update_token_gate(tok_gates, total_rows=pad_to)
         return orig_prepare_inputs(self, scheduler_output, num_scheduled_tokens, *args, **kwargs)
+
+    # Optional BOP1 logits nudge hook on GPUModelRunner.sampler when BOP probe is active.
+    orig_sample = getattr(GPUModelRunner, "_sample", None)
+    if callable(orig_sample):
+        def _wrapped_sample(self, logits, *args, **kwargs):
+            sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
+            if sc is not None and sc.bop is not None and isinstance(logits, torch.Tensor) and logits.ndim == 2:
+                _, t_end = resolve_think_token_ids(getattr(self, "tokenizer", None))
+                if t_end is not None:
+                    ib = getattr(self, "input_batch", None)
+                    req_ids = [str(r) for r in getattr(ib, "req_ids", [])] if ib is not None else [
+                        str(i) for i in range(int(logits.shape[0]))
+                    ]
+                    apply_bop_to_logits(sc, logits, req_ids, think_end_id=t_end)
+            return orig_sample(self, logits, *args, **kwargs)
+
+        GPUModelRunner._sample = _wrapped_sample
 
     GPUModelRunner.load_model = _wrapped_load_model
     GPUModelRunner._prepare_inputs = _wrapped_prepare_inputs
@@ -454,7 +630,7 @@ def _patch_gpu_model_runner() -> bool:
 
 
 def _patch_prefix_cache_salt() -> bool:
-    """Stamp `cache_salt` for per-request KV isolation when BERYL_PER_REQUEST=1."""
+    """Stamp content-hashed `cache_salt` for per-request KV isolation when BERYL_PER_REQUEST=1."""
     if _STATE["patched_processor"] or not env_per_request():
         return False
     try:
@@ -468,10 +644,11 @@ def _patch_prefix_cache_salt() -> bool:
 
     def _wrapped_process_inputs(self, request_id, prompt, params, *args, **kwargs):
         extra = getattr(params, "extra_args", None)
-        gate = env_default_gate()
+        ctx_gate = _CURRENT_REQ_GATE.get()
+        gate = env_default_gate() if ctx_gate is None else ctx_gate
         if isinstance(extra, dict) and "beryl_gate" in extra:
             gate = 1 if int(extra["beryl_gate"]) != 0 else 0
-        salt = CACHE_SALT_GATE1 if gate else CACHE_SALT_GATE0
+        salt = make_cache_salt(gate, digest=current_residual_digest())
         if isinstance(prompt, dict) and "cache_salt" not in prompt:
             prompt = dict(prompt)
             prompt["cache_salt"] = salt
@@ -480,6 +657,30 @@ def _patch_prefix_cache_salt() -> bool:
     InputProcessor.process_inputs = _wrapped_process_inputs
     _STATE["patched_processor"] = True
     return True
+
+
+def _patch_api_server() -> bool:
+    """Attach fail-closed HTTP gate middleware to vLLM's OpenAI FastAPI app when available."""
+    if _STATE["patched_api_server"] or not env_per_request():
+        return False
+    try:
+        import vllm.entrypoints.openai.api_server as api_srv
+    except Exception:
+        return False
+    orig_build_app = getattr(api_srv, "build_app", None)
+    if callable(orig_build_app) and not getattr(orig_build_app, "_beryl_wrapped", False):
+        def _wrapped_build_app(*args, **kwargs):
+            app = orig_build_app(*args, **kwargs)
+            if app is not None and hasattr(app, "add_middleware") and not getattr(app, "_beryl_mw", False):
+                app.add_middleware(BerylVLLMAsgiMiddleware)
+                app._beryl_mw = True
+            return app
+
+        _wrapped_build_app._beryl_wrapped = True
+        api_srv.build_app = _wrapped_build_app
+        _STATE["patched_api_server"] = True
+        return True
+    return False
 
 
 def register() -> None:
@@ -492,3 +693,4 @@ def register() -> None:
     _ensure_custom_op_registered()
     _patch_gpu_model_runner()
     _patch_prefix_cache_salt()
+    _patch_api_server()

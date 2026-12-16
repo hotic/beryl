@@ -9,7 +9,11 @@ description = "Zero-fork out-of-tree vLLM plugin for Beryl BGA v1-v3 conditional
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "beryl>=0.1.0",
+    "beryl-triton>=0.1.0",
+    "torch>=2.3",
+]
 
 [project.entry-points."vllm.general_plugins"]
 beryl = "beryl_vllm:register"

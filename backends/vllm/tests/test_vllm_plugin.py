@@ -158,6 +158,86 @@ class TestVLLMPlugin(unittest.TestCase):
             # Row 3: site 0 votes (1/2, stays 3.0), site 1 votes (2/2 -> opens and erases 3.0 -> 0.0!).
             self.assertAlmostEqual(float(out[3, 0]), 0.0, places=5)
 
+    def test_vllm_http_middleware_content_salt_and_bop_logits(self) -> None:
+        import asyncio
+        import json
+        from beryl.bundle import save_bundle
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+        from beryl_vllm.plugin import (
+            BerylVLLMAsgiMiddleware,
+            _CURRENT_REQ_GATE,
+            apply_bop_to_logits,
+            make_cache_salt,
+        )
+
+        # 1. Test unified ASGI middleware (Header OR Body -> 200; conflict/bool -> 400).
+        observed: dict[str, object] = {}
+
+        async def downstream(scope, receive, send):
+            msg = await receive()
+            observed["gate"] = _CURRENT_REQ_GATE.get()
+            observed["body"] = json.loads(msg["body"].decode("utf-8"))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        mw = BerylVLLMAsgiMiddleware(downstream)
+
+        async def call(hdrs, body):
+            sent = []
+            raw = json.dumps(body).encode("utf-8")
+            done = False
+
+            async def recv():
+                nonlocal done
+                if not done:
+                    done = True
+                    return {"type": "http.request", "body": raw, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(m):
+                sent.append(m)
+
+            await mw({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": hdrs}, recv, send)
+            return sent[0]["status"]
+
+        self.assertEqual(asyncio.run(call([(b"x-beryl-gate", b"1")], {"model": "m"})), 200)
+        self.assertEqual(observed["gate"], 1)
+        self.assertEqual(asyncio.run(call([], {"model": "m", "beryl_gate": 1})), 200)
+        self.assertNotIn("beryl_gate", observed["body"])
+        self.assertEqual(asyncio.run(call([(b"x-beryl-gate", b"0")], {"model": "m", "beryl_gate": 1})), 400)
+
+        # 2. Test super `.bga` with embedded BOP1 inside vLLM model hook + logit bias.
+        n_layers, n_embd = 2, 16
+        bop = OverthinkProbe(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+            vecs=np.eye(1, n_embd, dtype=np.float32),
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                bias_init=3.0, bias_step=0.5, max_bias=6.0, decay_rate=1.0,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bundle(Path(td) / "vllm_probe_only.bga", bop=bop)
+            model = _FakeVLLMModel(n_layers)
+            sc = BGARuntimeSidecar(p, device="cpu", allow_env_override=False)
+            handles = attach_beryl_to_model(model, sc, use_custom_op=False)
+            self.assertEqual(len(handles), 1)
+            self.assertEqual(make_cache_salt(1, digest="aabbccddeeff"), "__beryl_gate:1:aabbccddeeff__")
+
+            x = torch.zeros((2, n_embd), dtype=torch.float32)
+            x[0, 0] = 2.5
+            x[1, 0] = 0.1
+            x_ref = x.clone()
+            out = model(x)
+            self.assertTrue(torch.equal(out.view(torch.int32), x_ref.view(torch.int32)))
+
+            logits = torch.zeros((2, 10), dtype=torch.float32)
+            apply_bop_to_logits(sc, logits, ["r0", "r1"], think_end_id=4, in_think_flags=[True, True])
+            self.assertAlmostEqual(float(logits[0, 4].item()), 3.0, places=5)
+            self.assertEqual(float(logits[1, 4].item()), 0.0)
+
     def test_cuda_triton_and_vllm_register_idempotent(self) -> None:
         if not torch.cuda.is_available():
             self.skipTest("CUDA device not available")
