@@ -1,5 +1,6 @@
 """Zero-fork Apple Silicon MLX backend for Beryl (mlx-lm, mlx-vlm, and oMLX)."""
 
+from .bop_sidecar import MLXOverthinkSidecar
 from .hooks import (
     attach_mlx_model,
     auto_attach_loaded_model,
@@ -27,6 +28,7 @@ from .sidecar import (
 __all__ = [
     "BerylOMLXMiddleware",
     "MLXBgaSidecar",
+    "MLXOverthinkSidecar",
     "apply_site",
     "apply_site_metal",
     "apply_site_pure_mlx",

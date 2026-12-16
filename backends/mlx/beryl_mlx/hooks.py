@@ -11,7 +11,7 @@ import weakref
 
 import mlx.core as mx
 
-from beryl.format import load_bga
+from beryl.bundle import probe_artifact_geometry
 from .sidecar import (
     MLXBgaSidecar,
     env_bool,
@@ -302,28 +302,30 @@ def resolve_sidecar_for_model(
     for pat, candidate in mapping.items():
         if pat == "*" or (name_str and (pat == name_str or pat == name_base or pat.lower() in name_str.lower())):
             cp = Path(candidate).expanduser()
-            if cp.is_file():
+            if cp.exists():
                 return cp
 
-    # 2. Single-model BERYL_BGA_PATH with automatic geometry compatibility check.
+    # 2. Single-model BERYL_BGA_PATH (file or bundle dir) with automatic geometry compatibility check.
     single = bga_path if bga_path is not None else os.environ.get("BERYL_BGA_PATH")
     if single and single.strip():
         cp = Path(single.strip()).expanduser()
-        if cp.is_file():
+        if cp.exists():
             n_layers, n_embd = _infer_model_dims(model)
             if n_layers is not None:
-                sc = load_bga(cp)
-                if sc.n_layers == n_layers and (n_embd is None or sc.n_embd == n_embd):
-                    return cp
-                logger.info(
-                    "beryl-mlx: BERYL_BGA_PATH (%dL x %dD) skipped for non-matching model %s (%sL x %sD)",
-                    sc.n_layers,
-                    sc.n_embd,
-                    name_str or type(model).__name__,
-                    n_layers,
-                    n_embd,
-                )
-                return None
+                dims = probe_artifact_geometry(cp)
+                if dims is not None:
+                    sc_l, sc_n = dims
+                    if sc_l == n_layers and (n_embd is None or sc_n == n_embd):
+                        return cp
+                    logger.info(
+                        "beryl-mlx: BERYL_BGA_PATH (%dL x %dD) skipped for non-matching model %s (%sL x %sD)",
+                        sc_l,
+                        sc_n,
+                        name_str or type(model).__name__,
+                        n_layers,
+                        n_embd,
+                    )
+                    return None
             return cp
     return None
 

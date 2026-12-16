@@ -1,9 +1,8 @@
-"""MLX runtime sidecar state for Beryl BGA v1-v3 (BGX3)."""
+"""MLX runtime sidecar state for Beryl BGA v1-v3 (BGX3) and BOP1 probes."""
 
 from __future__ import annotations
 
 from contextvars import ContextVar
-import hashlib
 import os
 from pathlib import Path
 from typing import Optional
@@ -11,15 +10,19 @@ from typing import Optional
 import mlx.core as mx
 import numpy as np
 
+from beryl.bundle import BerylBundle, load_bundle
 from beryl.format import (
     BGA_FLAG_HAS_DET,
     BGASidecar,
     TokenGate,
-    load_bga,
+    compile_agg_cfg,
     pack_axis_modes,
     pack_stage_masks,
 )
+from beryl.http_gate import CACHE_SALT_GATE0, make_cache_salt
+from beryl.probes import OverthinkProbe
 
+from .bop_sidecar import MLXOverthinkSidecar
 from .kernel import apply_site
 
 # Per-request gate override (None = use sidecar default; 0 = 0-ULP bypass; 1 = enable).
@@ -61,52 +64,48 @@ def reset_request_in_think(token) -> None:
 
 
 def build_agg_cfg_array(sidecar: BGASidecar) -> tuple[np.ndarray, bool]:
-    """Compile BGX3 AggGateSpec list into dense [n_sites, n_axes, 4] float32 table."""
-    n_sites = sidecar.n_sites
-    n_axes = sidecar.n_axes
-    cfg = np.zeros((n_sites, n_axes, 4), dtype=np.float32)
-    if not sidecar.agg_gates:
-        return cfg, False
+    """Compile stateless BGX3 AggGateSpec list into dense [n_sites, n_axes, 4] float32 table."""
+    return compile_agg_cfg(sidecar, require_stateless=True)
 
-    for g in sidecar.agg_gates:
-        a = int(g.axis_id)
-        taps = [int(s) for s in g.tap_sites.tolist()]
-        first_tap = min(taps)
-        for idx, s in enumerate(taps):
-            f = 1 | (2 if s == first_tap else 0)
-            cfg[s, a, 0] = float(f)
-            cfg[s, a, 1] = float(g.tap_mu[idx])
-            cfg[s, a, 2] = float(g.tap_inv_sd[idx])
-        for s in range(first_tap, n_sites):
-            f_prev = int(cfg[s, a, 0])
-            cfg[s, a, 0] = float(f_prev | 4)
-            cfg[s, a, 3] = float(g.agg_thresh)
-    return cfg, True
+
+def _snapshot_mtimes(paths: tuple[Path, ...]) -> dict[Path, float]:
+    out: dict[Path, float] = {}
+    for p in paths:
+        if p.exists():
+            try:
+                out[p] = p.stat().st_mtime
+            except OSError:
+                pass
+    return out
 
 
 class MLXBgaSidecar:
-    """In-memory MLX sidecar holding GPU-resident BGA v1-v3 (BGX3) tables."""
+    """In-memory MLX sidecar holding GPU-resident BGA v1-v3 (BGX3) and/or BOP1 probe tables."""
 
     def __init__(
         self,
-        sidecar: BGASidecar,
+        sidecar: Optional[BGASidecar],
         *,
+        bop: Optional[OverthinkProbe] = None,
         path: Optional[str | Path] = None,
+        watched_paths: tuple[Path, ...] = (),
         default_enabled: bool = True,
         per_request: bool = False,
         force_pure: bool = False,
     ) -> None:
+        if sidecar is None and bop is None:
+            raise ValueError("MLXBgaSidecar requires at least a BGASidecar or OverthinkProbe")
         self.path = Path(path) if path is not None else None
         self.default_enabled = bool(default_enabled)
         self.per_request = bool(per_request)
         self.force_pure = bool(force_pure)
-        self._mtime: Optional[float] = None
+        self._watched_paths: tuple[Path, ...] = watched_paths or ((self.path,) if self.path is not None else ())
+        self._mtimes: dict[Path, float] = _snapshot_mtimes(self._watched_paths)
         self._agg_state: Optional[mx.array] = None
         self._agg_rows: int = 0
-        self._digest: str = ""
-        self._load_sidecar_obj(sidecar)
-        if self.path is not None and self.path.exists():
-            self._mtime = self.path.stat().st_mtime
+        self._digest: Optional[str] = None
+        self.bop: Optional[MLXOverthinkSidecar] = None
+        self._load_components(sidecar, bop)
 
     @classmethod
     def from_file(
@@ -116,90 +115,124 @@ class MLXBgaSidecar:
         default_enabled: bool = True,
         per_request: bool = False,
         force_pure: bool = False,
+        allow_env_override: bool = True,
     ) -> "MLXBgaSidecar":
+        """Load any Beryl artifact (`.bga` super-bag, companion `.bga.bop`, standalone `.bop`, or dir)."""
         p = Path(path)
-        sidecar = load_bga(p)
+        bundle: BerylBundle = load_bundle(
+            p, allow_env_override=allow_env_override, require_stateless=True
+        )
         return cls(
-            sidecar,
+            bundle.sidecar,
+            bop=bundle.bop,
             path=p,
+            watched_paths=bundle.watched_paths,
             default_enabled=default_enabled,
             per_request=per_request,
             force_pure=force_pure,
         )
 
-    def _load_sidecar_obj(self, sidecar: BGASidecar) -> None:
+    def _load_components(self, sidecar: Optional[BGASidecar], bop: Optional[OverthinkProbe]) -> None:
         self.sidecar = sidecar
-        self.version = sidecar.version
-        self.n_layers = sidecar.n_layers
-        self.n_embd = sidecar.n_embd
-        self.n_axes = sidecar.n_axes
-        self.n_sites = sidecar.n_sites
-        self.flags = int(sidecar.flags or 0)
-        self.axis_modes = pack_axis_modes(sidecar.axis_modes) if sidecar.version >= 3 else 0
-        self.stage_masks = pack_stage_masks(sidecar.axis_stage_masks, self.n_axes)
+        self.bop = MLXOverthinkSidecar(bop) if bop is not None else None
 
-        has_det = bool(self.flags & BGA_FLAG_HAS_DET) and sidecar.det_v is not None
-        det_np = sidecar.det_v if has_det else sidecar.dir_v
-        agg_cfg_np, use_agg = build_agg_cfg_array(sidecar)
-        self.use_agg = use_agg
+        if sidecar is not None:
+            self.version = sidecar.version
+            self.n_layers = sidecar.n_layers
+            self.n_embd = sidecar.n_embd
+            self.n_axes = sidecar.n_axes
+            self.n_sites = sidecar.n_sites
+            self.flags = int(sidecar.flags or 0)
+            self.axis_modes = pack_axis_modes(sidecar.axis_modes) if sidecar.version >= 3 else 0
+            self.stage_masks = pack_stage_masks(sidecar.axis_stage_masks, self.n_axes)
 
-        self.params4 = mx.array(np.ascontiguousarray(sidecar.params4, dtype=np.float32))
-        self.dir_v = mx.array(np.ascontiguousarray(sidecar.dir_v, dtype=np.float32))
-        self.det_v = mx.array(np.ascontiguousarray(det_np, dtype=np.float32))
-        self.agg_cfg = mx.array(np.ascontiguousarray(agg_cfg_np, dtype=np.float32))
-        self.meta = mx.array(
-            np.array(
-                [
-                    self.n_axes,
-                    self.flags,
-                    self.axis_modes,
-                    self.stage_masks,
-                    1 if self.use_agg else 0,
-                    self.n_embd,
-                ],
-                dtype=np.uint32,
+            has_det = bool(self.flags & BGA_FLAG_HAS_DET) and sidecar.det_v is not None
+            det_np = sidecar.det_v if has_det else sidecar.dir_v
+            agg_cfg_np, use_agg = compile_agg_cfg(sidecar, require_stateless=True)
+            self.use_agg = use_agg
+
+            self.params4 = mx.array(np.ascontiguousarray(sidecar.params4, dtype=np.float32))
+            self.dir_v = mx.array(np.ascontiguousarray(sidecar.dir_v, dtype=np.float32))
+            self.det_v = mx.array(np.ascontiguousarray(det_np, dtype=np.float32))
+            self.agg_cfg = mx.array(np.ascontiguousarray(agg_cfg_np, dtype=np.float32))
+            self.meta = mx.array(
+                np.array(
+                    [
+                        self.n_axes,
+                        self.flags,
+                        self.axis_modes,
+                        self.stage_masks,
+                        1 if self.use_agg else 0,
+                        self.n_embd,
+                    ],
+                    dtype=np.uint32,
+                )
             )
+            res_active = [
+                bool(
+                    np.any(sidecar.params4[s, :, 0] != 0.0)
+                    or (use_agg and np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
+                )
+                for s in range(self.n_sites)
+            ]
+            # Residual-only digest: tuning embedded/companion `.bop` preserves Prefix KV Cache!
+            self._digest = sidecar.residual_digest()
+        else:
+            assert bop is not None
+            self.version = 3
+            self.n_layers = bop.n_layers
+            self.n_embd = bop.n_embd
+            self.n_axes = 0
+            self.n_sites = 2 * bop.n_layers
+            self.flags = 0
+            self.axis_modes = 0
+            self.stage_masks = 0x77777777
+            self.use_agg = False
+            res_active = [False] * self.n_sites
+            self._digest = None
+
+        self._residual_active_sites = tuple(res_active)
+        self.active_sites = tuple(
+            bool(res_active[s] or (self.bop is not None and self.bop.site_active(s)))
+            for s in range(self.n_sites)
         )
-
-        # Precompute active sites (any axis with w != 0 OR BGX3 tap flag set).
-        active = []
-        for s in range(self.n_sites):
-            w_act = bool(np.any(sidecar.params4[s, :, 0] != 0.0))
-            t_act = bool(use_agg and np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
-            active.append(w_act or t_act)
-        self.active_sites = tuple(active)
-
-        # Compact deterministic digest for KV/prefix cache salt isolation.
-        h = hashlib.sha256()
-        h.update(sidecar.params4.tobytes())
-        h.update(sidecar.dir_v.tobytes())
-        if det_np is not None:
-            h.update(det_np.tobytes())
-        h.update(agg_cfg_np.tobytes())
-        h.update(f"{self.version}:{self.flags}:{self.axis_modes}:{self.stage_masks}".encode())
-        self._digest = h.hexdigest()[:12]
         self._agg_state = None
         self._agg_rows = 0
 
     @property
+    def has_residual(self) -> bool:
+        return self.sidecar is not None
+
+    @property
+    def has_bop(self) -> bool:
+        return self.bop is not None
+
+    @property
     def digest(self) -> str:
-        return self._digest
+        return self._digest or ""
 
     def maybe_reload(self) -> bool:
-        """Hot-reload the backing .bga file if mtime changed."""
+        """Hot-reload the backing `.bga` and/or version-bound companion `<bga>.bop` if changed."""
         if self.path is None or not self.path.exists():
             return False
-        mt = self.path.stat().st_mtime
-        if self._mtime is not None and mt == self._mtime:
+        # Also watch companion `<path>.bop` even if created after startup.
+        probe_candidates = list(self._watched_paths)
+        if self.path.is_file():
+            comp = Path(f"{self.path}.bop")
+            if comp.is_file() and comp not in probe_candidates:
+                probe_candidates.append(comp)
+        cur_mtimes = _snapshot_mtimes(tuple(probe_candidates))
+        if cur_mtimes == self._mtimes:
             return False
-        sc = load_bga(self.path)
-        if sc.n_layers != self.n_layers or sc.n_embd != self.n_embd:
+        bundle = load_bundle(self.path, require_stateless=True)
+        if bundle.n_layers != self.n_layers or bundle.n_embd != self.n_embd:
             raise ValueError(
                 f"Hot-reload shape mismatch: expected ({self.n_layers}, {self.n_embd}), "
-                f"got ({sc.n_layers}, {sc.n_embd})"
+                f"got ({bundle.n_layers}, {bundle.n_embd})"
             )
-        self._load_sidecar_obj(sc)
-        self._mtime = mt
+        self._load_components(bundle.sidecar, bundle.bop)
+        self._watched_paths = bundle.watched_paths
+        self._mtimes = _snapshot_mtimes(self._watched_paths)
         return True
 
     def effective_gate(self) -> int:
@@ -210,19 +243,22 @@ class MLXBgaSidecar:
         return 1 if self.default_enabled else 0
 
     def cache_salt(self, gate: Optional[int] = None) -> str:
-        """Return deterministic KV/prefix cache isolation salt for current sidecar and gate."""
+        """Return deterministic KV/prefix cache isolation salt for current residual sidecar and gate."""
+        if not self.has_residual:
+            # Pure read-only `.bop` probe leaves hidden states 0-ULP identical -> never bust KV cache.
+            return CACHE_SALT_GATE0
         g = self.effective_gate() if gate is None else (1 if gate else 0)
-        if g == 0:
-            return "__beryl_gate:0__"
-        return f"__beryl_gate:1:{self._digest}__"
+        return make_cache_salt(g, digest=self._digest)
 
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
 
     def reset_forward(self) -> None:
-        """Clear per-forward cross-layer BGX3 consensus accumulator before layer 0."""
+        """Clear per-forward cross-layer BGX3 consensus and `.bop` accumulators before layer 0."""
         self._agg_state = None
         self._agg_rows = 0
+        if self.bop is not None:
+            self.bop.reset_forward()
 
     def _build_default_token_gate(self, shape: tuple[int, ...]) -> mx.array:
         """Build [rows] uint8 TokenGate for standard [B, T, N] or [T, N] MLX activations."""
@@ -260,9 +296,19 @@ class MLXBgaSidecar:
         *,
         token_gate: Optional[mx.array] = None,
     ) -> mx.array:
-        """Apply BGA/BGX3 steering at `site`, returning `x` untouched on 0-ULP bypass."""
+        """Observe read-only `.bop` and apply BGA/BGX3 steering at `site` (0-ULP on bypass)."""
         if not self.site_active(site):
             return x
+        if x.shape[-1] != self.n_embd:
+            return x
+
+        # Read-only `.bop` observation leaves `x` bit-for-bit untouched.
+        if self.bop is not None and self.bop.site_active(site):
+            self.bop.observe_site(x, site)
+
+        if not self.has_residual or not self._residual_active_sites[site]:
+            return x
+
         if token_gate is None:
             row_gates = _BATCH_ROW_GATES.get() if self.per_request else None
             if row_gates is not None:
@@ -270,8 +316,6 @@ class MLXBgaSidecar:
                     return x
             elif self.effective_gate() == 0:
                 return x
-        if x.shape[-1] != self.n_embd:
-            return x
 
         rows = int(x.size // self.n_embd)
         if rows == 0:

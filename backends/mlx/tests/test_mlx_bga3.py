@@ -429,6 +429,97 @@ class TestMLXBga3(unittest.TestCase):
         )
         self.assertGreater(float(y_stock[1, 0, 0].item()), float(y_mix[1, 0, 0].item()) + 1.0)
 
+    def test_super_bga_companion_bop_hot_reload_preserves_cache_salt_and_nudges_logits(self) -> None:
+        import os
+        import time
+        from beryl.bundle import save_bundle
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec, save_bop
+
+        sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
+        vecs = np.zeros((1, 32), dtype=np.float32)
+        vecs[0, 4] = 1.0
+        bop_v1 = OverthinkProbe(
+            n_layers=2,
+            n_embd=32,
+            specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+            vecs=vecs,
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                bias_init=2.0, bias_step=0.5, max_bias=6.0, decay_rate=1.0,
+            ),
+        )
+        bop_v2 = OverthinkProbe(
+            n_layers=2,
+            n_embd=32,
+            specs=bop_v1.specs,
+            vecs=vecs,
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                bias_init=4.0, bias_step=0.5, max_bias=6.0, decay_rate=1.0,
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p_super = save_bundle(Path(td) / "qwen-v4.bga", sidecar=sc, bop=bop_v1)
+            mlx_sc = MLXBgaSidecar.from_file(p_super, allow_env_override=False)
+            self.assertTrue(mlx_sc.has_residual and mlx_sc.has_bop)
+            salt_before = mlx_sc.cache_salt(gate=1)
+
+            # Drop a version-bound companion `qwen-v4.bga.bop` -> hot-reloads BOP without changing cache salt!
+            comp = save_bop(Path(f"{p_super}.bop"), bop_v2)
+            os.utime(comp, (time.time() + 2, time.time() + 2))
+            self.assertTrue(mlx_sc.maybe_reload())
+            self.assertEqual(mlx_sc.cache_salt(gate=1), salt_before)
+            assert mlx_sc.bop is not None
+            self.assertAlmostEqual(mlx_sc.bop.cfg.bias_init, 4.0, places=5)
+
+            # Standalone `.bop` runs in 0-ULP probe-only mode and nudges only `</think>` logit.
+            mlx_bop_only = MLXBgaSidecar.from_file(comp, allow_env_override=False)
+            self.assertFalse(mlx_bop_only.has_residual)
+            self.assertTrue(mlx_bop_only.has_bop)
+            self.assertEqual(mlx_bop_only.cache_salt(gate=1), "__beryl_gate:0__")
+
+            x_np = np.zeros((1, 1, 32), dtype=np.float32)
+            x_np[0, 0, 4] = 2.0
+            x_np[0, 0, 7] = -0.0
+            x_mx = mx.array(x_np)
+            y_mx = mlx_bop_only.apply(x_mx, 0)
+            mx.eval(y_mx)
+            np.testing.assert_array_equal(np.array(y_mx).view(np.uint32), x_np.view(np.uint32))
+
+            assert mlx_bop_only.bop is not None
+            proc = mlx_bop_only.bop.make_logits_processor(think_end_id=5, assume_in_think=True)
+            logits = mx.zeros((1, 12), dtype=mx.float32)
+            nudged = proc([1, 2, 3], logits)
+            mx.eval(nudged)
+            self.assertAlmostEqual(float(nudged[0, 5].item()), 4.0, places=5)
+            self.assertEqual(float(nudged[0, 4].item()), 0.0)
+
+    def test_gate_relu_disabled_parity_with_oracle(self) -> None:
+        n_layers, n_embd = 2, 32
+        p4 = np.zeros((4, 2, 4), dtype=np.float32)
+        dv = np.zeros((4, 2, n_embd), dtype=np.float32)
+        dt = np.zeros((4, 2, n_embd), dtype=np.float32)
+        dv[0, 0, 0] = dt[0, 0, 0] = 1.0
+        p4[0, 0] = [0.5, 2.0, 0.0, 0.5]
+        dv[0, 1, 1] = dt[0, 1, 1] = 1.0
+        p4[0, 1] = [0.4, 2.0, 0.0, 0.5]
+        sc_off = BGASidecar(
+            version=3, n_layers=n_layers, n_embd=n_embd, params4=p4, dir_v=dv, det_v=dt,
+            flags=BGA_FLAG_HAS_DET, axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL],
+        )
+        y_np = np.zeros((2, n_embd), dtype=np.float32)
+        y_np[0, 0] = 1.0
+        y_np[0, 1] = 1.0
+        y_np[0, 5] = 2.0
+        y_np[1, 0] = 0.1
+        ref_np, _ = apply_bga_site(y_np, sc_off, site=0)
+        for force_pure in (False, True):
+            msc = MLXBgaSidecar(sc_off, force_pure=force_pure)
+            ym = msc.apply(mx.array(y_np), 0)
+            mx.eval(ym)
+            np.testing.assert_allclose(np.array(ym), ref_np, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

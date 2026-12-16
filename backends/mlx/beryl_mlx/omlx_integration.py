@@ -10,6 +10,7 @@ import os
 import sys
 from typing import Any, Callable, Optional, Tuple
 
+from beryl.http_gate import GateProtocolError, resolve_http_gate
 from .hooks import (
     _wrap_loader_fn,
     get_sidecar_for_cache,
@@ -54,24 +55,13 @@ def _wrap_compute_block_hash(orig_fn: Callable) -> Callable:
     return _salted_compute_block_hash
 
 
-def _parse_gate_value(raw: Any) -> Optional[int]:
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        raise ValueError("beryl_gate must be integer 0 or 1, not boolean")
-    if isinstance(raw, int) and raw in (0, 1):
-        return raw
-    if isinstance(raw, str) and raw.strip() in ("0", "1"):
-        return int(raw.strip())
-    raise ValueError(f"Invalid beryl_gate value: {raw!r}; expected 0 or 1")
-
-
 class BerylOMLXMiddleware:
     """Fail-closed ASGI middleware for oMLX's FastAPI/Starlette server.
 
-    Reads optional `X-Beryl-Gate` header or JSON body `beryl_gate` (0 or 1), strips
-    `beryl_gate` before upstream Pydantic validation, and propagates the gate via ContextVar
-    so both layer execution and oMLX's RAM/SSD prefix-cache hashing observe the exact same gate.
+    Delegates parsing to the shared `beryl.http_gate.resolve_http_gate` protocol:
+    accepts `X-Beryl-Gate` header OR JSON body `beryl_gate` (0 or 1), rejects invalid
+    or conflicting controls with HTTP 400, strips `beryl_gate` before upstream Pydantic
+    validation, and propagates the gate via ContextVar to layer execution and KV cache salting.
     """
 
     def __init__(self, app):
@@ -82,31 +72,16 @@ class BerylOMLXMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # 1. Check X-Beryl-Gate header (fail closed on duplicate or invalid values).
-        header_vals = [
-            v.decode("latin1")
-            for k, v in scope.get("headers", ())
-            if k.lower() == b"x-beryl-gate"
-        ]
-        if len(header_vals) > 1:
-            await _send_json_error(send, 400, "Duplicate X-Beryl-Gate header")
-            return
-        gate: Optional[int] = None
-        if header_vals:
-            try:
-                gate = _parse_gate_value(header_vals[0])
-            except ValueError as exc:
-                await _send_json_error(send, 400, str(exc))
-                return
-
-        # 2. For POST JSON endpoints, optionally parse & strip `beryl_gate` from body.
         path = scope.get("path", "")
         method = scope.get("method", "").upper()
         new_receive = receive
-        if method == "POST" and any(
+        payload: Optional[dict[str, Any]] = None
+        raw_body = b""
+        is_gen_post = method == "POST" and any(
             path.endswith(suffix)
             for suffix in ("/chat/completions", "/completions", "/messages", "/responses")
-        ):
+        )
+        if is_gen_post:
             chunks = []
             while True:
                 msg = await receive()
@@ -114,24 +89,26 @@ class BerylOMLXMiddleware:
                 if not msg.get("more_body", False):
                     break
             raw_body = b"".join(chunks)
-            out_body = raw_body
             if raw_body:
                 try:
-                    payload = json.loads(raw_body)
+                    decoded = json.loads(raw_body)
+                    if isinstance(decoded, dict):
+                        payload = decoded
                 except Exception:
                     payload = None
-                if isinstance(payload, dict) and "beryl_gate" in payload:
-                    try:
-                        body_gate = _parse_gate_value(payload.pop("beryl_gate"))
-                    except ValueError as exc:
-                        await _send_json_error(send, 400, str(exc))
-                        return
-                    if gate is not None and body_gate is not None and gate != body_gate:
-                        await _send_json_error(send, 400, "Conflicting X-Beryl-Gate header and body beryl_gate")
-                        return
-                    gate = body_gate
-                    out_body = json.dumps(payload).encode("utf-8")
 
+        try:
+            gate, mutated = resolve_http_gate(
+                scope.get("headers", ()),
+                payload,
+                strip_control_fields=True,
+            )
+        except GateProtocolError as exc:
+            await _send_json_error(send, 400, str(exc))
+            return
+
+        if is_gen_post:
+            out_body = json.dumps(payload).encode("utf-8") if (mutated and payload is not None) else raw_body
             delivered = False
 
             async def _replay_receive():
