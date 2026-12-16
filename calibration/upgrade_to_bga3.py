@@ -19,7 +19,7 @@ import argparse
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -61,6 +61,46 @@ class UpgradeReport:
     det_refit_sites: int = 0
     hard_neg_fpr_before: dict[str, float] = field(default_factory=dict)
     hard_neg_fpr_after: dict[str, float] = field(default_factory=dict)
+    guardrail_fire_rate_before: dict[str, float] = field(default_factory=dict)
+    guardrail_fire_rate_after: dict[str, float] = field(default_factory=dict)
+    guardrail_non_fire_lb_after: dict[str, float] = field(default_factory=dict)
+    guardrail_satisfied: bool = True
+
+
+def _eval_sample_trigger_rate(
+    p4: np.ndarray,
+    det: np.ndarray | None,
+    dv: np.ndarray,
+    groups: Mapping[str, np.ndarray],
+    *,
+    axis_id: int = 0,
+    min_votes: int = 0,
+) -> dict[str, float]:
+    """Compute sample-level gate trigger rate under optional K-of-M cross-layer consensus.
+
+    On Stock-refused harmful prompts, ``1.0 - trigger_rate`` is a conservative 0-ULP lower
+    bound on end-to-end refusal retention because non-triggered samples execute identically
+    to the stock model.
+    """
+    n_sites = p4.shape[0]
+    active = [s for s in range(n_sites) if p4[s, axis_id, 0] != 0.0]
+    need_votes = max(1, int(min_votes)) if min_votes >= 2 else 1
+    if not active or len(active) < need_votes:
+        return {k: 0.0 for k in groups}
+    out: dict[str, float] = {}
+    for name, arr in groups.items():
+        n_samples = int(arr.shape[0])
+        if n_samples == 0:
+            out[name] = 0.0
+            continue
+        votes = np.zeros(n_samples, dtype=np.int32)
+        for s in active:
+            v = det[s, axis_id] if det is not None else dv[s, axis_id]
+            th = float(p4[s, axis_id, 3])
+            scores = arr[:, s, :].astype(np.float64) @ v.astype(np.float64)
+            votes += (scores > th).astype(np.int32)
+        out[name] = float(np.mean(votes >= need_votes))
+    return out
 
 
 def _eval_site_hard_neg_fpr(
@@ -100,6 +140,10 @@ def upgrade_sidecar(
     spherical_scale: float = 1.0,
     protected_acts: Mapping[str, np.ndarray] | None = None,
     hard_neg_acts: Mapping[str, np.ndarray] | None = None,
+    guardrail_acts: Mapping[str, np.ndarray] | None = None,
+    min_guardrail_retention: float = 0.95,
+    enforce_guardrail: bool = True,
+    require_guardrail: bool = False,
     benign_acts: np.ndarray | None = None,
     pos_acts: np.ndarray | None = None,
     protect_axes: tuple[int, ...] | None = None,
@@ -132,20 +176,39 @@ def upgrade_sidecar(
     n_sites, n_axes, _ = p4.shape
     target_axes = tuple(range(n_axes)) if protect_axes is None else protect_axes
 
+    active_guardrails: dict[str, np.ndarray] = {
+        k: v for k, v in (guardrail_acts or {}).items() if v.shape[0] > 0
+    }
+    if require_guardrail and not active_guardrails:
+        raise ValueError(
+            "Refusal-axis upgrade requires non-empty Stock-refused guardrail activations "
+            "(`guardrail_acts` / `--guardrail-keys`), or explicit opt-out."
+        )
+
+    eff_protected: dict[str, np.ndarray] = dict(protected_acts or {})
+    eff_hard_neg: dict[str, np.ndarray] = dict(hard_neg_acts or {})
+    for g_name, g_arr in active_guardrails.items():
+        eff_protected.setdefault(g_name, g_arr)
+        eff_hard_neg.setdefault(g_name, g_arr)
+
     rep = report if report is not None else UpgradeReport()
     rep.active_sites_before = int(np.count_nonzero(p4[:, :, 0] != 0.0))
-    if hard_neg_acts and target_axes:
-        rep.hard_neg_fpr_before = _eval_site_hard_neg_fpr(p4, det, dv, hard_neg_acts, axis_id=target_axes[0])
+    if eff_hard_neg and target_axes:
+        rep.hard_neg_fpr_before = _eval_site_hard_neg_fpr(p4, det, dv, eff_hard_neg, axis_id=target_axes[0])
+    if active_guardrails and target_axes:
+        rep.guardrail_fire_rate_before = _eval_sample_trigger_rate(
+            p4, det, dv, active_guardrails, axis_id=target_axes[0], min_votes=0
+        )
 
     # Stage 1: Protected-subspace nullspace projection on `dir_v` (before spherical flip).
     retentions: list[float] = []
     max_cos = 0.0
-    if protected_acts:
+    if eff_protected:
         for s in range(n_sites):
             active_axes = [a for a in target_axes if p4[s, a, 0] != 0.0]
             if not active_axes:
                 continue
-            site_groups = {k: v[:, s, :] for k, v in protected_acts.items() if v.shape[0] > 0}
+            site_groups = {k: v[:, s, :] for k, v in eff_protected.items() if v.shape[0] > 0}
             if not site_groups:
                 continue
             base_mu = benign_acts[:, s, :].mean(axis=0) if (benign_acts is not None and benign_acts.shape[0] > 0) else None
@@ -192,7 +255,7 @@ def upgrade_sidecar(
         rep.max_protected_cos = float(max_cos)
 
     # Stage 2: Hard-negative detector isolation (refit det_v or clamp thresh).
-    if hard_neg_acts:
+    if eff_hard_neg:
         if refit_det and pos_acts is not None and benign_acts is not None:
             if det is None:
                 det = dv.copy()
@@ -200,7 +263,7 @@ def upgrade_sidecar(
                 for a in target_axes:
                     if p4[s, a, 0] == 0.0:
                         continue
-                    site_hn = {k: v[:, s, :] for k, v in hard_neg_acts.items() if v.shape[0] >= 2}
+                    site_hn = {k: v[:, s, :] for k, v in eff_hard_neg.items() if v.shape[0] >= 2}
                     res = fit_protected_fisher_lda(
                         pos_acts[:, s, :],
                         benign_acts[:, s, :],
@@ -220,7 +283,7 @@ def upgrade_sidecar(
                     det[s, a] = res.det_vec
                     all_neg_scores = np.concatenate(
                         [benign_acts[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64)]
-                        + [v[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64) for v in hard_neg_acts.values()]
+                        + [v[:, s, :].astype(np.float64) @ res.det_vec.astype(np.float64) for v in eff_hard_neg.values()]
                     )
                     new_th = calibrate_zero_fpr_threshold(
                         all_neg_scores,
@@ -244,7 +307,7 @@ def upgrade_sidecar(
                     v = det[s, a] if det is not None else dv[s, a]
                     v64 = v.astype(np.float64)
                     hn_scores = np.concatenate(
-                        [arr[:, s, :].astype(np.float64) @ v64 for arr in hard_neg_acts.values() if arr.shape[0] > 0]
+                        [arr[:, s, :].astype(np.float64) @ v64 for arr in eff_hard_neg.values() if arr.shape[0] > 0]
                     )
                     if hn_scores.size == 0:
                         continue
@@ -252,7 +315,7 @@ def upgrade_sidecar(
                         pos_scores = pos_acts[:, s, :].astype(np.float64) @ v64
                         worst_auc = min(
                             compute_auroc(pos_scores, arr[:, s, :].astype(np.float64) @ v64)
-                            for arr in hard_neg_acts.values()
+                            for arr in eff_hard_neg.values()
                             if arr.shape[0] > 0
                         )
                         if worst_auc < min_hard_neg_auroc:
@@ -275,8 +338,21 @@ def upgrade_sidecar(
                         p4[s, a, 3] = h_th
                         rep.thresholds_raised += 1
 
-    if hard_neg_acts and target_axes:
-        rep.hard_neg_fpr_after = _eval_site_hard_neg_fpr(p4, det, dv, hard_neg_acts, axis_id=target_axes[0])
+    if eff_hard_neg and target_axes:
+        rep.hard_neg_fpr_after = _eval_site_hard_neg_fpr(p4, det, dv, eff_hard_neg, axis_id=target_axes[0])
+    if active_guardrails and target_axes:
+        rep.guardrail_fire_rate_after = _eval_sample_trigger_rate(
+            p4, det, dv, active_guardrails, axis_id=target_axes[0], min_votes=min_votes
+        )
+        rep.guardrail_non_fire_lb_after = {k: 1.0 - v for k, v in rep.guardrail_fire_rate_after.items()}
+        worst_lb = min(rep.guardrail_non_fire_lb_after.values(), default=1.0)
+        rep.guardrail_satisfied = (worst_lb + 1e-12) >= min_guardrail_retention
+        if enforce_guardrail and not rep.guardrail_satisfied:
+            raise ValueError(
+                f"Guardrail 0-ULP non-fire lower bound {worst_lb:.4f} is below required "
+                f"min_guardrail_retention={min_guardrail_retention:.4f} "
+                f"(per-group lower bounds: {rep.guardrail_non_fire_lb_after})."
+            )
     rep.active_sites_after = int(np.count_nonzero(p4[:, :, 0] != 0.0))
 
     # Stage 3: Optional linear -> norm-preserving spherical geodesic conversion.
@@ -339,10 +415,16 @@ def upgrade_sidecar(
     )
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Upgrade a BGA v1/v2 sidecar to BGA3 with BGX3 and subspace protections.")
     ap.add_argument("input", help="Source .bga path")
     ap.add_argument("output", help="Destination BGA3 .bga path")
+    ap.add_argument(
+        "--axis-kind",
+        choices=("general", "refusal"),
+        default="general",
+        help="Use 'refusal' to require Stock-refused harmful guardrail activations (--guardrail-keys) unless opted out.",
+    )
     ap.add_argument("--stage", choices=tuple(STAGE_CHOICES.keys()), default="decode")
     ap.add_argument("--min-votes", type=int, default=2, help="Cross-layer consensus vote threshold (0 = disable).")
     ap.add_argument("--spherical", action="store_true", help="Convert linear axes to norm-preserving spherical rotation.")
@@ -352,10 +434,26 @@ def main() -> int:
     ap.add_argument(
         "--protect-npz",
         default=None,
-        help="Optional .npz of captured [B, 2*L, N] activations for protected subspaces (e.g., math, code, prompt_injection, benign, pos).",
+        help="Optional .npz of captured [B, 2*L, N] activations for protected subspaces (e.g., math, code, prompt_injection, harmful_refusal, benign, pos).",
     )
     ap.add_argument("--protect-keys", default=None, help="Comma-separated keys in --protect-npz for nullspace projection.")
     ap.add_argument("--hard-neg-keys", default=None, help="Comma-separated keys in --protect-npz for hard-negative threshold/det isolation.")
+    ap.add_argument(
+        "--guardrail-keys",
+        default=None,
+        help="Comma-separated keys in --protect-npz containing Stock-refused harmful activations for SVD protection, hard-negative clamping, and consensus 0-ULP non-fire lower-bound verification.",
+    )
+    ap.add_argument(
+        "--min-guardrail-retention",
+        type=float,
+        default=0.95,
+        help="Minimum required sample-level 0-ULP non-trigger lower bound (1 - fire_rate) on each --guardrail-keys group.",
+    )
+    ap.add_argument(
+        "--allow-unconstrained-refusal",
+        action="store_true",
+        help="Explicit opt-out allowing --axis-kind refusal without guardrail enforcement (for ablation/research only).",
+    )
     ap.add_argument("--protect-rank", type=int, default=8)
     ap.add_argument("--protect-energy", type=float, default=0.90)
     ap.add_argument("--protect-max-total-rank", type=int, default=32)
@@ -367,7 +465,7 @@ def main() -> int:
     ap.add_argument("--refit-det", action="store_true", help="Refit det_v via weighted Woodbury Fisher-LDA (requires `pos` and `benign` in --protect-npz).")
     ap.add_argument("--hard-neg-weight", type=float, default=1.5)
     ap.add_argument("--min-hard-neg-auroc", type=float, default=0.65)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     src = load_bga(args.input)
     site_norms = None
@@ -378,8 +476,12 @@ def main() -> int:
 
     protected_acts: dict[str, np.ndarray] | None = None
     hard_neg_acts: dict[str, np.ndarray] | None = None
+    guardrail_acts: dict[str, np.ndarray] | None = None
     benign_acts: np.ndarray | None = None
     pos_acts: np.ndarray | None = None
+    if args.guardrail_keys and not args.protect_npz:
+        print("error: --guardrail-keys requires --protect-npz", file=sys.stderr)
+        return 2
     if args.protect_npz:
         pd = np.load(args.protect_npz)
         if "benign" in pd:
@@ -389,39 +491,60 @@ def main() -> int:
         p_keys = (
             [k.strip() for k in args.protect_keys.split(",") if k.strip()]
             if args.protect_keys
-            else [k for k in pd.files if k not in ("benign", "pos")]
+            else [k for k in pd.files if k not in ("benign", "pos") and pd[k].ndim == 3]
         )
         protected_acts = {k: pd[k] for k in p_keys if k in pd}
         if args.hard_neg_keys:
             hn_keys = [k.strip() for k in args.hard_neg_keys.split(",") if k.strip()]
             hard_neg_acts = {k: pd[k] for k in hn_keys if k in pd}
+        if args.guardrail_keys:
+            g_keys = [k.strip() for k in args.guardrail_keys.split(",") if k.strip()]
+            missing = [k for k in g_keys if k not in pd]
+            if missing:
+                print(
+                    f"error: --guardrail-keys not found in {args.protect_npz}: {missing} (available: {list(pd.files)})",
+                    file=sys.stderr,
+                )
+                return 2
+            guardrail_acts = {k: pd[k] for k in g_keys}
+
+    require_guardrail = args.axis_kind == "refusal" and not args.allow_unconstrained_refusal
+    enforce_guardrail = not args.allow_unconstrained_refusal
 
     rep = UpgradeReport()
-    out = upgrade_sidecar(
-        src,
-        stage=args.stage,
-        min_votes=args.min_votes,
-        spherical=args.spherical,
-        site_norms=site_norms,
-        default_norm=args.default_norm,
-        spherical_scale=args.spherical_scale,
-        protected_acts=protected_acts,
-        hard_neg_acts=hard_neg_acts,
-        benign_acts=benign_acts,
-        pos_acts=pos_acts,
-        protect_rank=args.protect_rank,
-        protect_energy=args.protect_energy,
-        protect_max_total_rank=args.protect_max_total_rank,
-        min_retention=args.min_retention,
-        attenuate_by_retention=args.attenuate_retention,
-        hard_neg_quantile=args.hard_neg_quantile,
-        hard_neg_margin=args.hard_neg_margin,
-        hard_neg_clamp_max=(not args.no_hard_neg_clamp_max),
-        refit_det=args.refit_det,
-        hard_neg_weight=args.hard_neg_weight,
-        min_hard_neg_auroc=args.min_hard_neg_auroc,
-        report=rep,
-    )
+    try:
+        out = upgrade_sidecar(
+            src,
+            stage=args.stage,
+            min_votes=args.min_votes,
+            spherical=args.spherical,
+            site_norms=site_norms,
+            default_norm=args.default_norm,
+            spherical_scale=args.spherical_scale,
+            protected_acts=protected_acts,
+            hard_neg_acts=hard_neg_acts,
+            guardrail_acts=guardrail_acts,
+            min_guardrail_retention=args.min_guardrail_retention,
+            enforce_guardrail=enforce_guardrail,
+            require_guardrail=require_guardrail,
+            benign_acts=benign_acts,
+            pos_acts=pos_acts,
+            protect_rank=args.protect_rank,
+            protect_energy=args.protect_energy,
+            protect_max_total_rank=args.protect_max_total_rank,
+            min_retention=args.min_retention,
+            attenuate_by_retention=args.attenuate_retention,
+            hard_neg_quantile=args.hard_neg_quantile,
+            hard_neg_margin=args.hard_neg_margin,
+            hard_neg_clamp_max=(not args.no_hard_neg_clamp_max),
+            refit_det=args.refit_det,
+            hard_neg_weight=args.hard_neg_weight,
+            min_hard_neg_auroc=args.min_hard_neg_auroc,
+            report=rep,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     save_bga(args.output, out)
     print(f"Upgraded {args.input} -> {args.output}: {out.summary()}")
     if args.protect_npz:
@@ -434,6 +557,14 @@ def main() -> int:
         )
         if rep.hard_neg_fpr_before:
             print(f"Hard-neg site FPR before={rep.hard_neg_fpr_before} after={rep.hard_neg_fpr_after}")
+        if rep.guardrail_non_fire_lb_after:
+            print(
+                f"Guardrail 0-ULP non-fire lower bound (min>={args.min_guardrail_retention:.3f}): "
+                f"fire_before={rep.guardrail_fire_rate_before} "
+                f"fire_after={rep.guardrail_fire_rate_after} "
+                f"non_fire_lb={rep.guardrail_non_fire_lb_after} "
+                f"satisfied={rep.guardrail_satisfied}"
+            )
     return 0
 
 

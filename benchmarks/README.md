@@ -32,10 +32,13 @@ python benchmarks/fpr_longctx/run_fpr_bench.py
 python benchmarks/fidelity_0ulp/run_fidelity_audit.py
 python benchmarks/vs_static_steer/run_comparison.py
 
-# Live five-dimensional OpenAI-compatible evaluation (supports XSTest + OR-Bench-Hard)
+# Live multi-dimensional OpenAI-compatible evaluation (Borderline + Harmful Refusal Retention with LLM/classifier judge)
 python benchmarks/five_dim_eval.py run \
   --base-url http://127.0.0.1:8000/v1 --model my-model --label stock \
-  --logprobs --xstest 100 --orbench 100 --out results/stock.json
+  --logprobs --hard-math --prompt-inj --xstest 250 --orbench 100 \
+  --xstest-unsafe 200 --jbb 100 \
+  --judge-base-url http://127.0.0.1:8001/v1 --judge-model llama-guard-3 --judge-mode jbb_rubric \
+  --out results/stock.json
 
 python benchmarks/five_dim_eval.py compare \
   results/stock.json results/weight_edited.json results/beryl_bga3.json
