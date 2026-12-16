@@ -2,6 +2,7 @@
 #include "beryl/overthink_probe.hpp"
 #include "beryl/pdl.hpp"
 #include "beryl/log.hpp"
+#include <beryl_common/bga_wire.hpp>
 
 #include <cuda_runtime.h>
 
@@ -277,12 +278,14 @@ bool overthink_probe_upload(const std::vector<OverthinkProbeSpec>& specs, const 
     return upload_here(err);
 }
 
-bool overthink_probe_load_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
-                               std::string& err) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { err = "overthink probe: cannot open " + path; return false; }
+bool overthink_probe_load_bytes(const uint8_t* raw, size_t raw_size, const std::string& source_label,
+                                int64_t expected_layers, int64_t expected_embd, std::string& err) {
+    if (raw == nullptr || raw_size < sizeof(uint32_t) * 8 + sizeof(OverthinkCfg)) {
+        err = "overthink probe: short payload in " + source_label;
+        return false;
+    }
     uint32_t hdr[8] = {};
-    if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) { err = "overthink probe: short header"; return false; }
+    std::memcpy(hdr, raw, sizeof(hdr));
     if (hdr[0] != kBopMagic || hdr[1] != 1u) { err = "overthink probe: bad magic/version"; return false; }
     const int64_t nl = (int64_t) hdr[2], ne = (int64_t) hdr[3];
     const int np = (int) hdr[4];
@@ -292,32 +295,36 @@ bool overthink_probe_load_file(const std::string& path, int64_t expected_layers,
         return false;
     }
     OverthinkCfg cfg{};
-    if (!in.read(reinterpret_cast<char*>(&cfg), sizeof(OverthinkCfg))) {
-        err = "overthink probe: truncated cfg block";
-        return false;
-    }
+    std::memcpy(&cfg, raw + sizeof(hdr), sizeof(OverthinkCfg));
     if (!sanitize_cfg(cfg)) {
         err = "overthink probe: non-finite cfg values";
         return false;
     }
     apply_cfg_env_override(cfg);
+    size_t off = sizeof(hdr) + sizeof(OverthinkCfg);
+    const size_t body_need = (size_t) np * (sizeof(OverthinkProbeSpec) + (size_t) ne * sizeof(float));
+    if (raw_size - off < body_need) {
+        err = "overthink probe: truncated probe body";
+        return false;
+    }
     std::vector<OverthinkProbeSpec> specs((size_t) np);
     std::vector<float> vecs((size_t) np * (size_t) ne);
     for (int i = 0; i < np; ++i) {
-        if (!in.read(reinterpret_cast<char*>(&specs[(size_t) i]), sizeof(OverthinkProbeSpec)) ||
-            !in.read(reinterpret_cast<char*>(vecs.data() + (size_t) i * (size_t) ne), (std::streamsize) (ne * sizeof(float)))) {
-            err = "overthink probe: truncated probe body";
-            return false;
-        }
+        std::memcpy(&specs[(size_t) i], raw + off, sizeof(OverthinkProbeSpec));
+        off += sizeof(OverthinkProbeSpec);
+        std::memcpy(vecs.data() + (size_t) i * (size_t) ne, raw + off, (size_t) ne * sizeof(float));
+        off += (size_t) ne * sizeof(float);
     }
     if (!overthink_probe_upload(specs, vecs, nl, ne, cfg, err)) return false;
     {
         std::lock_guard<std::mutex> lk(g_ot_mu);
-        g_file_path = path;
+        g_file_path = (source_label.find('#') == std::string::npos) ? source_label : std::string{};
         g_file_gen = hdr[5];
         std::error_code ec;
-        g_file_mtime = std::filesystem::last_write_time(path, ec);
-        g_file_size = std::filesystem::file_size(path, ec);
+        if (!g_file_path.empty()) {
+            g_file_mtime = std::filesystem::last_write_time(g_file_path, ec);
+            g_file_size = std::filesystem::file_size(g_file_path, ec);
+        }
         const char* hr = std::getenv("BERYL_OVERTHINK_HOT_RELOAD");
         g_op.hot_reload = hr != nullptr && hr[0] != 0 && std::strcmp(hr, "0") != 0;
         const char* tr = std::getenv("BERYL_OVERTHINK_TRACE");
@@ -328,16 +335,51 @@ bool overthink_probe_load_file(const std::string& path, int64_t expected_layers,
     }
     beryl::log::info("beryl-cuda",
                       "overthink probe loaded: %s (%d probes, alpha=%.2f thresh=%.2f k=%g min_tok=%g bias=%.1f+%.2f/tok cap=%.1f, hot_reload=%d)",
-                      path.c_str(), np, (double) cfg.ema_alpha, (double) cfg.thresh, (double) cfg.k_consec,
+                      source_label.c_str(), np, (double) cfg.ema_alpha, (double) cfg.thresh, (double) cfg.k_consec,
                       (double) cfg.min_think_toks, (double) cfg.bias_init, (double) cfg.bias_step,
                       (double) cfg.max_bias, g_op.hot_reload ? 1 : 0);
     return true;
 }
 
+bool overthink_probe_load_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
+                               std::string& err) {
+    std::vector<uint8_t> raw;
+    if (!beryl::common::detail::read_file_bytes(std::filesystem::path(path), raw, err)) {
+        err = "overthink probe: " + err;
+        return false;
+    }
+    return overthink_probe_load_bytes(raw.data(), raw.size(), path, expected_layers, expected_embd, err);
+}
+
 bool overthink_probe_load_env(int64_t n_layers, int64_t n_embd, std::string& err) {
-    const char* env = std::getenv("BERYL_OVERTHINK_PROBE");
-    if (env == nullptr || env[0] == 0) return true;
-    return overthink_probe_load_file(env, n_layers, n_embd, err);
+    const char* legacy_env = std::getenv("BERYL_BOP_PATH");
+    const char* legacy_name = "BERYL_BOP_PATH";
+    if (legacy_env == nullptr || legacy_env[0] == 0) {
+        legacy_env = std::getenv("BERYL_OVERTHINK_PROBE");
+        legacy_name = "BERYL_OVERTHINK_PROBE";
+    }
+    const char* bga_env = std::getenv("BERYL_BGA_PATH");
+
+    if (legacy_env != nullptr && legacy_env[0] != 0) {
+        if (bga_env != nullptr && bga_env[0] != 0) {
+            beryl::log::warn("beryl-cuda",
+                             "legacy %s=%s overriding auto-discovered BOP from BERYL_BGA_PATH=%s "
+                             "(prefer companion <bga>.bop or embedded BOP1)",
+                             legacy_name, legacy_env, bga_env);
+        }
+        return overthink_probe_load_file(legacy_env, n_layers, n_embd, err);
+    }
+
+    if (bga_env == nullptr || bga_env[0] == 0) return true;
+    beryl::common::ResolvedBundleBytes bundle;
+    if (!beryl::common::resolve_bundle_path(bga_env, bundle, err,
+                                            n_layers > 0 ? static_cast<uint32_t>(n_layers) : 0u,
+                                            n_embd > 0 ? static_cast<uint32_t>(n_embd) : 0u)) {
+        return false;
+    }
+    if (!bundle.has_bop) return true;
+    return overthink_probe_load_bytes(bundle.bop_bytes.data(), bundle.bop_bytes.size(),
+                                      bundle.bop_source, n_layers, n_embd, err);
 }
 
 bool overthink_probe_replicate(std::string& err) {

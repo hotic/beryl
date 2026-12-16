@@ -8,10 +8,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(BERYL_LLAMA_ENABLE_CUDA "Link libberyl_cuda for zero-copy CUDA GPU execution" OFF)
 
 add_library(beryl_ggml STATIC
+    src/bga_cpu_ops.cpp
     src/beryl_ggml.cpp
 )
 target_include_directories(beryl_ggml PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
 )
 target_compile_options(beryl_ggml PRIVATE -O3 -Wall -Wextra)
 

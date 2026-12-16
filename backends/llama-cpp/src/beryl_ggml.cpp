@@ -1,14 +1,14 @@
 #include "beryl_llama/beryl_ggml.hpp"
 
+#include <beryl_common/bga_wire.hpp>
+
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <unordered_set>
 
@@ -20,241 +20,12 @@
 namespace beryl::llama {
 namespace {
 
-template <typename T>
-bool read_pod(const std::vector<uint8_t>& raw, size_t& off, T& out) noexcept {
-    if (off + sizeof(T) > raw.size()) return false;
-    std::memcpy(&out, raw.data() + off, sizeof(T));
-    off += sizeof(T);
-    return true;
-}
-
 inline bool env_bool(const char* name, bool def = false) {
     const char* v = std::getenv(name);
     if (!v || !v[0]) return def;
     return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y';
 }
 
-// IEEE-754 BF16 <-> FP32 conversions (round-to-nearest-even).
-inline float bf16_to_f32(uint16_t h) noexcept {
-    uint32_t u = static_cast<uint32_t>(h) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_bf16(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u); // NaN
-    const uint32_t lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return static_cast<uint16_t>(u >> 16);
-}
-
-// IEEE-754 FP16 <-> FP32 conversions (round-to-nearest-even).
-inline float f16_to_f32(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x03FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            // Subnormal FP16 -> normalized FP32.
-            uint32_t m = mant;
-            int e = -14;
-            while ((m & 0x0400u) == 0u) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x03FFu;
-            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_f16(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
-    const int exp = static_cast<int>((u >> 23) & 0xFFu) - 127;
-    uint32_t mant = u & 0x007FFFFFu;
-    if (exp == 128) {
-        if (mant != 0u) return static_cast<uint16_t>(sign | 0x7E00u | (mant >> 13));
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (exp < -14) {
-        if (exp < -24) return sign;
-        mant |= 0x00800000u;
-        const int shift = -14 - exp + 13;
-        const uint32_t round_bit = 1u << (shift - 1);
-        const uint32_t sticky = mant & (round_bit - 1u);
-        uint32_t out_m = mant >> shift;
-        if ((mant & round_bit) && (sticky || (out_m & 1u))) ++out_m;
-        return static_cast<uint16_t>(sign | out_m);
-    }
-    uint32_t h_exp = static_cast<uint32_t>(exp + 15);
-    uint32_t out_m = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (out_m & 1u))) {
-        ++out_m;
-        if (out_m == 0x0400u) {
-            out_m = 0u;
-            ++h_exp;
-            if (h_exp >= 31u) return static_cast<uint16_t>(sign | 0x7C00u);
-        }
-    }
-    return static_cast<uint16_t>(sign | (h_exp << 10) | out_m);
-}
-
-inline bool stage_allowed(uint8_t tg, uint32_t mode, uint32_t stage_masks, uint32_t a) noexcept {
-    if ((tg & kGateEnable) == 0u) return false;
-    if ((mode & 2u) != 0u && (tg & kGateInThink) == 0u) return false;
-    const uint32_t smask = (stage_masks >> (4u * a)) & 7u;
-    if (smask != kStageAll) {
-        const bool in_prefill = (tg & kGateInPrefill) != 0u;
-        const bool in_think = (tg & kGateInThink) != 0u;
-        const bool in_answer = ((tg & kGateInAnswer) != 0u) || (!in_prefill && !in_think);
-        const bool ok = (in_prefill && ((smask & kStagePrefill) != 0u)) ||
-                        (in_think && ((smask & kStageThink) != 0u)) ||
-                        (in_answer && ((smask & kStageAnswer) != 0u));
-        if (!ok) return false;
-    }
-    return true;
-}
-
-inline bool spherical_coeffs(float tot_r, float tot_y2, float raw_theta,
-                             float& out_alpha, float& out_gamma) noexcept {
-    if (!(std::fabs(raw_theta) > 1e-8f) || !(tot_y2 > 1e-24f)) return false;
-    const float R = std::sqrt(tot_y2);
-    const float s_perp = std::sqrt(std::max(tot_y2 - tot_r * tot_r, 0.0f));
-    if (!(s_perp > 1e-6f * R)) return false;
-
-    const float cos_phi = std::min(1.0f, std::max(-1.0f, tot_r / R));
-    const float phi = std::acos(cos_phi);
-    constexpr float kHalfPi = 1.5707963267948966f;
-    constexpr float kPi = 3.1415926535897932f;
-    float theta = std::min(kHalfPi, std::max(-kHalfPi, raw_theta));
-    if (theta > 0.0f) {
-        const float lim = std::max(0.0f, phi - 1e-4f);
-        if (theta > lim) theta = lim;
-    } else {
-        const float lim = std::max(0.0f, kPi - phi - 1e-4f);
-        if (-theta > lim) theta = -lim;
-    }
-    if (!(std::fabs(theta) > 1e-8f)) return false;
-    const float sn = std::sin(theta);
-    const float cs = std::cos(theta);
-    out_alpha = cs - (tot_r / s_perp) * sn;
-    out_gamma = (tot_y2 / s_perp) * sn;
-    return true;
-}
-
-// Generic row-wise BGX3 steering core operating on a host FP32 copy of one token row.
-// Returns true iff at least one axis modified `row_f`.
-bool steer_row_f32(float* row_f, size_t row_idx, const SidecarTable& table, uint32_t site,
-                   uint8_t tg, std::vector<float>& agg_accum) {
-    if ((tg & kGateEnable) == 0u) return false;
-    const uint32_t N = table.n_embd;
-    const uint32_t A = table.n_axes;
-    const bool has_det = table.has_det();
-    const bool gate_relu = (table.flags & kBgaFlagGateRelu) != 0u;
-    const bool use_agg = table.has_agg_gates && !table.agg_cfg.empty();
-    const size_t base_idx = static_cast<size_t>(site) * A;
-    bool modified = false;
-
-    for (uint32_t a = 0u; a < A; ++a) {
-        const uint32_t mode = (table.axis_modes >> (2u * a)) & 3u;
-        if (!stage_allowed(tg, mode, table.stage_masks, a)) continue;
-
-        const size_t idx = base_idx + a;
-        const float* p4 = table.params4.data() + idx * 4u;
-        const float w = p4[0];
-        const float c_off = p4[1];
-        const float flr = p4[2];
-        const float thresh = p4[3];
-
-        const uint32_t af = use_agg ? static_cast<uint32_t>(table.agg_cfg[idx * 4u + 0u]) : 0u;
-        const bool is_tap = (af & kAggIsTap) != 0u;
-        const bool req_cons = (af & kAggReqCons) != 0u;
-        if (w == 0.0f && !is_tap) continue;
-
-        float tot_d = 0.0f;
-        if (has_det || is_tap) {
-            const float* d_vec = (has_det ? table.det_v.data() : table.dir_v.data()) + idx * N;
-            double acc_d = 0.0;
-            for (uint32_t c = 0u; c < N; ++c) acc_d += static_cast<double>(row_f[c]) * d_vec[c];
-            tot_d = static_cast<float>(acc_d);
-        }
-
-        if (use_agg) {
-            const size_t acc_i = row_idx * A + a;
-            float acc = 0.0f;
-            if (is_tap) {
-                const bool is_first = (af & kAggIsFirst) != 0u;
-                const float prev = is_first ? 0.0f : agg_accum[acc_i];
-                const float mu = table.agg_cfg[idx * 4u + 1u];
-                const float inv_sd = table.agg_cfg[idx * 4u + 2u];
-                const float delta = (inv_sd < 0.0f) ? ((tot_d > mu) ? 1.0f : 0.0f)
-                                                    : ((tot_d - mu) * inv_sd);
-                acc = prev + delta;
-                agg_accum[acc_i] = acc;
-            } else if (req_cons) {
-                acc = agg_accum[acc_i];
-            }
-            if (w == 0.0f) continue;
-            if (has_det && !(tot_d > thresh)) continue;
-            if (req_cons && !(acc > table.agg_cfg[idx * 4u + 3u])) continue;
-        } else {
-            if (w == 0.0f) continue;
-            if (has_det && !(tot_d > thresh)) continue;
-        }
-
-        const float* r_vec = table.dir_v.data() + idx * N;
-        double acc_r = 0.0;
-        double acc_y2 = 0.0;
-        for (uint32_t c = 0u; c < N; ++c) {
-            const double v = row_f[c];
-            acc_r += v * r_vec[c];
-            if ((mode & 1u) != 0u) acc_y2 += v * v;
-        }
-        const float tot_r = static_cast<float>(acc_r);
-
-        if ((mode & 1u) != 0u) {
-            const float tot_y2 = static_cast<float>(acc_y2);
-            const float sig = has_det ? tot_d : tot_r;
-            const float excess = gate_relu ? std::max(sig - c_off, flr) : (sig - c_off);
-            const float raw_theta = w * excess;
-            float alpha = 1.0f;
-            float gamma = 0.0f;
-            if (spherical_coeffs(tot_r, tot_y2, raw_theta, alpha, gamma)) {
-                for (uint32_t c = 0u; c < N; ++c) {
-                    row_f[c] = std::fma(alpha, row_f[c], gamma * r_vec[c]);
-                }
-                modified = true;
-            }
-        } else {
-            const float excess = gate_relu ? std::max(tot_r - c_off, flr) : (tot_r - c_off);
-            const float coeff = w * excess;
-            if (coeff != 0.0f) {
-                for (uint32_t c = 0u; c < N; ++c) {
-                    row_f[c] = std::fma(-coeff, r_vec[c], row_f[c]);
-                }
-                modified = true;
-            }
-        }
-    }
-    return modified;
-}
 
 // Parse "<prefix>-<nonneg_int>" strictly (e.g. "ffn_out-12" -> prefix="ffn_out", layer=12).
 bool parse_layer_name(const char* name, std::string& prefix, uint32_t& layer) {
@@ -419,258 +190,6 @@ std::vector<std::string> parse_env_sidecar_paths() {
 
 } // namespace
 
-bool load_bga_file(const std::string& path, SidecarTable& out, std::string& err) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        err = "failed to open BGA sidecar: " + path;
-        return false;
-    }
-    const std::streamsize fsize = in.tellg();
-    if (fsize < 32) {
-        err = "BGA file too small (< 32 bytes): " + path;
-        return false;
-    }
-    in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> raw(static_cast<size_t>(fsize));
-    if (!in.read(reinterpret_cast<char*>(raw.data()), fsize)) {
-        err = "failed to read BGA sidecar: " + path;
-        return false;
-    }
-
-    uint32_t hdr[8]{};
-    std::memcpy(hdr, raw.data(), sizeof(hdr));
-    const uint32_t magic = hdr[0];
-    const uint32_t ver = hdr[1];
-    const uint32_t n_layers = hdr[2];
-    const uint32_t n_embd = hdr[3];
-    const uint32_t flags = hdr[4];
-    const uint32_t gen = hdr[5];
-    const uint32_t n_axes = (ver == 1u) ? 1u : hdr[6];
-    const uint32_t axis_modes = (ver >= 3u) ? (hdr[7] & 0xFFFFu) : 0u;
-
-    if (magic != kBgaMagicV1 && magic != kBgaMagicV2 && magic != kBgaMagicV3) {
-        err = "invalid BGA magic in " + path;
-        return false;
-    }
-    if (ver < 1u || ver > 3u) {
-        err = "unsupported BGA version " + std::to_string(ver);
-        return false;
-    }
-    const uint32_t max_axes = (ver == 1u) ? 1u : (ver == 2u ? 4u : kBgaMaxAxes);
-    if (n_layers == 0u || n_embd == 0u || n_axes == 0u || n_axes > max_axes) {
-        err = "invalid BGA geometry in " + path;
-        return false;
-    }
-
-    const uint64_t n_sites = uint64_t{2u} * n_layers;
-    const bool has_det = (flags & kBgaFlagHasDet) != 0u;
-    const uint64_t p4_elems = n_sites * n_axes * 4u;
-    const uint64_t vec_elems = n_sites * n_axes * n_embd;
-    const uint64_t core_bytes = 32u + (p4_elems + vec_elems * (has_det ? 2u : 1u)) * sizeof(float);
-    if (static_cast<uint64_t>(fsize) < core_bytes) {
-        err = "truncated BGA payload in " + path;
-        return false;
-    }
-
-    SidecarTable t;
-    t.path = path;
-    t.version = ver;
-    t.n_layers = n_layers;
-    t.n_embd = n_embd;
-    t.n_axes = n_axes;
-    t.flags = flags;
-    t.gen = gen;
-    t.axis_modes = axis_modes;
-    t.stage_masks = kStageMasksAll;
-
-    t.params4.resize(static_cast<size_t>(p4_elems));
-    t.dir_v.resize(static_cast<size_t>(vec_elems));
-    size_t off = 32u;
-    std::memcpy(t.params4.data(), raw.data() + off, static_cast<size_t>(p4_elems * sizeof(float)));
-    off += static_cast<size_t>(p4_elems * sizeof(float));
-    std::memcpy(t.dir_v.data(), raw.data() + off, static_cast<size_t>(vec_elems * sizeof(float)));
-    off += static_cast<size_t>(vec_elems * sizeof(float));
-    if (has_det) {
-        t.det_v.resize(static_cast<size_t>(vec_elems));
-        std::memcpy(t.det_v.data(), raw.data() + off, static_cast<size_t>(vec_elems * sizeof(float)));
-        off += static_cast<size_t>(vec_elems * sizeof(float));
-    }
-
-    if (ver >= 3u && (flags & kBgaFlagHasExt) != 0u && off < raw.size()) {
-        uint32_t ext_magic = 0u, ext_ver = 0u;
-        if (!read_pod(raw, off, ext_magic) || !read_pod(raw, off, ext_ver) ||
-            ext_magic != kBgaExtMagicV3 || ext_ver != kBgaExtVersion) {
-            err = "invalid BGX3 extension header in " + path;
-            return false;
-        }
-        if (off + 8u > raw.size()) {
-            err = "truncated BGX3 stage masks in " + path;
-            return false;
-        }
-        uint32_t packed = 0u;
-        for (uint32_t a = 0u; a < kBgaMaxAxes; ++a) {
-            const uint32_t m = (a < n_axes) ? (static_cast<uint32_t>(raw[off + a]) & 7u) : kStageAll;
-            packed |= (m << (4u * a));
-        }
-        off += 8u;
-        t.stage_masks = packed;
-
-        uint32_t n_agg = 0u;
-        if (!read_pod(raw, off, n_agg) || n_agg > n_axes) {
-            err = "invalid BGX3 n_agg_gates in " + path;
-            return false;
-        }
-        if (n_agg > 0u) {
-            t.has_agg_gates = true;
-            t.agg_cfg.assign(static_cast<size_t>(p4_elems), 0.0f);
-            for (uint32_t g = 0u; g < n_agg; ++g) {
-                uint32_t axis_id = 0u, n_taps = 0u, k_consec = 0u, decay = 0u;
-                float ema_alpha = 0.0f, agg_thresh = 0.0f;
-                if (!read_pod(raw, off, axis_id) || !read_pod(raw, off, n_taps) ||
-                    !read_pod(raw, off, ema_alpha) || !read_pod(raw, off, agg_thresh) ||
-                    !read_pod(raw, off, k_consec) || !read_pod(raw, off, decay) ||
-                    axis_id >= n_axes || n_taps == 0u) {
-                    err = "malformed BGX3 AggGateSpec in " + path;
-                    return false;
-                }
-                std::vector<uint32_t> taps(n_taps);
-                std::vector<float> mus(n_taps), inv_sds(n_taps);
-                const size_t tb = static_cast<size_t>(n_taps) * sizeof(uint32_t);
-                const size_t fb = static_cast<size_t>(n_taps) * sizeof(float);
-                if (off + tb + 2u * fb > raw.size()) {
-                    err = "truncated BGX3 tap arrays in " + path;
-                    return false;
-                }
-                std::memcpy(taps.data(), raw.data() + off, tb); off += tb;
-                std::memcpy(mus.data(), raw.data() + off, fb); off += fb;
-                std::memcpy(inv_sds.data(), raw.data() + off, fb); off += fb;
-
-                uint32_t first_tap = static_cast<uint32_t>(n_sites);
-                for (uint32_t s : taps) {
-                    if (s >= n_sites) {
-                        err = "BGX3 tap site out of range in " + path;
-                        return false;
-                    }
-                    first_tap = std::min(first_tap, s);
-                }
-                for (uint32_t i = 0u; i < n_taps; ++i) {
-                    const uint32_t s = taps[i];
-                    const size_t base = (static_cast<size_t>(s) * n_axes + axis_id) * 4u;
-                    const uint32_t f = kAggIsTap | (s == first_tap ? kAggIsFirst : 0u);
-                    t.agg_cfg[base + 0u] = static_cast<float>(f);
-                    t.agg_cfg[base + 1u] = mus[i];
-                    t.agg_cfg[base + 2u] = inv_sds[i];
-                }
-                for (uint32_t s = first_tap; s < n_sites; ++s) {
-                    const size_t base = (static_cast<size_t>(s) * n_axes + axis_id) * 4u;
-                    const uint32_t f_prev = static_cast<uint32_t>(t.agg_cfg[base + 0u]);
-                    t.agg_cfg[base + 0u] = static_cast<float>(f_prev | kAggReqCons);
-                    t.agg_cfg[base + 3u] = agg_thresh;
-                }
-            }
-        }
-    }
-
-    t.active_site.assign(static_cast<size_t>(n_sites), 0u);
-    for (uint32_t s = 0u; s < n_sites; ++s) {
-        for (uint32_t a = 0u; a < n_axes; ++a) {
-            const size_t base = (static_cast<size_t>(s) * n_axes + a) * 4u;
-            const bool w_act = t.params4[base] != 0.0f;
-            const bool tap_act = t.has_agg_gates &&
-                ((static_cast<uint32_t>(t.agg_cfg[base]) & kAggIsTap) != 0u);
-            if (w_act || tap_act) {
-                t.active_site[s] = 1u;
-                break;
-            }
-        }
-    }
-
-    out = std::move(t);
-    return true;
-}
-
-void build_default_token_gate(size_t rows, bool in_think, std::vector<uint8_t>& out) {
-    out.resize(rows);
-    if (rows == 0u) return;
-    const uint8_t dec_flag = kGateEnable | (in_think ? kGateInThink : kGateInAnswer);
-    if (rows == 1u) {
-        out[0] = dec_flag;
-        return;
-    }
-    const uint8_t pf_flag = kGateEnable | kGateInPrefill;
-    std::fill(out.begin(), out.end() - 1, pf_flag);
-    out.back() = dec_flag;
-}
-
-size_t apply_site_f32(float* y, size_t rows, const SidecarTable& table, uint32_t site,
-                      const uint8_t* token_gate, std::vector<float>& agg_accum) {
-    if (!table.site_active(site) || rows == 0u) return 0u;
-    const size_t need_agg = rows * table.n_axes;
-    if (table.has_agg_gates && agg_accum.size() < need_agg) {
-        agg_accum.assign(need_agg, 0.0f);
-    }
-    size_t modified = 0u;
-    const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
-    for (size_t r = 0u; r < rows; ++r) {
-        const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
-        if ((tg & kGateEnable) == 0u) continue;
-        float* row_ptr = y + r * N;
-        std::memcpy(tmp.data(), row_ptr, N * sizeof(float));
-        if (steer_row_f32(tmp.data(), r, table, site, tg, agg_accum)) {
-            std::memcpy(row_ptr, tmp.data(), N * sizeof(float));
-            ++modified;
-        }
-    }
-    return modified;
-}
-
-size_t apply_site_f16(uint16_t* y, size_t rows, const SidecarTable& table, uint32_t site,
-                      const uint8_t* token_gate, std::vector<float>& agg_accum) {
-    if (!table.site_active(site) || rows == 0u) return 0u;
-    const size_t need_agg = rows * table.n_axes;
-    if (table.has_agg_gates && agg_accum.size() < need_agg) {
-        agg_accum.assign(need_agg, 0.0f);
-    }
-    size_t modified = 0u;
-    const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
-    for (size_t r = 0u; r < rows; ++r) {
-        const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
-        if ((tg & kGateEnable) == 0u) continue;
-        uint16_t* row_ptr = y + r * N;
-        for (uint32_t c = 0u; c < N; ++c) tmp[c] = f16_to_f32(row_ptr[c]);
-        if (steer_row_f32(tmp.data(), r, table, site, tg, agg_accum)) {
-            for (uint32_t c = 0u; c < N; ++c) row_ptr[c] = f32_to_f16(tmp[c]);
-            ++modified;
-        }
-    }
-    return modified;
-}
-
-size_t apply_site_bf16(uint16_t* y, size_t rows, const SidecarTable& table, uint32_t site,
-                       const uint8_t* token_gate, std::vector<float>& agg_accum) {
-    if (!table.site_active(site) || rows == 0u) return 0u;
-    const size_t need_agg = rows * table.n_axes;
-    if (table.has_agg_gates && agg_accum.size() < need_agg) {
-        agg_accum.assign(need_agg, 0.0f);
-    }
-    size_t modified = 0u;
-    const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
-    for (size_t r = 0u; r < rows; ++r) {
-        const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
-        if ((tg & kGateEnable) == 0u) continue;
-        uint16_t* row_ptr = y + r * N;
-        for (uint32_t c = 0u; c < N; ++c) tmp[c] = bf16_to_f32(row_ptr[c]);
-        if (steer_row_f32(tmp.data(), r, table, site, tg, agg_accum)) {
-            for (uint32_t c = 0u; c < N; ++c) row_ptr[c] = f32_to_bf16(tmp[c]);
-            ++modified;
-        }
-    }
-    return modified;
-}
-
 ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, TensorNameFn get_name_fn,
                                       uint32_t expected_layers, uint32_t expected_embd) {
     ResolvedGraphPlan plan;
@@ -814,15 +333,25 @@ void RuntimeEngine::init_from_env() {
 
     const auto paths = parse_env_sidecar_paths();
     for (const auto& p : paths) {
+        beryl::common::ResolvedBundleBytes bundle;
+        std::string berr;
+        if (!beryl::common::resolve_bundle_path(p, bundle, berr)) {
+            std::fprintf(stderr, "[beryl-llama] warning: %s\n", berr.c_str());
+            continue;
+        }
+        if (!bundle.has_bga) {
+            std::fprintf(stderr, "[beryl-llama] info: %s is probe-only; no residual BGA axes\n", p.c_str());
+            continue;
+        }
         LoadedEntry e;
         std::string err;
-        if (load_bga_file(p, e.table, err)) {
+        if (load_bga_file(bundle.bga_path, e.table, err)) {
             std::error_code ec;
-            e.mtime = std::filesystem::last_write_time(p, ec);
-            e.file_size = std::filesystem::file_size(p, ec);
+            e.mtime = std::filesystem::last_write_time(bundle.bga_path, ec);
+            e.file_size = std::filesystem::file_size(bundle.bga_path, ec);
             std::fprintf(stderr,
                          "[beryl-llama] loaded v%u sidecar %s (%uL x %uD, %u axes, bgx3_agg=%d)\n",
-                         e.table.version, p.c_str(), e.table.n_layers, e.table.n_embd,
+                         e.table.version, bundle.bga_path.c_str(), e.table.n_layers, e.table.n_embd,
                          e.table.n_axes, e.table.has_agg_gates ? 1 : 0);
             g_entries.push_back(std::move(e));
         } else {

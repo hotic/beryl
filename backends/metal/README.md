@@ -18,7 +18,7 @@ Native Metal Shading Language (MSL) kernels and C++20 host loader for BGA v1 / v
 
 ```bash
 xcrun clang++ -std=c++20 -O2 \
-  -Ibackends/metal/include -Ibackends/metal/src \
+  -Ibackends/common/include -Ibackends/metal/include -Ibackends/metal/src \
   backends/metal/src/bga_loader.cpp backends/metal/tests/metal_bga3_parity.mm \
   -framework Metal -framework Foundation -o /tmp/metal_bga3_parity
 /tmp/metal_bga3_parity

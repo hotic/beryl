@@ -1,10 +1,12 @@
 #include "beryl_llama/beryl_ggml.hpp"
+#include <beryl_common/bga_wire.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -306,12 +308,91 @@ void test_multimodel_matching() {
     std::printf("[PASS] Multi-model sidecar geometry routing\n");
 }
 
+void test_common_wire_stateless_rejection_and_super_bga_bundle() {
+    namespace fs = std::filesystem;
+    const std::string p_ok = write_bgx3_fixture("/tmp/beryl_ggml_wire_ok.bga", 2u, 64u);
+
+    // 1. Mutate ema_alpha in BGX3 AggGateSpec from 1.0f to 0.25f -> C++ wire codec MUST reject!
+    std::vector<uint8_t> raw;
+    std::string err;
+    require(beryl::common::detail::read_file_bytes(fs::path(p_ok), raw, err), "read fixture");
+    // Locate BGX3 magic and patch ema_alpha (+24 bytes after BGX3 magic: 8B hdr + 8B masks + 4B n_agg + 4B axis + 4B n_taps = 28).
+    size_t bgx_pos = 0;
+    for (size_t i = 32; i + 4 <= raw.size(); i += 4) {
+        uint32_t m = 0;
+        std::memcpy(&m, raw.data() + i, 4);
+        if (m == beryl::common::kBgaExtMagicV3) { bgx_pos = i; break; }
+    }
+    require(bgx_pos > 0, "found BGX3 magic");
+    std::vector<uint8_t> stateful = raw;
+    const float bad_alpha = 0.25f;
+    std::memcpy(stateful.data() + bgx_pos + 28, &bad_alpha, 4);
+    beryl::common::ParsedBgaFile bad_parsed;
+    require(!beryl::common::parse_bga_bytes(stateful.data(), stateful.size(), bad_parsed, err),
+            "C++ wire codec must reject stateful ema_alpha != 1.0");
+
+    // 2. Append a valid canonical BOP1 chunk and set kBgaFlagHasBop -> parses cleanly and extracts bop_chunk!
+    std::vector<uint8_t> bop_chunk;
+    write_u32(bop_chunk, beryl::common::kBopMagic);
+    write_u32(bop_chunk, 1u);
+    write_u32(bop_chunk, 2u);   // n_layers
+    write_u32(bop_chunk, 64u);  // n_embd
+    write_u32(bop_chunk, 1u);   // n_probes
+    write_u32(bop_chunk, 1u);
+    write_u32(bop_chunk, 0u);
+    write_u32(bop_chunk, 0u);
+    for (int i = 0; i < 8; ++i) write_f32(bop_chunk, 1.0f);  // OverthinkCfg
+    write_u32(bop_chunk, 0u);   // layer 0
+    write_u32(bop_chunk, 0u);   // half 0
+    write_f32(bop_chunk, 0.0f); // mu
+    write_f32(bop_chunk, 1.0f); // inv_sd
+    for (int j = 0; j < 64; ++j) write_f32(bop_chunk, j == 0 ? 1.0f : 0.0f);
+
+    std::vector<uint8_t> super_raw = raw;
+    uint32_t hdr_flags = 0;
+    std::memcpy(&hdr_flags, super_raw.data() + 16, 4);
+    hdr_flags |= beryl::common::kBgaFlagHasBop;
+    std::memcpy(super_raw.data() + 16, &hdr_flags, 4);
+    super_raw.insert(super_raw.end(), bop_chunk.begin(), bop_chunk.end());
+
+    const std::string p_super = "/tmp/beryl_ggml_super_v4.bga";
+    {
+        std::ofstream out(p_super, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(super_raw.data()), static_cast<std::streamsize>(super_raw.size()));
+    }
+    beryl::common::ResolvedBundleBytes resolved;
+    require(beryl::common::resolve_bundle_path(p_super, resolved, err, 2u, 64u),
+            "resolve_bundle_path must unpack super .bga");
+    require(resolved.has_bga && resolved.has_bop && resolved.bop_bytes == bop_chunk,
+            "super .bga must expose embedded BOP1 bytes verbatim");
+
+    // 3. Companion `<bga>.bop` auto-overrides embedded BOP1!
+    std::vector<uint8_t> comp_bop = bop_chunk;
+    const float new_thresh = 3.5f;
+    std::memcpy(comp_bop.data() + 36, &new_thresh, 4);
+    const std::string p_comp = p_super + ".bop";
+    {
+        std::ofstream out(p_comp, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(comp_bop.data()), static_cast<std::streamsize>(comp_bop.size()));
+    }
+    require(beryl::common::resolve_bundle_path(p_super, resolved, err, 2u, 64u),
+            "companion <bga>.bop must auto-override");
+    require(resolved.bop_bytes == comp_bop && resolved.bop_source == p_comp,
+            "companion <bga>.bop bytes must take precedence over embedded BOP1");
+
+    std::remove(p_ok.c_str());
+    std::remove(p_super.c_str());
+    std::remove(p_comp.c_str());
+    std::printf("[PASS] C++20 bga_wire stateless rejection + super .bga + companion <bga>.bop overlay\n");
+}
+
 } // namespace
 
 int main() {
     test_bgx3_cpu_parity_and_0ulp();
     test_graph_topology_discovery();
     test_multimodel_matching();
+    test_common_wire_stateless_rejection_and_super_bga_bundle();
     std::printf("[PASS] All Beryl llama.cpp / ggml backend tests passed.\n");
     return 0;
 }

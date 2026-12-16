@@ -18,6 +18,7 @@ All Beryl execution backends execute the exact same `.bga` binary file and must 
 
 ## Supported Backends
 
+- [`common/`](common/include/beryl_common/bga_wire.hpp): Shared header-only C++20 BGA v1–v3 (`BGX3`) binary wire parser & validator reused across CUDA, Metal, and `llama.cpp`.
 - [`cuda/`](cuda/README.md): Standalone `libberyl_cuda` (BGA3 / `BGX3` 8-axis + `BOP1` read-only probe + 2 GPU parity binaries).
 - [`triton/`](triton/README.md): Fused Triton `BGX3` sidecar + zero-fork SGLang hook with 4-way `RadixCache` isolation + HuggingFace `attach_hf_layers()`.
 - [`vllm/`](vllm/README.md): Zero-fork out-of-tree `vLLM v1` plugin (`vllm.general_plugins` + `torch.library.custom_op` + `torch.compile` / CUDA Graph + Prefix-Cache isolation).
