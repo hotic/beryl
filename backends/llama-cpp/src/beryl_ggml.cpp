@@ -273,9 +273,11 @@ bool parse_layer_name(const char* name, std::string& prefix, uint32_t& layer) {
 
 bool is_residual_stream_name(const char* name) {
     if (!name || !name[0]) return false;
-    if (std::strcmp(name, "inp_embd") == 0 || std::strcmp(name, "embd") == 0) return true;
+    if (std::strcmp(name, "inp_embd") == 0 || std::strcmp(name, "embd") == 0 ||
+        std::strcmp(name, "inp_scaled") == 0) return true;
     if (std::strncmp(name, "l_out-", 6) == 0) return true;
     if (std::strncmp(name, "ffn_inp-", 8) == 0) return true;
+    if (std::strncmp(name, "sa_out-", 7) == 0) return true;
     if (std::strncmp(name, "attn_residual-", 14) == 0) return true;
     return false;
 }
@@ -701,8 +703,9 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
         if (!parse_layer_name(name, prefix, il)) continue;
 
         const bool is_layer_node =
-            (prefix == "l_out" || prefix == "ffn_inp" || prefix == "ffn_out" ||
-             prefix == "ffn_moe_out" || prefix == "attn_out" || prefix == "attn_output" ||
+            (prefix == "l_out" || prefix == "ffn_inp" || prefix == "sa_out" ||
+             prefix == "ffn_out" || prefix == "ffn_moe_out" || prefix == "attn_out" ||
+             prefix == "attn_output" || prefix == "attn_post_norm" ||
              prefix == "linear_attn_out" || prefix == "ssm_out" || prefix == "attn_norm" ||
              prefix == "ffn_norm");
         if (!is_layer_node) continue;
@@ -711,14 +714,15 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
         max_layer = std::max(max_layer, il);
         if (embd == 0u && tv->ne[0] > 0) embd = static_cast<uint32_t>(tv->ne[0]);
 
-        if (prefix == "ffn_inp") {
+        if (prefix == "ffn_inp" || prefix == "sa_out") {
             ffn_inp_nodes[il] = tv;
             residual_ptrs.insert(tv);
         } else if (prefix == "l_out") {
             l_out_nodes[il] = tv;
             residual_ptrs.insert(tv);
         } else if (prefix == "attn_out" || prefix == "attn_output" ||
-                   prefix == "linear_attn_out" || prefix == "ssm_out") {
+                   prefix == "attn_post_norm" || prefix == "linear_attn_out" ||
+                   prefix == "ssm_out") {
             if (expected_embd == 0u || static_cast<uint32_t>(tv->ne[0]) == expected_embd) {
                 const uint32_t site = 2u * il;
                 if (mapped_sites.insert(site).second) {
@@ -900,6 +904,7 @@ bool RuntimeEngine::prepare_graph_eval(struct ggml_cgraph* graph, ActiveEvalStat
     state.active_tensors.clear();
     state.agg_accum.clear();
     state.sites_applied = 0;
+    state.cuda_applied = 0;
     state.rows_modified = 0;
 
     if (!graph || !enabled()) return false;
@@ -976,6 +981,7 @@ bool RuntimeEngine::apply_tensor_inplace(struct ggml_tensor* t, uint32_t site, A
                 }
                 cudaStreamSynchronize(nullptr);
                 ++state.sites_applied;
+                ++state.cuda_applied;
                 return true;
             }
         }

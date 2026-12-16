@@ -146,6 +146,7 @@ public:
         bool in_think = false;
         bool trace = false;
         uint64_t sites_applied = 0;
+        uint64_t cuda_applied = 0;
         uint64_t rows_modified = 0;
         bool (*chained_cb)(struct ggml_tensor*, bool, void*) = nullptr;
         void* chained_user_data = nullptr;

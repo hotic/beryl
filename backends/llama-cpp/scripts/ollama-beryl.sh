@@ -54,7 +54,6 @@ case "$CMD" in
         [[ -n "$BGA_MAP" ]] && export BERYL_BGA_MAP="$BGA_MAP"
         if [[ "$OS" == "Darwin" ]]; then
             export DYLD_INSERT_LIBRARIES="$LIB_PATH"
-            export DYLD_FORCE_FLAT_NAMESPACE=1
         else
             export LD_PRELOAD="$LIB_PATH"
         fi

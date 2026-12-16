@@ -254,25 +254,35 @@ void test_graph_topology_discovery() {
     auto* l1_ffn_unnamed = make_node("node_99", 256);
     auto* l1_out = make_node("l_out-1", 256, l1_ffn_unnamed, l1_ffn_inp);
 
-    // MTP draft node at index 5 must be ignored so inferred_layers remains 2.
+    // Layer 2: Gemma2/Gemma3/Gemma-Embedding style (explicit attn_post_norm-2 + sa_out-2 + ffn_out-2)
+    auto* l2_attn_post = make_node("attn_post_norm-2", 256);
+    auto* l2_sa_out = make_node("sa_out-2", 256, l2_attn_post, l1_out);
+    auto* l2_ffn_out = make_node("ffn_out-2", 256);
+    auto* l2_out = make_node("l_out-2", 256, l2_ffn_out, l2_sa_out);
+
+    // MTP draft node at index 5 must be ignored so inferred_layers remains 3.
     auto* mtp_attn = make_node("mtp_attn_out-5", 256);
 
     const void* nodes[] = {
         inp_embd, l0_attn_unnamed, l0_ffn_inp, l0_ffn_out, l0_out,
-        l1_attn, l1_ffn_inp, l1_ffn_unnamed, l1_out, mtp_attn,
+        l1_attn, l1_ffn_inp, l1_ffn_unnamed, l1_out,
+        l2_attn_post, l2_sa_out, l2_ffn_out, l2_out,
+        mtp_attn,
     };
     auto getter = [](const void* p) -> const char* {
         auto it = names.find(p);
         return (it != names.end()) ? it->second.c_str() : "";
     };
 
-    const ResolvedGraphPlan plan = resolve_graph_nodes(nodes, 10, getter);
-    require(plan.inferred_layers == 2u, "inferred_layers must be 2 (ignoring mtp_attn_out-5)");
+    const ResolvedGraphPlan plan = resolve_graph_nodes(nodes, 14, getter);
+    require(plan.inferred_layers == 3u, "inferred_layers must be 3 (ignoring mtp_attn_out-5)");
     require(plan.inferred_embd == 256u, "inferred_embd must be 256");
     require(plan.tensor_to_site.at(l0_attn_unnamed) == 0u, "unnamed Qwen3 attn branch resolved via ffn_inp-0");
     require(plan.tensor_to_site.at(l0_ffn_out) == 1u, "explicit ffn_out-0 resolved to site 1");
     require(plan.tensor_to_site.at(l1_attn) == 2u, "explicit linear_attn_out-1 resolved to site 2");
     require(plan.tensor_to_site.at(l1_ffn_unnamed) == 3u, "unnamed FFN branch resolved via l_out-1");
+    require(plan.tensor_to_site.at(l2_attn_post) == 4u, "Gemma2/3 attn_post_norm-2 resolved to site 4");
+    require(plan.tensor_to_site.at(l2_ffn_out) == 5u, "Gemma2/3 ffn_out-2 resolved to site 5");
     require(plan.tensor_to_site.count(mtp_attn) == 0u, "mtp_attn_out-5 must not be mapped");
 
     for (const void* p : nodes) delete static_cast<const GgmlTensorView*>(p);

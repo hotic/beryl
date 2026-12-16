@@ -45,9 +45,8 @@ LD_PRELOAD=/path/to/build/llama-cpp-cuda/libberyl_llama_preload.so \
 BERYL_BGA_PATH=/path/to/model.bga \
 llama-server -m /path/to/model.gguf -ngl 99 --port 8080
 
-# macOS (Homebrew / self-built llama-server)
+# macOS (Homebrew / self-built llama-server; uses native Mach-O __DATA,__interpose)
 DYLD_INSERT_LIBRARIES=/path/to/build/llama-cpp/libberyl_llama_preload.dylib \
-DYLD_FORCE_FLAT_NAMESPACE=1 \
 BERYL_BGA_PATH=/path/to/model.bga \
 llama-server -m /path/to/model.gguf -ngl 99 --port 8080
 ```
