@@ -234,6 +234,12 @@ class TestVLLMPlugin(unittest.TestCase):
             self.assertTrue(torch.equal(out.view(torch.int32), x_ref.view(torch.int32)))
 
             logits = torch.zeros((2, 10), dtype=torch.float32)
+            # Omitting in_think_flags or mismatched row count must fail closed (0-ULP no-op).
+            apply_bop_to_logits(sc, logits, ["r0", "r1"], think_end_id=4)
+            self.assertEqual(float(logits[0, 4].item()), 0.0)
+            apply_bop_to_logits(sc, logits, ["r0"], think_end_id=4, in_think_flags=[True])
+            self.assertEqual(float(logits[0, 4].item()), 0.0)
+
             apply_bop_to_logits(sc, logits, ["r0", "r1"], think_end_id=4, in_think_flags=[True, True])
             self.assertAlmostEqual(float(logits[0, 4].item()), 3.0, places=5)
             self.assertEqual(float(logits[1, 4].item()), 0.0)

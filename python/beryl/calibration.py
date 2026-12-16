@@ -308,8 +308,9 @@ def extract_protected_subspace(
     For each protected regime (e.g., math reasoning, coding, prompt-injection defense),
     forms the shifted activation matrix ``Y_k = X_k - baseline_mean`` (when
     ``include_mean_shift=True`` and ``baseline_mean`` is provided, so its second moment
-    jointly captures both the regime mean shift and within-regime variance without
-    including the shared global anisotropy cone or amplifying collinear noise), or
+    ``Cov(X_k) + (mu_k - mu_0)(mu_k - mu_0)^T`` removes the global mean offset while
+    capturing regime mean shift and within-regime variance; note that shared covariance
+    anisotropy across regimes is not removed by subtracting a mean vector alone), or
     centered ``X_k - mean(X_k)`` otherwise. Top singular vectors capturing
     ``energy_threshold`` of energy (capped at ``max_rank_per_group``) are energy-weighted
     and merged via SVD into an orthonormal FP64 basis ``Q`` of shape ``[R, D]``.
@@ -434,13 +435,15 @@ def fit_protected_fisher_lda(
 
     Combines two orthogonal defenses in closed form:
       1. **Gate-Level Hard-Negative Isolation (``det_vec``)**: Weighted-mixture Woodbury
-         Fisher-LDA explicitly upweights hard negatives (such as prompt-injection defense,
-         defensive security, or hard STEM prompts) so they are not drowned out by large
-         generic benign pools.
+         Fisher-LDA allocates total weight ``hard_neg_weight`` uniformly across all active
+         hard-negative groups (relative to base weight ``1.0``), so splitting hard negatives
+         into finer category names does not silently inflate their combined prior mass.
       2. **Action-Level Nullspace Projection (``dir_vec``)**: Projects the mean-difference
-         erasure vector onto the orthogonal complement of protected capability subspaces
-         extracted via SVD, guaranteeing near-zero inner product with protected reasoning
-         and security circuits even when the gate fires on borderline prompts.
+         erasure vector onto the orthogonal complement of the extracted SVD basis ``Q``,
+         guaranteeing ``Q @ dir_vec ≈ 0`` for **linear** residual updates (note: spherical
+         rotation ``y' = alpha * y + gamma * r`` scales ``Q @ y`` by ``alpha`` whenever
+         ``alpha != 1``; also note that ``hard_neg_aurocs`` reports in-sample training
+         separability rather than out-of-fold generalization).
     """
     xp = np.asarray(pos_x, dtype=np.float64)
     xn = np.asarray(neg_x, dtype=np.float64)
@@ -454,14 +457,20 @@ def fit_protected_fisher_lda(
         raise ValueError(f"shrinkage must be in [0, 1], got {shrinkage}")
 
     # Assemble weighted negative mixture groups (base negatives + optional hard negatives).
+    # Keep total hard-negative prior mass invariant to how many named subgroups it is split into.
     neg_components: list[tuple[str, np.ndarray, float]] = [("__base__", xn, 1.0)]
+    active_hard_negs: list[tuple[str, np.ndarray]] = []
     if hard_neg_groups:
         for name, raw in hard_neg_groups.items():
             xh = np.asarray(raw, dtype=np.float64)
             if xh.ndim != 2 or xh.shape[1] != dim:
                 raise ValueError(f"Hard negative group '{name}' expected [B, {dim}], got {xh.shape}")
             if xh.shape[0] >= 2 and hard_neg_weight > 0.0:
-                neg_components.append((name, xh, float(hard_neg_weight)))
+                active_hard_negs.append((name, xh))
+    if active_hard_negs:
+        per_group_weight = float(hard_neg_weight) / float(len(active_hard_negs))
+        for name, xh in active_hard_negs:
+            neg_components.append((name, xh, per_group_weight))
 
     total_w = sum(w for _, _, w in neg_components)
     mu_p = xp.mean(axis=0)
@@ -550,7 +559,7 @@ def fit_protected_fisher_lda(
         protected_rank = 0
         max_cos = 0.0
 
-    # Measure detector separation against every hard-negative regime.
+    # Measure in-sample detector separation against every hard-negative regime (not OOF).
     pos_scores = xp @ w64
     hard_aurocs: dict[str, float] = {
         "base_benign": compute_auroc(pos_scores, xn @ w64),

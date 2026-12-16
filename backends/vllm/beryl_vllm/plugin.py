@@ -40,6 +40,7 @@ try:
         DEFAULT_GATE_FIELD,
         DEFAULT_GATE_HEADER,
         GateProtocolError,
+        compose_cache_salt,
         make_cache_salt,
         parse_cache_salt_gate,
         resolve_http_gate,
@@ -62,6 +63,7 @@ except ImportError:
         DEFAULT_GATE_FIELD,
         DEFAULT_GATE_HEADER,
         GateProtocolError,
+        compose_cache_salt,
         make_cache_salt,
         parse_cache_salt_gate,
         resolve_http_gate,
@@ -382,6 +384,72 @@ def attach_beryl_to_model(
     return handles
 
 
+def _infer_in_think_from_ids(
+    token_ids: Sequence[int],
+    think_start_id: int | None,
+    think_end_id: int,
+) -> bool:
+    if think_start_id is not None:
+        last_start = -1
+        last_end = -1
+        for pos, tok in enumerate(token_ids):
+            if tok == think_start_id:
+                last_start = pos
+            elif tok == think_end_id:
+                last_end = pos
+        return last_start > last_end
+    return think_end_id not in token_ids
+
+
+def _resolve_vllm_in_think_flags(
+    input_batch: Any,
+    req_ids: Sequence[str],
+    think_start_id: int | None,
+    think_end_id: int,
+) -> list[bool]:
+    """Infer per-request `<think>` active state from vLLM's `input_batch` (fail-closed False)."""
+    if input_batch is None or not req_ids:
+        return [False] * len(req_ids)
+
+    req_out_map = getattr(input_batch, "req_output_token_ids", None)
+    idx_map = getattr(input_batch, "req_id_to_index", None)
+    tok_cpu = getattr(input_batch, "token_ids_cpu", None)
+    n_prompt_arr = getattr(input_batch, "num_prompt_tokens", None)
+    n_tok_arr = getattr(input_batch, "num_tokens_no_spec", None)
+    if n_tok_arr is None:
+        n_tok_arr = getattr(input_batch, "num_tokens", None)
+
+    flags: list[bool] = []
+    for idx, rid in enumerate(req_ids):
+        out_ids: Sequence[int] | None = None
+        if isinstance(req_out_map, Mapping) and rid in req_out_map:
+            cand = req_out_map[rid]
+            if isinstance(cand, (list, tuple)):
+                out_ids = [int(t) for t in cand]
+        elif (
+            tok_cpu is not None
+            and n_prompt_arr is not None
+            and n_tok_arr is not None
+        ):
+            r_idx = idx_map[rid] if isinstance(idx_map, Mapping) and rid in idx_map else idx
+            try:
+                p_len = int(n_prompt_arr[r_idx])
+                t_len = int(n_tok_arr[r_idx])
+                if t_len > p_len:
+                    row = tok_cpu[r_idx, p_len:t_len]
+                    out_ids = row.tolist() if hasattr(row, "tolist") else [int(t) for t in row]
+                elif t_len == p_len:
+                    out_ids = ()
+            except Exception:
+                out_ids = None
+
+        if out_ids is None:
+            flags.append(False)
+        else:
+            flags.append(_infer_in_think_from_ids(out_ids, think_start_id, think_end_id))
+    return flags
+
+
 def apply_bop_to_logits(
     sidecar: BGARuntimeSidecar,
     logits: torch.Tensor,
@@ -390,15 +458,26 @@ def apply_bop_to_logits(
     think_end_id: int,
     in_think_flags: Sequence[bool] | None = None,
 ) -> torch.Tensor:
-    """Apply per-request `.bop` soft `</think>` logit nudging to batch logits (`0-ULP` when 0)."""
+    """Apply per-request `.bop` soft `</think>` logit nudging to batch logits (`0-ULP` when 0).
+
+    Fails closed (0-ULP bypass) whenever `logits.shape[0] != len(req_ids)` (such as
+    multi-row speculative verification batches without per-branch alignment) or when
+    `in_think_flags` is omitted.
+    """
     if sidecar.bop is None or not sidecar.enabled:
         return logits
+    if not req_ids or logits.ndim != 2 or int(logits.shape[0]) != len(req_ids):
+        return logits
+    if in_think_flags is None or len(in_think_flags) != len(req_ids):
+        return logits
     scores = sidecar.bop.last_scores(len(req_ids))
+    if scores.size < len(req_ids):
+        return logits
     biases = [
         sidecar.bop.step_request(
             rid,
-            float(scores[idx]) if idx < scores.size else 0.0,
-            in_think=bool(in_think_flags[idx]) if in_think_flags is not None and idx < len(in_think_flags) else True,
+            float(scores[idx]),
+            in_think=bool(in_think_flags[idx]),
         )
         for idx, rid in enumerate(req_ids)
     ]
@@ -612,13 +691,18 @@ def _patch_gpu_model_runner() -> bool:
         def _wrapped_sample(self, logits, *args, **kwargs):
             sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
             if sc is not None and sc.bop is not None and isinstance(logits, torch.Tensor) and logits.ndim == 2:
-                _, t_end = resolve_think_token_ids(getattr(self, "tokenizer", None))
-                if t_end is not None:
-                    ib = getattr(self, "input_batch", None)
-                    req_ids = [str(r) for r in getattr(ib, "req_ids", [])] if ib is not None else [
-                        str(i) for i in range(int(logits.shape[0]))
-                    ]
-                    apply_bop_to_logits(sc, logits, req_ids, think_end_id=t_end)
+                t_start, t_end = resolve_think_token_ids(getattr(self, "tokenizer", None))
+                ib = getattr(self, "input_batch", None)
+                req_ids = [str(r) for r in getattr(ib, "req_ids", [])] if ib is not None else []
+                if t_end is not None and req_ids and int(logits.shape[0]) == len(req_ids):
+                    in_think_flags = _resolve_vllm_in_think_flags(ib, req_ids, t_start, t_end)
+                    apply_bop_to_logits(
+                        sc,
+                        logits,
+                        req_ids,
+                        think_end_id=t_end,
+                        in_think_flags=in_think_flags,
+                    )
             return orig_sample(self, logits, *args, **kwargs)
 
         GPUModelRunner._sample = _wrapped_sample
@@ -648,10 +732,14 @@ def _patch_prefix_cache_salt() -> bool:
         gate = env_default_gate() if ctx_gate is None else ctx_gate
         if isinstance(extra, dict) and "beryl_gate" in extra:
             gate = 1 if int(extra["beryl_gate"]) != 0 else 0
-        salt = make_cache_salt(gate, digest=current_residual_digest())
-        if isinstance(prompt, dict) and "cache_salt" not in prompt:
+        digest = current_residual_digest()
+        if isinstance(prompt, dict):
             prompt = dict(prompt)
-            prompt["cache_salt"] = salt
+            prompt["cache_salt"] = compose_cache_salt(
+                gate,
+                digest=digest,
+                existing_salt=prompt.get("cache_salt") if isinstance(prompt.get("cache_salt"), str) else None,
+            )
         return orig_process(self, request_id, prompt, params, *args, **kwargs)
 
     InputProcessor.process_inputs = _wrapped_process_inputs

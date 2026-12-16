@@ -92,12 +92,15 @@ class TestBGX3AndUpgrade(unittest.TestCase):
             dtype=np.uint8,
         )
         out_map, seq_stats = apply_bga_sequence(acts, sc, token_gate=tg)
-        self.assertEqual(seq_stats.agg_fires_by_axis[0], 2)  # rows 1 & 2 exceed vote count
+        # Only row 1 satisfies DECODE stage AND reaches >=2 votes (row 2 is blocked by DECODE stage).
+        self.assertEqual(seq_stats.agg_fires_by_axis[0], 1)
         # Row 0 blocked by vote consensus; row 2 blocked by DECODE stage mask.
+        # Row 1 at site 0 only has 1 vote (<= 1.5), so causal execution keeps site 0 0-ULP untouched!
         np.testing.assert_array_equal(out_map[0][0], acts[0][0])
+        np.testing.assert_array_equal(out_map[0][1], acts[0][1])
         np.testing.assert_array_equal(out_map[0][2], acts[0][2])
         np.testing.assert_array_equal(out_map[1][2], acts[1][2])
-        # Row 1 modified cleanly.
+        # Row 1 reaches 2 votes at site 1 and is erased cleanly.
         self.assertAlmostEqual(float(out_map[1][1, 0]), 0.0, places=5)
 
     def test_upgrade_bga2_to_bga3_full_and_spherical_roundtrip(self) -> None:

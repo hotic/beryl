@@ -20,6 +20,7 @@ from beryl.http_gate import (
     DEFAULT_GATE_FIELD as DEFAULT_BODY_FIELD,
     DEFAULT_GATE_HEADER as DEFAULT_HEADER_NAME,
     GateProtocolError,
+    compose_cache_salt,
     make_cache_salt,
     parse_cache_salt_gate,
     parse_single_gate_header as _parse_single_gate_header_strict,

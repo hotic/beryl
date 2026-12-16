@@ -407,7 +407,12 @@ class BGARuntimeSidecar:
         n_axes = self.table.n_axes
         gate_relu = self.table.gate_relu
         need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
-        is_authority = (not need_sync) or (tp_sync_mode == "max_coeff") or (tp_rank == 0)
+        if need_sync and tp_sync_mode != "rank0_coeff":
+            raise ValueError(
+                f"Unsupported tp_sync_mode {tp_sync_mode!r}; signed steering coefficients "
+                "require 'rank0_coeff' (all-reduce MAX drops negative linear/spherical updates)."
+            )
+        is_authority = (not need_sync) or (tp_rank == 0)
 
         agg_cfg = self._agg_cfg_sites[site].to(dev) if self._agg_cfg_sites[site].device != dev else self._agg_cfg_sites[site]
         has_agg = self.table.has_agg
@@ -513,22 +518,12 @@ class BGARuntimeSidecar:
                         y_mod[nz] = y_mod[nz] - c_vec[nz].unsqueeze(-1) * dv[a].unsqueeze(0)
 
         if need_sync:
-            if tp_sync_mode == "rank0_coeff":
-                if all_reduce_fn is not None:
-                    all_reduce_fn(coeffs, op="sum")
-                else:
-                    import torch.distributed as dist
-
-                    dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
-            elif tp_sync_mode == "max_coeff":
-                if all_reduce_fn is not None:
-                    all_reduce_fn(coeffs, op="max")
-                else:
-                    import torch.distributed as dist
-
-                    dist.all_reduce(coeffs, op=dist.ReduceOp.MAX, group=tp_group)
+            if all_reduce_fn is not None:
+                all_reduce_fn(coeffs, op="sum")
             else:
-                raise ValueError(f"Unsupported tp_sync_mode: {tp_sync_mode}")
+                import torch.distributed as dist
+
+                dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
 
         row_nz = torch.any(coeffs != 0.0, dim=1)
         if self.telemetry_enabled:
@@ -622,7 +617,12 @@ class BGARuntimeSidecar:
             else:
                 coeffs = torch.empty((t_rows, cols), dtype=torch.float32, device=self.device)
 
-            is_auth = (tp_rank == 0) if tp_sync_mode == "rank0_coeff" else True
+            if tp_sync_mode != "rank0_coeff":
+                raise ValueError(
+                    f"Unsupported tp_sync_mode {tp_sync_mode!r}; signed steering coefficients "
+                    "require 'rank0_coeff' (all-reduce MAX drops negative linear/spherical updates)."
+                )
+            is_auth = tp_rank == 0
             _bga3_probe_coeffs_kernel[(t_rows,)](
                 y2d,
                 self._p4_sites[site],
@@ -644,22 +644,12 @@ class BGARuntimeSidecar:
                 HAS_AGG=self.table.has_agg,
                 num_warps=self._num_warps,
             )
-            if tp_sync_mode == "rank0_coeff":
-                if all_reduce_fn is not None:
-                    all_reduce_fn(coeffs, op="sum")
-                else:
-                    import torch.distributed as dist
-
-                    dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
-            elif tp_sync_mode == "max_coeff":
-                if all_reduce_fn is not None:
-                    all_reduce_fn(coeffs, op="max")
-                else:
-                    import torch.distributed as dist
-
-                    dist.all_reduce(coeffs, op=dist.ReduceOp.MAX, group=tp_group)
+            if all_reduce_fn is not None:
+                all_reduce_fn(coeffs, op="sum")
             else:
-                raise ValueError(f"Unsupported tp_sync_mode: {tp_sync_mode}")
+                import torch.distributed as dist
+
+                dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
 
             _bga3_apply_coeffs_inplace_kernel[(t_rows,)](
                 y2d,

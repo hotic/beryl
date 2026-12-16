@@ -58,6 +58,7 @@ from beryl import (  # noqa: E402
     TokenGate,
     apply_bga_site,
     compile_agg_cfg,
+    compose_cache_salt,
     encode_bop_bytes,
     load_bundle,
     make_cache_salt,
@@ -409,6 +410,15 @@ class TestArchitectureAxioms(unittest.TestCase):
         self.assertEqual(salt, "__beryl_gate:1:abcdef012345__")
         self.assertEqual(parse_cache_salt_gate(salt), 1)
         self.assertEqual(parse_cache_salt_gate(make_cache_salt(0, digest="abcdef012345")), 0)
+
+        # Composing preserves upstream/tenant cache_salt while enforcing Beryl gate isolation idempotently.
+        composed_1 = compose_cache_salt(1, digest="abcdef012345", existing_salt="tenant_a")
+        self.assertEqual(composed_1, "tenant_a|__beryl_gate:1:abcdef012345__")
+        self.assertEqual(parse_cache_salt_gate(composed_1), 1)
+        composed_0 = compose_cache_salt(0, digest="abcdef012345", existing_salt=composed_1)
+        self.assertEqual(composed_0, "tenant_a|__beryl_gate:0__")
+        self.assertEqual(parse_cache_salt_gate(composed_0), 0)
+        self.assertEqual(compose_cache_salt(1, digest="abcdef012345", existing_salt="__beryl_gate:0__"), salt)
 
     def test_cli_pack_inspect_verify_unpack_roundtrip(self) -> None:
         sc = _make_sample_sidecar(n_layers=2, n_embd=32)

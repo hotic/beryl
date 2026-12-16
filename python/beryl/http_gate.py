@@ -44,14 +44,46 @@ def make_cache_salt(gate: int, digest: str | None = None) -> str:
     return CACHE_SALT_GATE1
 
 
+def _is_beryl_salt_token(tok: str) -> bool:
+    if tok == CACHE_SALT_GATE0 or tok == CACHE_SALT_GATE1:
+        return True
+    return tok.startswith(f"{CACHE_SALT_PREFIX}1:") and tok.endswith("__")
+
+
+def compose_cache_salt(
+    gate: int,
+    digest: str | None = None,
+    existing_salt: str | None = None,
+) -> str:
+    """Compose Beryl's isolation salt with an optional upstream/tenant `existing_salt`.
+
+    Preserves caller-provided cache isolation domains instead of overwriting them or
+    skipping Beryl's own gate isolation. Any prior trailing Beryl salt segment is
+    replaced idempotently.
+    """
+    beryl_salt = make_cache_salt(gate, digest=digest)
+    if not isinstance(existing_salt, str) or not existing_salt.strip():
+        return beryl_salt
+    base = existing_salt.strip()
+    if _is_beryl_salt_token(base):
+        return beryl_salt
+    head, sep, tail = base.rpartition("|")
+    if sep and _is_beryl_salt_token(tail):
+        base = head.strip()
+        if not base:
+            return beryl_salt
+    return f"{base}|{beryl_salt}"
+
+
 def parse_cache_salt_gate(cache_salt: Any, *, default_gate: int = 0) -> int:
-    """Resolve 0/1 gate from a Beryl cache salt string (`__beryl_gate:0__`, `__beryl_gate:1__`, or `__beryl_gate:1:<hex>__`)."""
+    """Resolve 0/1 gate from a standalone or composed Beryl cache salt string."""
     if isinstance(cache_salt, str):
-        if cache_salt == CACHE_SALT_GATE0:
+        token = cache_salt.rpartition("|")[2] if "|" in cache_salt else cache_salt
+        if token == CACHE_SALT_GATE0:
             return 0
-        if cache_salt == CACHE_SALT_GATE1:
+        if token == CACHE_SALT_GATE1:
             return 1
-        if cache_salt.startswith(f"{CACHE_SALT_PREFIX}1:") and cache_salt.endswith("__"):
+        if token.startswith(f"{CACHE_SALT_PREFIX}1:") and token.endswith("__"):
             return 1
     return 1 if int(default_gate) == 1 else 0
 

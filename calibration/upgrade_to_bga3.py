@@ -356,6 +356,10 @@ def upgrade_sidecar(
     rep.active_sites_after = int(np.count_nonzero(p4[:, :, 0] != 0.0))
 
     # Stage 3: Optional linear -> norm-preserving spherical geodesic conversion.
+    # Note: spherical rotation y' = alpha*y + gamma*r scales all coordinates of y by alpha,
+    # so even when Q @ dir_v == 0, Q @ y' = alpha * (Q @ y) != Q @ y whenever alpha != 1.
+    # Also note that this conversion is an approximate initialization (linear erasure has a
+    # radial component while spherical rotation is purely tangential).
     modes = list(src.axis_modes)
     if spherical:
         for s in range(n_sites):
@@ -545,6 +549,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.spherical and args.protect_npz:
+        print(
+            "warning: --spherical applies y' = alpha*y + gamma*r, which scales protected-subspace "
+            "coordinates Q@y by alpha != 1 even when Q@dir_v == 0; use linear mode for exact Q@y preservation.",
+            file=sys.stderr,
+        )
     save_bga(args.output, out)
     print(f"Upgraded {args.input} -> {args.output}: {out.summary()}")
     if args.protect_npz:

@@ -176,6 +176,39 @@ class TestCalibration(unittest.TestCase):
         self.assertGreater(res_prot.retention, 0.5)
         self.assertAlmostEqual(compute_auroc(np.array([3.0, 4.0]), np.array([1.0, 2.0])), 1.0)
 
+    def test_fit_protected_fisher_lda_hard_neg_weight_invariant_to_subgroup_split(self) -> None:
+        rng = np.random.default_rng(107)
+        dim = 32
+        benign = rng.standard_normal((80, dim)) * 0.5
+        pos = rng.standard_normal((40, dim)) * 0.5
+        pos[:, 0] += 3.0
+        pos[:, 1] += 2.0
+
+        # Identical hard-negative pool split into 1 group vs 4 identical-distribution subgroups
+        # must keep the same total hard-negative prior mass relative to base benign.
+        hn_all = rng.standard_normal((80, dim)) * 0.5
+        hn_all[:, 0] += 3.0
+        hn_all[:, 2] += 2.5
+
+        res_single = fit_protected_fisher_lda(
+            pos,
+            benign,
+            hard_neg_groups={"harmful": hn_all},
+            hard_neg_weight=1.5,
+            protected_subspaces=None,
+            shrinkage=0.75,
+        )
+        res_split = fit_protected_fisher_lda(
+            pos,
+            benign,
+            hard_neg_groups={f"cat_{i}": hn_all[i * 20 : (i + 1) * 20] for i in range(4)},
+            hard_neg_weight=1.5,
+            protected_subspaces=None,
+            shrinkage=0.75,
+        )
+        cos_sim = float(np.dot(res_single.det_vec, res_split.det_vec))
+        self.assertGreater(cos_sim, 0.995)
+
 
 if __name__ == "__main__":
     unittest.main()

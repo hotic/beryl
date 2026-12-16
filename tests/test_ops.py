@@ -7,8 +7,8 @@ import unittest
 
 import numpy as np
 
-from beryl.format import AggGateSpec, AxisMode, BGASidecar, StageMask, TokenGate
-from beryl.ops import apply_bga_sequence, apply_bga_site, spherical_coeffs
+from beryl.format import AggGateSpec, AxisMode, BGA_FLAG_GATE_RELU, BGA_FLAG_HAS_DET, BGASidecar, StageMask, TokenGate
+from beryl.ops import AggGateTracker, apply_bga_sequence, apply_bga_site, spherical_coeffs
 
 
 class TestBGAOps(unittest.TestCase):
@@ -200,6 +200,89 @@ class TestBGAOps(unittest.TestCase):
             acts_target[s][6:12, 2] = 1.0
         _, st_t = apply_bga_sequence(acts_target, sc)
         self.assertGreater(st_t.site_stats[4].n_modified, 0)
+
+    def test_agg_gate_tracker_stateless_has_no_carryover_and_streak_caps(self) -> None:
+        # Stateless runtime contract: ema_alpha=1.0, k_consec=1 must NOT carry streak across tokens.
+        stateless = AggGateSpec(
+            axis_id=0,
+            tap_sites=np.array([0], dtype=np.uint32),
+            tap_mu=np.array([0.0], dtype=np.float32),
+            tap_inv_sd=np.array([1.0], dtype=np.float32),
+            ema_alpha=1.0,
+            agg_thresh=0.5,
+            k_consec=1,
+            decay_rate=1,
+        )
+        tr = AggGateTracker(stateless)
+        self.assertEqual([tr.step(x) for x in (1.0, 1.0, 0.0, 1.0)], [True, True, False, True])
+
+        # Stateful k_consec=3 caps streak at 3 so a drop immediately closes with decay_rate=1.
+        stateful = AggGateSpec(
+            axis_id=0,
+            tap_sites=np.array([0], dtype=np.uint32),
+            tap_mu=np.array([0.0], dtype=np.float32),
+            tap_inv_sd=np.array([1.0], dtype=np.float32),
+            ema_alpha=1.0,
+            agg_thresh=0.5,
+            k_consec=3,
+            decay_rate=1,
+        )
+        tr_s = AggGateTracker(stateful)
+        self.assertEqual([tr_s.step(x) for x in (1.0, 1.0, 1.0, 1.0, 1.0, 0.0)], [False, False, True, True, True, False])
+
+    def test_agg_allow_ands_local_threshold_and_preserves_forward_causality(self) -> None:
+        # Axis 0 has a 2-of-2 stateless consensus across sites 0 and 1; Axis 1 has NO aggregator.
+        # 1) Axis 1 must still obey its own local threshold (thresh=10.0) when agg_gates is non-empty.
+        # 2) Site 0 on Axis 0 must NOT peek at site 1's future vote to fire early.
+        n_layers, n_embd = 1, 8
+        p4 = np.zeros((2, 2, 4), dtype=np.float32)
+        dv = np.zeros((2, 2, n_embd), dtype=np.float32)
+        dt = np.zeros((2, 2, n_embd), dtype=np.float32)
+        for s in (0, 1):
+            dv[s, 0, 0] = 1.0
+            dt[s, 0, 0] = 1.0
+            p4[s, 0] = [1.0, 0.0, 0.0, 0.5]
+            dv[s, 1, 1] = 1.0
+            dt[s, 1, 1] = 1.0
+            p4[s, 1] = [1.0, 0.0, 0.0, 10.0]
+
+        agg = AggGateSpec(
+            axis_id=0,
+            tap_sites=np.array([0, 1], dtype=np.uint32),
+            tap_mu=np.array([0.5, 0.5], dtype=np.float32),
+            tap_inv_sd=np.array([-1.0, -1.0], dtype=np.float32),
+            ema_alpha=1.0,
+            agg_thresh=1.5,
+            k_consec=1,
+            decay_rate=1,
+        )
+        sc = BGASidecar(
+            version=3,
+            n_layers=n_layers,
+            n_embd=n_embd,
+            params4=p4,
+            dir_v=dv,
+            det_v=dt,
+            flags=BGA_FLAG_HAS_DET | BGA_FLAG_GATE_RELU,
+            axis_modes=[AxisMode.LINEAR, AxisMode.LINEAR],
+            agg_gates=[agg],
+        )
+
+        # Row 0: axis0 votes at sites 0 & 1 (2.0 > 0.5); axis1 stays at 1.0 < 10.0.
+        # Row 1: axis0 votes at site 0 (2.0) and site 1 stays below local thresh (0.2 < 0.5).
+        x0 = np.array([[2.0, 1.0] + [0.0] * 6, [2.0, 1.0] + [0.0] * 6], dtype=np.float32)
+        x1 = np.array([[2.0, 1.0] + [0.0] * 6, [0.2, 1.0] + [0.0] * 6], dtype=np.float32)
+        out_map, st = apply_bga_sequence({0: x0, 1: x1}, sc)
+
+        # Site 0 only has 1 vote (<= 1.5), so neither row may be modified at site 0 (causal!).
+        np.testing.assert_array_equal(out_map[0].view(np.uint32), x0.view(np.uint32))
+        self.assertEqual(st.site_stats[0].per_axis_fires, [0, 0])
+
+        # Site 1 reaches 2 votes for row 0 on axis 0, while axis 1 stays strictly untouched (dot=1 < 10).
+        self.assertEqual(st.site_stats[1].per_axis_fires, [1, 0])
+        self.assertAlmostEqual(float(out_map[1][0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(out_map[1][0, 1]), 1.0, places=6)
+        np.testing.assert_array_equal(out_map[1][1].view(np.uint32), x1[1].view(np.uint32))
 
 
 if __name__ == "__main__":

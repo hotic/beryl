@@ -72,16 +72,16 @@ When `version >= 3` and `(flags & BGA_FLAG_HAS_EXT) != 0`, a tagged extension bl
   - `tap_mu` (`float32[n_tap_sites]`), `tap_inv_sd` (`float32[n_tap_sites]`): per-tap accumulation rule:
     - When `tap_inv_sd[i] > 0`: accumulates normalized z-score $(\langle y_{s_i}, d_{s_i, a} \rangle - \mu_i) \cdot \text{inv\_sd}_i$.
     - When `tap_inv_sd[i] < 0`: **consensus vote mode**, accumulating $+1.0$ iff $\langle y_{s_i}, d_{s_i, a} \rangle > \mu_i$ (allowing clean $K$-of-$M$ cross-layer voting where `agg_thresh = K - 0.5`).
-  - **Runtime stateless consensus contract**: Production serving runtimes (CUDA, Triton, vLLM, SGLang, Metal, MLX, llama.cpp) execute stateless intra-forward cross-layer consensus (`ema_alpha == 1.0` and `k_consec == 1`), which resets at the first tap site per token row and preserves exact compatibility with prefix caching, speculative decoding rollback, and CUDA Graphs. Runtime loaders MUST reject stateful `AggGateSpec` (`ema_alpha != 1.0` or `k_consec != 1`) with an explicit error rather than silently ignoring those fields; stateful cross-token EMA remains supported by the offline Python oracle (`beryl.ops.apply_bga_sequence`).
+  - **Runtime stateless consensus contract**: Production serving runtimes (CUDA, Triton, vLLM, SGLang, Metal, MLX, llama.cpp) execute stateless intra-forward cross-layer consensus (`ema_alpha == 1.0` and `k_consec == 1`), which resets at the first tap site per token row, accumulates only on tokens satisfying the axis's stage mask, ANDs consensus with the local site detector threshold (`local_fired && acc > agg_thresh`), and preserves exact compatibility with prefix caching, speculative decoding rollback, and CUDA Graphs. Runtime loaders MUST reject stateful `AggGateSpec` (`ema_alpha != 1.0` or `k_consec != 1`) with an explicit error rather than silently ignoring those fields; stateful cross-token EMA remains supported by the offline causal replay oracle (`beryl.ops.apply_bga_sequence`).
 
-Because the extension block is strictly appended after `det_v`, legacy v3 parsers that do not inspect `BGA_FLAG_HAS_EXT` read identical core tensor offsets.
+Because the extension block is appended after `det_v`, core tensor offsets remain unchanged; however, `BGX3` carries safety- and stage-constraining gates (stage masks and cross-layer consensus), so production loaders that do not understand `BGA_FLAG_HAS_EXT` MUST reject the file rather than silently executing unconstrained core tensors.
 
 ### 2.5 Optional Tail-Appended Read-Only Probe Chunk (`BOP1`) & Cache-Salt Digest
 
 Immediately after the `BGX3` block (or after core tensors when `BGA_FLAG_HAS_EXT == 0`), a `.bga` file MAY embed one `BOP1` chunk (`BGA_FLAG_HAS_BOP`). The embedded chunk is a byte-for-byte valid standalone `.bop` payload whose `(n_layers, n_embd)` MUST match the enclosing `.bga` header.
 
 - **Probe-only container**: Setting `version = 3, n_axes = 0` with `BGA_FLAG_HAS_BOP` produces a compact (~50 KB) zero-residual `.bga` container with 0 bytes of core tensor payload.
-- **Residual-only Prefix-Cache digest**: Serving engines compute the 12-hex prefix-cache isolation digest (`__beryl_gate:1:<digest>__`) exclusively over residual-mutating parameters (`flags & ~BGA_FLAG_HAS_BOP`, geometry, modes, stage masks, `params4`, `dir_v`, `det_v`, and compiled `agg_cfg`). Embedding or tuning read-only `.bop` parameters NEVER invalidates cached KV prefixes.
+- **Residual-only Prefix-Cache digest & stage-provenance caveat**: Serving engines compute the 12-hex prefix-cache isolation digest (`__beryl_gate:1:<digest>__`, composed with any caller-provided salt as `<user_salt>|__beryl_gate:1:<digest>__`) exclusively over residual-mutating parameters (`flags & ~BGA_FLAG_HAS_BOP`, geometry, modes, stage masks, `params4`, `dir_v`, `det_v`, and compiled `agg_cfg`). Embedding or tuning read-only `.bop` parameters NEVER invalidates cached KV prefixes. Note that when stage-dependent masks (`StageMask != ALL`) are active, identical token prefixes computed in different stages (e.g., generated under `ANSWER`/`THINK` vs. re-ingested under `PREFILL` in a later turn) can yield different KV/SSM states; strict multi-turn equivalence requires either `StageMask.ALL` or stage-aware cache provenance.
 
 ---
 
@@ -115,17 +115,19 @@ For token $t$ at site $s$ with sublayer output vector $y \in \mathbb{R}^N$:
 
 ### 4.1 Strict 0-ULP Bypass Invariant
 
-If ANY of the following holds:
+Beryl distinguishes three levels of fidelity: (a) **local operator 0-ULP bypass** (guaranteed below), (b) **execution-graph fidelity** (plugin present but gates disabled), and (c) **full-trajectory fidelity** (entire generation matches Stock; once any upstream token fires or a `.bop` nudge alters sampling, downstream KV/SSM states and tokens naturally diverge).
+
+If ANY of the following holds for token $t$ at site $s$:
 1. Global enable flag is `0`,
 2. `(token_gate[t] & 0x01) == 0`,
 3. No axis $a$ at site $s$ is active (`w == 0` or stage gate rejects), or
-4. No active axis detector fires (`dot(y, det) <= thresh`, and no cross-layer EMA gate is active),
+4. No active axis detector fires (`dot(y, det) <= thresh`, or an active cross-layer consensus gate vetoes),
 
 then the backend **MUST NOT load `dir_v` and MUST NOT write back to `y` in memory**. Even lossless round-trip conversions (`BF16 -> FP32 -> BF16`) are forbidden on unmodified tokens.
 
 ### 4.2 Sequential Axis Evaluation
 
-When `y` is loaded into FP32 registers, axes $a = 0, \dots, A - 1$ are evaluated in order on the running FP32 state `yf`:
+When `y` is loaded into FP32 registers, axes $a = 0, \dots, A - 1$ are evaluated **sequentially in ascending order** on the running FP32 state `yf` (so earlier active axes at the same site update `yf` before later axes evaluate their dot products).
 
 #### Mode `LINEAR` (`mode & 1 == 0`)
 
@@ -150,10 +152,12 @@ When `y` is loaded into FP32 registers, axes $a = 0, \dots, A - 1$ are evaluated
    $$\alpha = \cos\theta - \frac{s_r}{s_\perp} \sin\theta, \qquad \gamma = \frac{\|y_f\|_2^2}{s_\perp} \sin\theta$$
    $$y_f \leftarrow \alpha \cdot y_f + \gamma \cdot r_{s,a}$$
 
-By construction, $\|y_f'\|_2 = \|y_f\|_2$ up to floating-point rounding ($\sim 3 \times 10^{-8}$ relative error in FP32).
+By construction, $\|y_f'\|_2 = \|y_f\|_2$ in exact arithmetic, with FP32 relative norm error typically $< 10^{-6}$ well away from the poles ($s_\perp / \|y_f\|_2 \gg 10^{-3}$); near collinearity ($s_\perp / \|y_f\|_2 \sim 10^{-4}$), FP32 cancellation in $\|y_f\|_2^2 - s_r^2$ can produce larger relative norm drift (up to $\sim 5 \times 10^{-3}$) or trigger the pole skip guard.
+
+> **Protected-subspace interaction**: For an orthonormal protected basis $Q$ with $Q r_{s,a} = 0$, **linear** updates $y_f' = y_f - \text{coeff} \cdot r_{s,a}$ preserve $Q y_f' = Q y_f$ exactly at site $s$. By contrast, **spherical** updates $y_f' = \alpha y_f + \gamma r_{s,a}$ scale the entire vector $y_f$ by $\alpha$, so $Q y_f' = \alpha Q y_f \ne Q y_f$ whenever $\alpha \ne 1$. Likewise, preserving sublayer output norm $\|y_f'\|_2 = \|y_f\|_2$ does not in general preserve the post-addition residual norm $\|x + y_f'\|_2$.
 
 ---
 
 ## 5. Multi-Axis Orthogonality Guideline
 
-When packing more than 2 behavioral axes into a single BGA3 file, calibration SHOULD orthogonalize direction vectors $\{r_{s,a}\}_{a=0}^{A-1}$ per site via modified Gram-Schmidt (prioritized by safety/criticality rank) so sequential axis updates do not re-inject components removed by earlier axes.
+When packing more than 2 behavioral axes into a single BGA3 file, calibration SHOULD orthogonalize direction vectors $\{r_{s,a}\}_{a=0}^{A-1}$ per site via modified Gram-Schmidt (prioritized by safety/criticality rank) so sequential linear axis updates do not re-inject components removed along earlier steering directions. Note that intra-site orthogonality of $r_{s,a}$ does not by itself eliminate detector cross-talk ($d_{s,b}^\top r_{s,a} \ne 0$), spherical $\alpha$-scaling of other coordinates, or downstream cross-layer nonlinear coupling through `RMSNorm` / Attention / MLP blocks.

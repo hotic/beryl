@@ -40,6 +40,7 @@ from beryl_triton.sglang_protocol import (
     GateProtocolError,
     _CURRENT_REQ_GATE,
     build_token_gates_for_batch,
+    compose_cache_salt,
     current_residual_digest,
     env_bga_path,
     env_body_field,
@@ -309,11 +310,23 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                 gate = scope_state.get("beryl_gate")
             if gate is None:
                 gate = env_default_gate()
-            salt = make_cache_salt(gate, digest=current_residual_digest())
-            if isinstance(getattr(obj, "cache_salt", None), list):
-                obj.cache_salt = [salt for _ in obj.cache_salt]
+            digest = current_residual_digest()
+            existing = getattr(obj, "cache_salt", None)
+            if isinstance(existing, list):
+                obj.cache_salt = [
+                    compose_cache_salt(
+                        gate,
+                        digest=digest,
+                        existing_salt=item if isinstance(item, str) else None,
+                    )
+                    for item in existing
+                ]
             else:
-                obj.cache_salt = salt
+                obj.cache_salt = compose_cache_salt(
+                    gate,
+                    digest=digest,
+                    existing_salt=existing if isinstance(existing, str) else None,
+                )
         return orig_gen(self, obj, request=request)
 
     cls.generate_request = _wrapped_generate_request
@@ -428,20 +441,25 @@ def _patch_model_runner(mod: Any) -> None:
                             fwd_mode is not None and hasattr(fwd_mode, "is_decode") and fwd_mode.is_decode()
                         )
                         if is_decode:
-                            req_ids = getattr(forward_batch, "_beryl_req_ids", None) or [
-                                str(i) for i in range(int(logits.shape[0]))
-                            ]
+                            req_ids = getattr(forward_batch, "_beryl_req_ids", None) or []
                             req_in_think = getattr(forward_batch, "_beryl_req_in_think", None)
-                            scores = sc.bop.last_scores(len(req_ids))
-                            biases = [
-                                sc.bop.step_request(
-                                    rid,
-                                    float(scores[i]) if i < scores.size else 0.0,
-                                    in_think=bool(req_in_think[i]) if req_in_think and i < len(req_in_think) else True,
-                                )
-                                for i, rid in enumerate(req_ids)
-                            ]
-                            sc.bop.apply_logit_bias(logits, biases, int(think_end_id))
+                            if (
+                                req_ids
+                                and req_in_think is not None
+                                and len(req_ids) == int(logits.shape[0])
+                                and len(req_in_think) == len(req_ids)
+                            ):
+                                scores = sc.bop.last_scores(len(req_ids))
+                                if scores.size >= len(req_ids):
+                                    biases = [
+                                        sc.bop.step_request(
+                                            rid,
+                                            float(scores[i]),
+                                            in_think=bool(req_in_think[i]),
+                                        )
+                                        for i, rid in enumerate(req_ids)
+                                    ]
+                                    sc.bop.apply_logit_bias(logits, biases, int(think_end_id))
             return out
         finally:
             _STATE["active_fb"] = prev_fb
@@ -799,6 +817,7 @@ __all__ = [
     "PatchContract",
     "TokenGate",
     "build_token_gates_for_batch",
+    "compose_cache_salt",
     "detect_sglang_version",
     "env_bga_path",
     "env_body_field",
