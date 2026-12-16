@@ -18,6 +18,16 @@ That approach carries five steep hidden taxes:
 4. **Brutal upgrade friction.** Whenever an upstream lab releases a minor checkpoint update, the entire community waits hours for someone with multi-GPU RAM to dequantize, edit, re-quantize, and re-upload another 100–400 GB archive.
 5. **No multi-tenant switching.** A serving cluster cannot offer stock and steered behavior simultaneously without loading two full copies of the model into VRAM.
 
+The four common ways to ship a behavior change, side by side:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/paradigm-comparison-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/paradigm-comparison-light.svg">
+    <img src="assets/paradigm-comparison-light.svg" alt="Weight-space editing, forked runtimes and engine-bound steering compared with a portable gated sidecar" width="100%">
+  </picture>
+</p>
+
 ---
 
 ## 2. The Beryl Approach: One Tiny Sidecar in the Residual Stream
@@ -79,8 +89,9 @@ When stacking multiple axes (e.g., false-refusal recovery, conciseness, anti-syc
 ### 4.4 Built-In Read-Only Probes (`BOP1` / `.bop`)
 Not every control task should mutate hidden states. Empirically, steering mid-layer activations to stop reasoning loops introduces trajectory variance ("butterfly effect") on long greedy chains.
 
-Instead, Beryl pairs `.bga` with a **read-only overthinking probe** (`BOP1` / `.bop`) sharing the exact same site indexing:
+Instead, `.bga` containers can also carry a **read-only overthinking probe** (`BOP1`, or standalone `.bop`) sharing the exact same site indexing:
 - Taps attention outputs read-only (`0-ULP` hidden states) and applies a bounded, reversible soft logit nudge solely to `</think>` once sustained looping is confirmed.
+- Can be embedded alongside residual axes in a single `.bga`, or packaged on its own as a compact ~50 KB probe-only `.bga`.
 
 ---
 
@@ -108,3 +119,33 @@ Before shipping or publishing any `.bga` sidecar, Beryl evaluates **Stock vs. We
 | **3. Steering Efficacy & Stability** | Over-refusal recovery rate, reasoning-token compression vs. accuracy, residual norm distortion | High target efficacy with norm distortion `< 1e-5` (FP32) and zero format/repetition collapse |
 | **4. Serving & Speculation Efficiency** | Decode `tok/s` (`c=1` and high concurrency), TTFT, MTP/DFlash mean accepted tokens, mixed-batch isolation | `< 1%` latency overhead; preserves stock draft acceptance; zero cross-slot cache leakage |
 | **5. Multi-Axis Non-Interference** | Single-axis vs. simultaneous multi-axis + `.bop` coexistence delta | Orthogonalized axes compose without degrading one another |
+
+---
+
+## 7. Protocol History: BGA1 → BGA2 → BGA3
+
+- **BGA1 (`ver = 1`)**: single-axis runtime Fisher-LDA detector with linear directional projection removal.
+- **BGA2 (`ver = 2`)**: 1–4 OR-gated linear axes, single-pass register residency, hot-reload safe, per-request `token_gate` isolation across continuous batches.
+- **BGA3 (`ver = 3`)**:
+  - norm-preserving spherical geodesic rotation (`||y'||_2 == ||y||_2`) alongside linear projection, per axis;
+  - up to 8 orthogonalized axes in one sidecar;
+  - stage masks (`Prefill`, `Think`, `Answer` bits in `token_gate`);
+  - cross-layer multi-site / EMA gating (`BGX3`) against single-layer false positives on borderline technical text;
+  - coexistence with built-in read-only `BOP1` overthinking probes (`</think>` logit controller).
+
+---
+
+## 8. Related Open-Source Work
+
+Beryl builds on existing steering research rather than replacing it; the difference is mostly where it runs and how it is gated.
+
+| Project | Runtime | Gating and fidelity | Scope |
+|---|---|---|---|
+| [`IBM/activation-steering`](https://github.com/IBM/activation-steering) (CAST) | PyTorch / HF hooks | conditional activation steering | research library, not fused for serving |
+| [`chili-lab/Spherical-Steering`](https://github.com/chili-lab/Spherical-Steering) | PyTorch / HF hooks | norm-preserving geodesic rotation, vMF gate | research reference implementation |
+| [`ZJU-REAL/EasySteer`](https://github.com/ZJU-REAL/EasySteer) | patched vLLM fork | persistent in-graph buffers, mostly static `direct` / `erase` | vLLM only, broad research suite |
+| [`IBM/vLLM-Hook`](https://github.com/IBM/vLLM-Hook) | vLLM plugin | programmable activation hooks | vLLM-only observability and intervention |
+| [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) `--control-vector` | llama.cpp (GGUF) | unconditional additive vector | always on, GGUF only |
+| [`antirez/ds4`](https://github.com/antirez/ds4) | bespoke native engine | unconditional directional projection | one runtime, per-model vectors |
+| [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) | custom single-model kernel | single-axis runtime Fisher-LDA gate | inspiration for gated ablation, one architecture |
+| Beryl | vLLM v1, SGLang, llama.cpp, Ollama, mlx-lm, oMLX, CUDA, Metal 4 | 0-ULP gated multi-axis linear / spherical, BGX3 consensus, SVD protected subspaces, cache isolation | portable sidecar format with zero-fork plugins |
