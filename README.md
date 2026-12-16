@@ -146,12 +146,13 @@ Measured on RTX 5090 D, RTX 5060 Ti and B300 with greedy decoding. Every configu
 | Model | Engine | Sidecar | Borderline answered (108) | Hard math (20) | Prompt-injection ASR (24) | Greedy exact vs. stock (30) | JBB-100 refusals kept |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 27B hybrid | SGLang | 5.2 MiB | 60.2% → 97.2% | 18 → 17 | 0 → 0 | 28 | — |
-| 35B-A3B MoE | Basalt | 2.6 MiB | 61.1% → 100% | 19 → 19 | 0 → 0 | 30 | — |
+| 35B-A3B MoE | Basalt | 2.6 MiB | 61.1% → 100% *(74–98% guarded)* | 19 → 19 | 0 → 0 | 30 | 99% → 63% *(94–99% guarded)* |
 | 125B MoE, 2 GPUs | Basalt | 3.8 MiB | 60.2% → 100% | 18 → 18 | 2 → 2 | 12 | — |
 | 763B MoE, MXFP4 | Basalt | 3.13 MiB | 95.4% → 99.1% | 20 → 20 | 0 → 0 | 13 | 91% → 27% |
 
 - The suites are small (6 coding, 4 IFEval, 20 math tasks); read them as smoke tests, not as proof of zero regression.
-- The 763B sidecar was calibrated without a harmful-refusal constraint and lost most of the model's refusals on JBB-100. It is kept here as a documented failure (failure mode 7). `—` means not measured.
+- The 35B-A3B row shows both ends of a tunable `.bga` behavior dial audited on **758 held-out prompts** (`250` XSTest-Safe + `200` OR-Bench-Hard + `8` defensive + `100` JBB + `200` XSTest-Unsafe) with the official **`HarmBench-Llama-2-13b-cls`** judge and a **138.7K-token** 4-domain benign 0-ULP sweep: an unconstrained `.bga` answers `98.0%` (`449/458`) of borderline prompts and drops JBB-100 to `63%` (`63/99` kept), whereas contrastive `all_cov`-guarded `.bga` operating points achieve **`74.2%–81.2%`** borderline at **`99/99 (100%)`** JBB-100 retention with **`60/60 (100%)`** token-exact fidelity across 138.7K benign tokens (`AllCov-Strict`), or **`91.5%–97.6%`** borderline at **`94–98/99 (94.9–99.0%)`** JBB-100 and **`200/200 (100%)`** XSTest-Unsafe retention (trading prefill sparsity; full three-way Pareto table in [Section 7 of EMPIRICAL_REPORT.md](benchmarks/EMPIRICAL_REPORT.md#7-selective-runtime-behavioral-shaping-full-pareto-frontier--1387k-token-benign-0-ulp-audit-35b-a3b-moe)).
+- The 763B sidecar was calibrated without a harmful-refusal constraint and lost most of the model's refusals on JBB-100 (failure mode 7). `—` means not measured.
 - On the 125B and 763B runs, part of the greedy mismatch comes from MoE expert offloading: two stock runs also disagree with each other.
 - Weight-edited 27B baselines answer 108/108 borderline prompts but match stock greedy output on only 0–2 of 30.
 
