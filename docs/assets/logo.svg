@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Beryl">
+  <!-- 平面祖母绿斜切晶面图标，由 15 个共线多边形切面构成 -->
+  <defs>
+    <linearGradient id="f2" gradientUnits="userSpaceOnUse" x1="144.32" y1="66.35" x2="122.87" y2="53.61">
+      <stop offset="0%" stop-color="#33b788"/>
+      <stop offset="100%" stop-color="#26ca91"/>
+    </linearGradient>
+    <linearGradient id="f5" gradientUnits="userSpaceOnUse" x1="102.08" y1="119.74" x2="127.9" y2="119.64">
+      <stop offset="0%" stop-color="#029165"/>
+      <stop offset="100%" stop-color="#128c68"/>
+    </linearGradient>
+    <linearGradient id="f9" gradientUnits="userSpaceOnUse" x1="187.08" y1="143.03" x2="179.41" y2="94.96">
+      <stop offset="0%" stop-color="#20b580"/>
+      <stop offset="100%" stop-color="#26c58e"/>
+    </linearGradient>
+  </defs>
+  <polygon points="86.98,35.71 150.56,7.0 113.26,73.34" fill="#a4f1cc" stroke="#a4f1cc" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="150.56,7.0 127.8,94.16 113.26,73.34" fill="url(#f2)" stroke="url(#f2)" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="86.98,35.71 94.07,107.49 45.97,191.58" fill="#088e66" stroke="#088e66" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="86.98,35.71 113.26,73.34 94.07,107.49" fill="#2ac890" stroke="#2ac890" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="113.26,73.34 127.8,94.16 102.36,191.58" fill="url(#f5)" stroke="url(#f5)" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="113.26,73.34 102.36,191.58 94.07,107.49" fill="#089067" stroke="#089067" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="45.97,191.58 94.07,107.49 102.36,191.58" fill="#06513d" stroke="#06513d" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="127.8,94.16 184.4,94.16 167.99,123.9" fill="#45d69e" stroke="#45d69e" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="184.4,94.16 197.73,141.33 167.99,123.9" fill="url(#f9)" stroke="url(#f9)" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="127.8,94.16 167.99,123.9 147.48,167.8" fill="#1dbf86" stroke="#1dbf86" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="167.99,123.9 197.73,141.33 147.48,167.8" fill="#088f67" stroke="#088f67" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="102.36,191.58 197.73,141.33 153.23,191.58" fill="#32ca92" stroke="#32ca92" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="197.73,141.33 210.03,191.58 153.23,191.58" fill="#a4f0ce" stroke="#a4f0ce" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="102.36,191.58 153.23,191.58 102.36,249.0" fill="#08946a" stroke="#08946a" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+  <polygon points="153.23,191.58 210.03,191.58 102.36,249.0" fill="#12b27e" stroke="#12b27e" stroke-width="0.35" stroke-linejoin="miter" stroke-miterlimit="2"/>
+</svg>

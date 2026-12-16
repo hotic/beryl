@@ -1,4 +1,14 @@
-# Beryl
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Beryl" width="96">
+</p>
+
+<h1 align="center">Beryl</h1>
+
+<p align="center">
+  0-ULP conditional runtime activation steering protocol &amp; toolkit
+</p>
+
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 **Beryl** is an engine-agnostic, **0-ULP conditional runtime activation steering** protocol and reference toolkit (**BGA — Beryl Gated Activation**, versions v1–v3) with built-in read-only residual-stream probes (`BOP1`).
 
