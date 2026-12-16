@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-and-cpp-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Beryl core and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run core protocol, ops, probes, and calibration tests
+        run: pytest -v tests/
+
+      - name: Run zero-dependency SGLang protocol & ASGI contract tests
+        run: python -m unittest discover -s backends/triton/tests -p "test_*.py" -v
+
+      - name: Compile-check all Python backends and tools
+        run: |
+          python -m compileall -q python calibration benchmarks backends/triton backends/vllm backends/mlx
+
+      - name: Build and test llama.cpp / ggml C++20 backend (and shared bga_wire.hpp)
+        run: |
+          cmake -S backends/llama-cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/llama-cpp -j
+          ctest --test-dir build/llama-cpp --output-on-failure
+
+  macos-metal-and-cpp:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Beryl core and run tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pytest -v tests/
+
+      - name: Build and test llama.cpp / ggml C++20 backend on macOS
+        run: |
+          cmake -S backends/llama-cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/llama-cpp -j
+          ctest --test-dir build/llama-cpp --output-on-failure
+
+      - name: Compile Apple Metal 4 loader & parity test binary
+        run: |
+          xcrun clang++ -std=c++20 -O2 -Wall -Wextra \
+            -Ibackends/common/include -Ibackends/metal/include -Ibackends/metal/src \
+            backends/metal/src/bga_loader.cpp backends/metal/tests/metal_bga3_parity.mm \
+            -framework Metal -framework Foundation -o /tmp/metal_bga3_parity
