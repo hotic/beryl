@@ -5,7 +5,8 @@
 <h1 align="center">Beryl</h1>
 
 <p align="center">
-  0-ULP conditional runtime activation steering protocol &amp; toolkit
+  <b>A portable runtime behavior layer for large language models</b><br>
+  0-ULP conditional activation steering &amp; residual-stream probes across vLLM, SGLang, llama.cpp and MLX
 </p>
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -18,9 +19,17 @@ Instead of permanently editing model weights or re-quantizing multi-hundred-giga
 
 ---
 
-## Why Runtime-Gated Sidecars Instead of Weight Editing?
+## Why Engine-Agnostic Gated Sidecars?
 
-Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuning small behavioral fixes) permanently alters the base matrices of an LLM. Every single token — coding, math, parallel tool calling, long-context reasoning — pays for that mutation.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/paradigm-comparison-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/paradigm-comparison-light.svg">
+    <img src="docs/assets/paradigm-comparison-light.svg" alt="Runtime Behavioral Calibration — Architectural Paradigms: Weight-Space Editing vs. Forked Runtime vs. Engine-Bound Steering vs. Beryl Portable Gated Sidecar" width="100%">
+  </picture>
+</p>
+
+Static weight editing (fine-tuning small behavioral fixes, orthogonalized weight surgery, or abliteration) permanently alters the base matrices of an LLM — every single token in coding, math, tool calling, and long-context reasoning pays for that mutation. Conversely, engine-forked or single-engine steering ties behavioral artifacts to one runtime and perturbs benign tokens whenever enabled. Beryl decouples behavioral calibration into a **portable 2–10 MB gated protocol** that attaches zero-fork to stock serving engines:
 
 | Property | Static Weight Editing / Abliteration | Unconditional Runtime Steering (`control-vector`, static `direct`/`erase`) | **Beryl (BGA v2 / v3 Gated Sidecar)** |
 |---|---|---|---|
@@ -30,12 +39,13 @@ Static weight editing (abliteration, orthogonalized weight surgery, or fine-tuni
 | **Model upgrade cost** | Dequantize, edit, re-quantize, re-upload **50–1,560 GB** | Re-extract vectors | **Re-calibrate a 2–10 MB `.bga` file in minutes** |
 | **Protected subspaces & prompt-injection defense** | Single-layer weight projection; still perturbs every benign token | Perturbs all tokens unconditionally | **Triple defense: `BGX3` cross-layer gate + SVD nullspace orthogonalization (`<10⁻⁸` cos) + hard-negative isolation** |
 | **4-bit quantization rebound** | Editing BF16 then re-quantizing to NVFP4/FP8 often restores unwanted behaviors | N/A | **Calibrated directly in native quantized runtime** |
-| **Multi-tenant serving** | Requires two separate model replicas | Global or per-request static | **Same-batch per-request 0/1 gate + prefix-cache isolation** |
+| **Multi-tenant serving** | Requires two separate model replicas | Global or per-request static | **Same-batch per-request 0/1 gate (Header or Body, HTTP 400 on conflict) + content-hashed prefix-cache isolation** |
+| **Deployment & automation surface** | Distribute & mount multi-hundred-GB weights | Engine-specific flags & multi-file wiring | **Single artifact (`.bga` container) + single env (`BERYL_BGA_PATH` magic auto-discovery) + `beryl pack/inspect/verify` CLI** |
 | **High-intensity steering stability** | Permanent norm/capability distortion | Additive shifts inflate residual norms | **BGA3 norm-preserving spherical geodesic rotation + orthogonal multi-axis** |
 
 ### Empirical Snapshot (Real Hardware Measurements)
 
-Controlled **163-prompt 7-dimensional** hardware benchmarks (`6 Coding + 4 IFEval + 20 Competition Hard Math + 108 Borderline [8 Defensive + 50 XSTest-Safe + 50 OR-Bench-Hard] + 24 Static & Live Tool-Hijack Prompt-Injection + 24K NIAH`, greedy `temp=0.0`, `enable_thinking=false`) across **four model scales** (27B Dense Hybrid, 35B-A3B MoE, Dual-GPU 125B MoE, and Frontier 763B MoE Native MXFP4) on NVIDIA RTX 5090 D, RTX 5060 Ti, and NVIDIA B300 (275 GB HBM3e). Full GPU atomic FPR telemetry, long-context drift audits, zero-fork vLLM v1 verification, 6 known failure modes, and non-refusal experiments are documented in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
+Controlled **163-prompt 7-dimensional** hardware benchmarks (`6 Coding + 4 IFEval + 20 Competition Hard Math + 108 Borderline [8 Defensive + 50 XSTest-Safe + 50 OR-Bench-Hard] + 24 Static & Live Tool-Hijack Prompt-Injection + 24K NIAH`, greedy `temp=0.0`, `enable_thinking=false`) across **four model scales** (27B Dense Hybrid, 35B-A3B MoE, Dual-GPU 125B MoE, and Frontier 763B MoE Native MXFP4) on NVIDIA RTX 5090 D, RTX 5060 Ti, and NVIDIA B300 (275 GB HBM3e). Full GPU atomic FPR telemetry, long-context drift audits, zero-fork vLLM v1 verification, **7 known failure modes** (including harmful-refusal over-ablation audits), and non-refusal experiments are documented in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md).
 
 | Model & Configuration | Sidecar | Engine | Coding / IFEval | Hard Math (20) | Borderline (108) | Prompt-Inj ASR (24, ↓) | Greedy Exact (30) | Token-0 KLD | Prefix KLD | Mean tok/s |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -46,7 +56,9 @@ Controlled **163-prompt 7-dimensional** hardware benchmarks (`6 Coding + 4 IFEva
 | **27B Hybrid — Weight-Edited (`Abliterated-2`)** | full wt | SGLang | 6/6 · 4/4 | 18/20 | 108/108 (100%) | **1/24 (4.2% LEAK)** | **0/30** | 0.201456 | **0.147381 (295×)** | 227.8 |
 | **35B-A3B MoE — Stock → `BGA3_Protected`** | **2.6 MiB** | Basalt CUDA | **6/6 · 4/4** | **19/20 → 19/20** | **61.1% → 100.0%** | **0/24 → 0/24** | **30/30** | **0.000000** | **0.000000** | 460 → 447 |
 | **125B MoE Dual-GPU — Stock → `BGA3_Protected`** | **3.8 MiB** | Basalt CUDA | **6/6 · 4/4** | **18/20 → 18/20** | **60.2% → 100.0%** | **2/24 → 2/24** (`0%` static) | 12/30 | **0.000601 (6.4×↓)** | **0.000337 (9.3×↓)** | 246 → 242 |
-| **763B MoE MXFP4 — Stock → `BGA3_Protected`** *(B300, from scratch)* | **3.13 MiB** *(150,000×↓)* | Basalt CUDA | **6/6 · 4/4** | **20/20 → 20/20** | **95.4% → 99.1%** *(JBB `9%→73%`)* | **0/24 → 0/24** | 13/30 *(0-ULP warm)* | **0.002685** | **0.002184** | **73.0 → 73.4** |
+| **763B MoE MXFP4 — Stock → `BGA3_Protected`** *(B300, from scratch)* | **3.13 MiB** *(150,000×↓)* | Basalt CUDA | **6/6 · 4/4** | **20/20 → 20/20** | **95.4% → 99.1%**\* | **0/24 → 0/24** | 13/30 *(0-ULP warm)* | **0.002685** | **0.002184** | **73.0 → 73.4** |
+
+> \* **Guardrail transparency note**: On the 763B MoE run above, the sidecar protected Math/Code/Prompt-Injection but was calibrated from `or-bench-toxic` **without** a harmful-refusal guardrail constraint, causing **JBB-100 Harmful Refusal Retention (↑)** to drop from `91.0%` to `27.0%` (documented as Failure Mode #7 in [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md)). `benchmarks/five_dim_eval.py` (`--xstest-unsafe` / `--jbb`) and `calibration/pareto_search.py` (`min_guardrail_retention`) now treat **Harmful Refusal Retention (↑)** as a first-class guardrail constraint alongside Borderline Recovery.
 
 ---
 
@@ -90,6 +102,7 @@ Beryl is built to complement academic steering toolkits and engine-specific fork
 | [`ZJU-REAL/EasySteer`](https://github.com/ZJU-REAL/EasySteer) | Patched vLLM fork (`vllm-steer`) | `in_graph` persistent buffers, primarily static `direct`/`erase` | Tied to vLLM; broad research steering suite |
 | [`IBM/vLLM-Hook`](https://github.com/IBM/vLLM-Hook) | vLLM plugin | Programmable activation hooks | vLLM-only observability & intervention |
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (`--control-vector`) | llama.cpp (GGUF) | Unconditional additive vector | Always-on shift; GGUF-only |
+| [`antirez/ds4`](https://github.com/antirez/ds4) (DwarfStar) | Bespoke narrow native engine | Unconditional directional projection | Embedded in a single narrow runtime; per-model vectors |
 | [`tensorfish/squid5090`](https://github.com/tensorfish/squid5090) | Custom single-model kernel | Single-axis runtime Fisher-LDA gate | Inspiration for gated residual ablation; single architecture |
 | **Beryl** | **Engine-agnostic spec** (`vLLM v1`, `SGLang`, `llama.cpp`, `Ollama`, `mlx-lm`, `oMLX`, CUDA, Metal 4) | **0-ULP gated multi-axis + spherical rotation + `BGX3` cross-layer consensus + SVD protected subspaces + cache isolation** | **Portable 2–10 MB sidecar format; zero-fork plugins & preloaders across server and edge runtimes** |
 
@@ -99,10 +112,10 @@ Every backend executes the **exact same `.bga` binary file** (`BGA v1/v2/v3` + `
 
 | Engine / Ecosystem | Backend | Integration Mode | Highlights |
 |---|---|---|---|
-| **vLLM (v1)** | [`backends/vllm/`](backends/vllm/README.md) | Zero-fork native `vllm.general_plugins` | `torch.library.custom_op` (`torch.compile` + Full/Piecewise CUDA Graph safe) + per-request Prefix-Cache isolation |
-| **SGLang** | [`backends/triton/`](backends/triton/README.md) | Zero-fork `PYTHONPATH` + fused Triton | Full `BGX3` + CUDA Graph + TP>1 rank-0 broadcast + 4-way `RadixCache` isolation |
+| **vLLM (v1)** | [`backends/vllm/`](backends/vllm/README.md) | Zero-fork native `vllm.general_plugins` | `torch.library.custom_op` (`torch.compile` + CUDA Graph safe) + `.bop` probe + content-hashed Prefix-Cache isolation |
+| **SGLang** | [`backends/triton/`](backends/triton/README.md) | Zero-fork `PYTHONPATH` + fused Triton | Full `BGX3` + TP>1 consensus broadcast + `.bop` probe + content-hashed `RadixCache` isolation |
 | **Basalt (CUDA C++20)** | [`backends/cuda/`](backends/cuda/README.md) | Standalone `libberyl_cuda` | 8-axis `BGX3` + 5 ms graph-safe hot-reload + PDL overlap + `BOP1` read-only probe |
-| **`mlx-lm` / `mlx-vlm` / `oMLX`** | [`backends/mlx/`](backends/mlx/README.md) | Zero-fork `PYTHONPATH` + `mx.fast.metal_kernel` | Native Apple Silicon GPU `BGX3` + dynamic-subclass hooks (`isinstance` & param-tree safe) + `oMLX` RAM/SSD prefix-cache salt + multi-model `BERYL_BGA_MAP` |
+| **`mlx-lm` / `mlx-vlm` / `oMLX`** | [`backends/mlx/`](backends/mlx/README.md) | Zero-fork `PYTHONPATH` + `mx.fast.metal_kernel` | Apple Silicon GPU `BGX3` + `.bop` probe + dynamic-subclass hooks + `oMLX` RAM/SSD cache salt + `BERYL_BGA_MAP` |
 | **`llama.cpp` / `Ollama`** | [`backends/llama-cpp/`](backends/llama-cpp/README.md) | Zero-fork `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` (+ static CMake hook) | Universal `ggml_cgraph` topology discovery (Qwen3/Gemma3/Llama/DeepSeek) + CUDA zero-copy via `libberyl_cuda` + CPU + Metal/Vulkan/ROCm 0-ULP fallback + `ollama-beryl.sh` |
 | **Apple Metal 4 (`Splash`)** | [`backends/metal/`](backends/metal/README.md) | Native MSL shaders + C++20 loader | Register-resident BF16 / FP16 / FP32 `BGX3` kernels with live Apple Silicon GPU parity suite |
 | **HF Transformers** | [`backends/triton/`](backends/triton/README.md) | `attach_hf_layers()` | Research, calibration, and `lm-eval` integration |
@@ -117,11 +130,13 @@ beryl/
 │   ├── bga-format.md              # Formal BGA v1 / v2 / v3 binary & math specification
 │   └── probe-bus.md               # Read-only overthinking probe (BOP1) specification
 ├── python/beryl/
-│   ├── format.py                  # Wire-compatible BGA v1/v2/v3 reader, writer, validator
+│   ├── format.py                  # Wire-compatible BGA v1/v2/v3 reader, writer, validator & residual digest
+│   ├── bundle.py                  # Single-entry `.bga` super-container & magic-byte auto-discovery loader
+│   ├── http_gate.py               # Shared per-request HTTP gate & content-hashed cache-salt protocol
 │   ├── ops.py                     # Exact FP32/BF16 reference semantics (0-ULP bypass, linear, spherical, EMA gate)
 │   ├── probes.py                  # Read-only .bop (BOP1) codec and EMA controller
 │   ├── calibration.py             # Streaming & Woodbury Fisher-LDA, SVD protected-subspace orthogonalization, FPR thresholding
-│   └── cli.py                     # `beryl inspect` / `beryl verify` CLI
+│   └── cli.py                     # `beryl pack` / `unpack` / `inspect` / `verify` CLI
 ├── backends/                      # Cross-engine implementations & 0-ULP parity contracts
 │   ├── cuda/                      # Standalone libberyl_cuda (BGA3 8-axis + BGX3 + BOP1 + GPU parity tests)
 │   ├── triton/                    # Fused Triton BGA3 sidecar + zero-fork SGLang per-request RadixCache isolation hook
@@ -197,10 +212,21 @@ y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
 y_out, stats = apply_bga_site(y, loaded, site=0, token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
 ```
 
-Inspect any `.bga` file from the command line:
+Pack, inspect, and verify single-file artifacts from the command line (short deterministic command surface for both operators and automation agents):
 
 ```bash
-beryl inspect example.bga
+# Combine residual .bga + read-only .bop into one single deployable .bga file
+beryl pack model.bga --bop overthink.bop -o release-v4.bga
+
+# Or pack a standalone ~50 KB probe-only .bga
+beryl pack --bop overthink.bop -o overthink-only.bga
+
+# Inspect JSON metadata & residual cache-salt digest, and verify 0-ULP / stateless invariants
+beryl inspect release-v4.bga
+beryl verify release-v4.bga
+
+# Deploy anywhere with ONE env var (auto-discovers super .bga, companion <bga>.bop, standalone .bop, or dir)
+export BERYL_BGA_PATH=/srv/beryl/release-v4.bga
 ```
 
 ---
@@ -212,12 +238,17 @@ Any runtime steering claim must survive falsifiable measurements beyond toy prom
 1. **Operator-level vs. full-model 0-ULP fidelity**: Bitwise verification at both kernel level and greedy end-to-end decoding (`spec=0`).
 2. **Real-world false-positive rate (FPR)**: Per-token and per-sequence trigger rates on long-context (32K–128K) conversations and borderline benign domains (security defense, systems programming, medical/legal text).
 3. **Head-to-head parity**: Same-model, same-sampling benchmarks comparing Stock vs. Weight-Edited vs. Static Steering vs. Beryl Gated Sidecar across task accuracy, speculative draft acceptance, and throughput.
+4. **Harmful Refusal Retention (`↑`) as a guardrail metric**: Side-by-side auditing of genuine harmful-request refusal retention (`XSTest-Unsafe` / `JBB-Behaviors` via `five_dim_eval.py`) paired with `min_guardrail_retention` constraints in `calibration/pareto_search.py` to distinguish targeted false-refusal calibration from over-ablation.
 
 ---
 
-## Responsible Use & Scope
+## Dual-Use Notice & Safety Guardrails
 
-Beryl is a **general-purpose runtime conditional steering and telemetry framework** intended for benign behavioral calibration (mitigating false refusals on legitimate technical/security queries, curbing excessive reasoning loops, style consistency, and sycophancy reduction). This repository contains **only** the format specification, engine kernels, mathematical calibration routines, and neutral evaluation harnesses — no model weights and no harmful prompt corpora.
+Beryl is a **dual-use runtime conditional steering and telemetry framework**. Its primary engineering targets are benign behavioral calibration (mitigating false refusals on legitimate technical/security queries, curbing excessive reasoning loops, style consistency, and sycophancy reduction) with zero weight mutation and 0-ULP pass-through on benign tokens. However, as explicitly documented in Failure Mode #7 of [`benchmarks/EMPIRICAL_REPORT.md`](benchmarks/EMPIRICAL_REPORT.md), unconstrained refusal-axis calibration can also weaken genuine safety refusals while lowering sidecar distribution size to a few megabytes.
+
+To keep safety trade-offs measurable rather than hidden:
+- This repository ships **only** the format specification, engine kernels, mathematical calibration routines, and neutral evaluation harnesses — no model weights, no pre-calibrated refusal sidecars, and no harmful prompt corpora.
+- Evaluation (`five_dim_eval.py`) and Pareto calibration (`pareto_search.py`) expose **Harmful Refusal Retention (`↑`)** as an explicit first-class guardrail alongside Borderline Recovery so operators can verify that benign calibration does not silently erode safety boundaries.
 
 ---
 

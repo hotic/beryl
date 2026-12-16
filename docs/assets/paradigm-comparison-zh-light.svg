@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 452" role="img" aria-label="推理时行为校准：四种系统架构范式对比">
+  <defs>
+    <marker id="arr-muted" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.2L6.5 4L1 6.8" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-warn" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.2L6.5 4L1 6.8" fill="none" stroke="#d97706" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-ok" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.2L6.5 4L1 6.8" fill="none" stroke="#059669" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <linearGradient id="beryl-top" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <clipPath id="hero-clip">
+      <rect x="704" y="72" width="276" height="366" rx="12"/>
+    </clipPath>
+  </defs>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <!-- Header -->
+    <text x="20" y="29" font-size="17" font-weight="700" fill="#0f172a">推理时行为校准 — 四种系统架构范式对比</text>
+    <text x="20" y="50" font-size="12" font-weight="400" fill="#475569">面向风格校准、防过度思考、反迎合与误拒答缓解等通用行为调控场景</text>
+
+    <!-- Card 1: Weight-Space Editing -->
+    <rect x="20" y="72" width="214" height="366" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <rect x="34" y="86" width="26" height="18" rx="4" fill="#e2e8f0"/>
+    <text x="47" y="98.5" text-anchor="middle" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#475569">01</text>
+    <text x="34" y="124" font-size="14" font-weight="700" fill="#0f172a">静态权重改写</text>
+    <text x="34" y="141" font-size="11" fill="#64748b">离线微调 / 权重矩阵手术</text>
+
+    <!-- Card 1 Topology (y = 154..304) -->
+    <rect x="34" y="154" width="186" height="58" rx="7" fill="#fff7ed" stroke="#f59e0b" stroke-width="1.2"/>
+    <rect x="44" y="164" width="22" height="3.5" rx="1.5" fill="#f59e0b" opacity="0.55"/>
+    <rect x="70" y="164" width="38" height="3.5" rx="1.5" fill="#f59e0b" opacity="0.3"/>
+    <rect x="112" y="164" width="28" height="3.5" rx="1.5" fill="#f59e0b" opacity="0.55"/>
+    <rect x="144" y="164" width="46" height="3.5" rx="1.5" fill="#f59e0b" opacity="0.25"/>
+    <text x="127.0" y="186" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9a3412">改写后的整套权重</text>
+    <text x="127.0" y="202" text-anchor="middle" font-size="10" fill="#c2410c">50 – 1,560 GB 完整分叉重压</text>
+
+    <line x1="127.0" y1="212" x2="127.0" y2="262" stroke="#d97706" stroke-width="1.5" stroke-dasharray="3.5 2.5" marker-end="url(#arr-warn)"/>
+    <rect x="44" y="226" width="166" height="18" rx="9" fill="#f8fafc"/>
+    <text x="127.0" y="238.5" text-anchor="middle" font-size="9.8" font-weight="600" fill="#c2410c">所有 token 均承受永久偏移</text>
+
+    <rect x="34" y="266" width="186" height="38" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="127.0" y="289" text-anchor="middle" font-size="11.2" font-weight="600" fill="#1e293b">标准推理引擎</text>
+
+    <line x1="34" y1="322" x2="220" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+    <circle cx="38" cy="342.5" r="3.6" fill="#d97706"/>
+    <text x="50" y="346" font-size="11.1" font-weight="500" fill="#334155">每次更新重传 50–1,560 GB</text>
+    <circle cx="38" cy="374.5" r="3.6" fill="#dc2626"/>
+    <text x="50" y="378" font-size="11.1" font-weight="500" fill="#334155">全局 KL 漂移，伤投机草稿头</text>
+    <circle cx="38" cy="406.5" r="3.6" fill="#64748b"/>
+    <text x="50" y="410" font-size="11.1" font-weight="500" fill="#334155">引擎通用，但分发迭代极重</text>
+
+    <!-- Card 2: Forked Runtime -->
+    <rect x="248" y="72" width="214" height="366" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <rect x="262" y="86" width="26" height="18" rx="4" fill="#e2e8f0"/>
+    <text x="275" y="98.5" text-anchor="middle" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#475569">02</text>
+    <text x="262" y="124" font-size="14" font-weight="700" fill="#0f172a">魔改主流引擎</text>
+    <text x="262" y="141" font-size="11" fill="#64748b">Fork 引擎源码侵入式打补丁</text>
+
+    <!-- Card 2 Topology (y = 154..304) -->
+    <rect x="262" y="154" width="186" height="34" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="355.0" y="175" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">原版权重（零改动）</text>
+
+    <line x1="355.0" y1="188" x2="355.0" y2="208" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arr-muted)"/>
+
+    <rect x="262" y="212" width="186" height="46" rx="7" fill="#fff7ed" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="355.0" y="232" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9a3412">魔改版引擎分支</text>
+    <text x="355.0" y="248" text-anchor="middle" font-size="10" fill="#c2410c">侵入式修改模型层与状态缓存</text>
+
+    <line x1="322" y1="258" x2="322" y2="276" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="2.5 2.5"/>
+    <text x="330" y="271.5" font-size="9.5" fill="#c2410c">≠ 版本割裂</text>
+    <rect x="262" y="278" width="186" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3.5 2.5"/>
+    <text x="355.0" y="294.5" text-anchor="middle" font-size="10.2" fill="#94a3b8">官方上游 (vLLM / SGLang)</text>
+
+    <line x1="262" y1="322" x2="448" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+    <circle cx="266" cy="342.5" r="3.6" fill="#d97706"/>
+    <text x="278" y="346" font-size="11.1" font-weight="500" fill="#334155">生产环境必须替换原版引擎</text>
+    <circle cx="266" cy="374.5" r="3.6" fill="#d97706"/>
+    <text x="278" y="378" font-size="11.1" font-weight="500" fill="#334155">多为全局静态 / 常驻偏移</text>
+    <circle cx="266" cy="406.5" r="3.6" fill="#dc2626"/>
+    <text x="278" y="410" font-size="11.1" font-weight="500" fill="#334155">锁死魔改分支，上游升级难</text>
+
+    <!-- Card 3: Engine-Bound Steering -->
+    <rect x="476" y="72" width="214" height="366" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+    <rect x="490" y="86" width="26" height="18" rx="4" fill="#e2e8f0"/>
+    <text x="503" y="98.5" text-anchor="middle" font-size="10" font-weight="700" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#475569">03</text>
+    <text x="490" y="124" font-size="14" font-weight="700" fill="#0f172a">单引擎内置引导</text>
+    <text x="490" y="141" font-size="11" fill="#64748b">绑定单一垂直 / 自研引擎</text>
+
+    <!-- Card 3 Topology (y = 154..304) -->
+    <rect x="490" y="154" width="186" height="34" rx="7" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+    <text x="583.0" y="175" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">原版权重（零改动）</text>
+
+    <line x1="583.0" y1="188" x2="583.0" y2="208" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arr-muted)"/>
+
+    <rect x="490" y="212" width="186" height="46" rx="7" fill="#fff7ed" stroke="#f59e0b" stroke-width="1.2"/>
+    <text x="583.0" y="232" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9a3412">单一垂直专属引擎</text>
+    <text x="583.0" y="248" text-anchor="middle" font-size="10" fill="#c2410c">内置常驻向量投影</text>
+
+    <rect x="490" y="272" width="186" height="32" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3.5 2.5"/>
+    <text x="583.0" y="286.5" text-anchor="middle" font-size="9.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#94a3b8">vLLM / SGLang / Ollama / MLX</text>
+    <text x="583.0" y="298.5" text-anchor="middle" font-size="9.2" fill="#94a3b8">(无法接入)</text>
+
+    <line x1="490" y1="322" x2="676" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+    <circle cx="494" cy="342.5" r="3.6" fill="#059669"/>
+    <text x="506" y="346" font-size="11.1" font-weight="500" fill="#334155">向量产物轻量，免改权重</text>
+    <circle cx="494" cy="374.5" r="3.6" fill="#d97706"/>
+    <text x="506" y="378" font-size="11.1" font-weight="500" fill="#334155">无条件偏移，良性 token 受扰</text>
+    <circle cx="494" cy="406.5" r="3.6" fill="#dc2626"/>
+    <text x="506" y="410" font-size="11.1" font-weight="500" fill="#334155">锁死单一引擎，主流不可用</text>
+
+    <!-- Card 4 (Hero): Beryl Portable Gated Sidecar -->
+    <rect x="704" y="72" width="276" height="366" rx="12" fill="#f0fdf8" stroke="#10b981" stroke-width="1.6"/>
+    <rect x="704" y="72" width="276" height="4" fill="url(#beryl-top)" clip-path="url(#hero-clip)"/>
+    <rect x="716" y="86" width="48" height="18" rx="4" fill="#059669"/>
+    <text x="740" y="98.5" text-anchor="middle" font-size="9.8" font-weight="800" letter-spacing="0.6" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#ffffff">BERYL</text>
+    <text x="716" y="124" font-size="14.5" font-weight="700" fill="#064e3b">通用门控旁路协议</text>
+    <text x="716" y="141" font-size="11" font-weight="500" fill="#047857">引擎无关的 .bga 便携挂件</text>
+
+    <!-- Card 4 Topology (y = 154..304) -->
+    <!-- Left input: Stock Weights (x=716..834, w=118) -->
+    <rect x="716" y="154" width="118" height="40" rx="7" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.1"/>
+    <text x="775" y="171.5" text-anchor="middle" font-size="11.2" font-weight="700" fill="#064e3b">原版权重</text>
+    <text x="775" y="186" text-anchor="middle" font-size="9.8" fill="#047857">100% 零改动</text>
+
+    <!-- Centered plus sign with generous 16px channel -->
+    <text x="842" y="178.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#059669">+</text>
+
+    <!-- Right input: .bga Sidecar (x=850..968, w=118) -->
+    <rect x="850" y="154" width="118" height="40" rx="7" fill="#059669"/>
+    <text x="909" y="171.5" text-anchor="middle" font-size="11.4" font-weight="700" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#ffffff">.bga 旁路</text>
+    <text x="909" y="186" text-anchor="middle" font-size="9.8" font-weight="600" fill="#d1fae5">2–10 MB · BGA3</text>
+
+    <!-- Connectors into Beryl Zero-Fork Bus -->
+    <line x1="775" y1="194" x2="775" y2="209" stroke="#059669" stroke-width="1.4" marker-end="url(#arr-ok)"/>
+    <line x1="909" y1="194" x2="909" y2="209" stroke="#059669" stroke-width="1.4" marker-end="url(#arr-ok)"/>
+
+    <!-- Beryl Zero-Fork Bus -->
+    <rect x="716" y="212" width="252" height="25" rx="6" fill="#d1fae5" stroke="#10b981" stroke-width="1.2"/>
+    <text x="842.0" y="228" text-anchor="middle" font-size="10.4" font-weight="700" fill="#065f46">零 Fork 挂钩 · 良性 0-ULP 无损直通</text>
+
+    <!-- Emerald bus rails behind 2x3 engine pills -->
+    <line x1="756.0" y1="237" x2="756.0" y2="280" stroke="#059669" stroke-width="1.3"/>
+    <line x1="842.0" y1="237" x2="842.0" y2="280" stroke="#059669" stroke-width="1.3"/>
+    <line x1="928.0" y1="237" x2="928.0" y2="280" stroke="#059669" stroke-width="1.3"/>
+    <!-- 2x3 Mainstream Engines Grid -->
+    <rect x="716" y="249" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="756.0" y="264.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">vLLM v1</text>
+    <rect x="802" y="249" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="842.0" y="264.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">SGLang</text>
+    <rect x="888" y="249" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="928.0" y="264.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">llama.cpp</text>
+    <rect x="716" y="280" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="756.0" y="295.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">Ollama</text>
+    <rect x="802" y="280" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="842.0" y="295.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">mlx / oMLX</text>
+    <rect x="888" y="280" width="80" height="24" rx="5" fill="#ffffff" stroke="#6ee7b7" stroke-width="1"/><text x="928.0" y="295.4" text-anchor="middle" font-size="9.8" font-weight="600" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" fill="#065f46">CUDA/Metal</text>
+
+    <line x1="716" y1="322" x2="968" y2="322" stroke="#a7f3d0" stroke-width="1"/>
+    <circle cx="722" cy="342.5" r="6" fill="#059669" fill-opacity="0.16"/><path d="M719.2 342.5l1.9 1.9 3.7-3.8" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="734" y="346" font-size="11.1" font-weight="600" fill="#064e3b">仅 2–10 MB 跨引擎便携二进制</text>
+    <circle cx="722" cy="374.5" r="6" fill="#059669" fill-opacity="0.16"/><path d="M719.2 374.5l1.9 1.9 3.7-3.8" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="734" y="378" font-size="11.1" font-weight="600" fill="#064e3b">良性路径严格 0-ULP 逐比特直通</text>
+    <circle cx="722" cy="406.5" r="6" fill="#059669" fill-opacity="0.16"/><path d="M719.2 406.5l1.9 1.9 3.7-3.8" fill="none" stroke="#059669" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="734" y="410" font-size="11.1" font-weight="600" fill="#064e3b">零 Fork 通吃 6+ 原版主流引擎</text>
+  </g>
+</svg>
