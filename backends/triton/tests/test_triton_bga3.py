@@ -421,9 +421,10 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             self.assertTrue(torch.equal(y1_r0[1].view(torch.int32), y1_orig[1].view(torch.int32)))
             self.assertAlmostEqual(float(y1_r0[2, 0].item()), 0.0, places=5)
 
-    def test_super_bga_and_standalone_bop_runtime_0ulp(self) -> None:
+    def test_probe_only_bga_runtime_0ulp_and_lowrank_fail_closed(self) -> None:
         from beryl.bundle import save_bundle
-        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec, save_bop
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankWriteBlock
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
         from beryl_triton.sidecar import BGARuntimeSidecar
 
         n_layers, n_embd = 2, 32
@@ -444,45 +445,60 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             ),
         )
         with tempfile.TemporaryDirectory() as td:
-            p_bop = save_bop(Path(td) / "think.bop", bop)
             p_probe_bga = save_bundle(Path(td) / "think_only.bga", bop=bop)
-            for p in (p_bop, p_probe_bga):
-                rt = BGARuntimeSidecar(p, device="cpu", allow_env_override=False)
-                self.assertFalse(rt.has_residual)
-                self.assertTrue(rt.has_bop)
-                self.assertIsNone(rt.residual_digest)
-                assert rt.bop is not None
+            rt = BGARuntimeSidecar(p_probe_bga, device="cpu")
+            self.assertFalse(rt.has_residual)
+            self.assertTrue(rt.has_bop)
+            self.assertIsNone(rt.residual_digest)
+            assert rt.bop is not None
 
-                y = torch.zeros((2, n_embd), dtype=torch.float32)
-                y[0, 0] = 2.0  # mean z-score = 0.5*2 + 0.5*2 = 2.0 > 1.0
-                y[1, 0] = 0.2  # benign
-                y[0, 5] = float("-0.0")
-                y_ref = y.clone()
+            y = torch.zeros((2, n_embd), dtype=torch.float32)
+            y[0, 0] = 2.0  # mean z-score = 0.5*2 + 0.5*2 = 2.0 > 1.0
+            y[1, 0] = 0.2  # benign
+            y[0, 5] = float("-0.0")
+            y_ref = y.clone()
 
-                rt.apply_site(y, site=0)
-                rt.apply_site(y, site=2)
-                # Read-only BOP probe leaves activations 0-ULP bitwise untouched!
-                self.assertTrue(torch.equal(y.view(torch.int32), y_ref.view(torch.int32)))
+            rt.apply_site(y, site=0)
+            rt.apply_site(y, site=2)
+            # Read-only BOP probe leaves activations 0-ULP bitwise untouched!
+            self.assertTrue(torch.equal(y.view(torch.int32), y_ref.view(torch.int32)))
 
-                scores = rt.bop.last_scores()
-                self.assertAlmostEqual(float(scores[0]), 2.0, places=5)
-                self.assertAlmostEqual(float(scores[1]), 0.2, places=5)
+            scores = rt.bop.last_scores()
+            self.assertAlmostEqual(float(scores[0]), 2.0, places=5)
+            self.assertAlmostEqual(float(scores[1]), 0.2, places=5)
 
-                # Step 1 (< min_think=2) -> 0.0; Step 2 (streak=1) -> 0.0; Step 3 (streak=2) -> bias_init 2.5!
-                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
-                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
-                b3 = rt.bop.step_request("r0", float(scores[0]), in_think=True)
-                self.assertAlmostEqual(b3, 2.5, places=5)
-                # Outside <think> -> strictly 0.0.
-                self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=False), 0.0)
+            # Step 1 (< min_think=2) -> 0.0; Step 2 (streak=1) -> 0.0; Step 3 (streak=2) -> bias_init 2.5!
+            self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
+            self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=True), 0.0)
+            b3 = rt.bop.step_request("r0", float(scores[0]), in_think=True)
+            self.assertAlmostEqual(b3, 2.5, places=5)
+            self.assertEqual(rt.bop.step_request("r0", float(scores[0]), in_think=False), 0.0)
 
-                logits = torch.zeros((2, 16), dtype=torch.float32)
-                logits_ref = logits.clone()
-                rt.bop.apply_logit_bias(logits, [b3, 0.0], think_end_id=7)
-                self.assertAlmostEqual(float(logits[0, 7].item()), 2.5, places=5)
-                # All non-target logits and row 1 remain 0-ULP bitwise identical.
-                self.assertTrue(torch.equal(logits[1].view(torch.int32), logits_ref[1].view(torch.int32)))
-                self.assertEqual(float(logits[0, 6].item()), 0.0)
+            logits = torch.zeros((2, 16), dtype=torch.float32)
+            logits_ref = logits.clone()
+            rt.bop.apply_logit_bias(logits, [b3, 0.0], think_end_id=7)
+            self.assertAlmostEqual(float(logits[0, 7].item()), 2.5, places=5)
+            self.assertTrue(torch.equal(logits[1].view(torch.int32), logits_ref[1].view(torch.int32)))
+            self.assertEqual(float(logits[0, 6].item()), 0.0)
+
+            # Embedded BRL1 low-rank `.bga` must fail closed in BGARuntimeSidecar (use LowRankRuntime).
+            lr = LowRankAdapter(
+                n_layers=n_layers,
+                n_embd=n_embd,
+                blocks=(
+                    LowRankWriteBlock(
+                        site=3,
+                        rank=2,
+                        op_kind=BRL_OP_LOWRANK_SILU,
+                        B=np.zeros((2, n_embd), dtype=np.float32),
+                        b=np.zeros((2,), dtype=np.float32),
+                        U_T=np.zeros((2, n_embd), dtype=np.float32),
+                    ),
+                ),
+            )
+            p_lr_bga = save_bundle(Path(td) / "lowrank_only.bga", lowrank=lr)
+            with self.assertRaises(NotImplementedError):
+                BGARuntimeSidecar(p_lr_bga, device="cpu")
 
     def test_gate_relu_disabled_parity_with_oracle(self) -> None:
         from beryl.format import BGA_FLAG_HAS_DET
@@ -528,6 +544,127 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             self.skipTest("CUDA unavailable")
         self._run_bga3_suite(n_embd=2048, n_axes=4, device="cuda")
         self._run_bga3_suite(n_embd=2048, n_axes=8, device="cuda")
+
+    def test_lowrank_runtime_from_bga_and_boundary_invariants(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.lowrank import (
+            BRL_DTYPE_FP16,
+            BRL_OP_ORTHO_ROT,
+            LowRankAdapter,
+            LowRankRouteProbe,
+            LowRankWriteBlock,
+            make_model_fingerprint,
+        )
+        from beryl_triton.lowrank import LowRankRuntime
+
+        class _ToyAttn(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+        class _ToyMLP(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+        class _ToyLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _ToyAttn()
+                self.mlp = _ToyMLP()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.mlp(self.self_attn(x))
+
+        class _ToyModel(torch.nn.Module):
+            def __init__(self, n_layers: int, n_embd: int) -> None:
+                super().__init__()
+                self.config = types.SimpleNamespace(hidden_size=n_embd)
+                self.model = types.SimpleNamespace(layers=torch.nn.ModuleList([_ToyLayer() for _ in range(n_layers)]))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for layer in self.model.layers:
+                    x = layer(x)
+                return x
+
+        n_layers, n_embd, rank = 2, 32, 4
+        rng = np.random.default_rng(2026)
+        q_col, _ = np.linalg.qr(rng.standard_normal((n_embd, rank)))
+        k_raw = rng.standard_normal((rank, rank)) * 0.4
+        skew = 0.5 * (k_raw - k_raw.T)
+        eye = np.eye(rank)
+        r_mat = np.linalg.solve(eye + skew, eye - skew)
+        blk = LowRankWriteBlock(
+            site=3,
+            rank=rank,
+            op_kind=BRL_OP_ORTHO_ROT,
+            Q_T=q_col.T.astype(np.float32),
+            M=(r_mat - eye).astype(np.float32),
+        )
+        rvec = np.zeros((1, n_embd), dtype=np.float32)
+        rvec[0, 0] = 1.0
+        rp = LowRankRouteProbe(
+            sites=(0,),
+            boundary_k=1,
+            thresh=1.0,
+            vecs=rvec,
+            mus=np.array([0.0], dtype=np.float32),
+            inv_sds=np.array([1.0], dtype=np.float32),
+        )
+        adapter = LowRankAdapter(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            blocks=(blk,),
+            route_probe=rp,
+            dtype_code=BRL_DTYPE_FP16,
+            model_fingerprint=make_model_fingerprint("toy-4b", n_layers, n_embd),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bundle(Path(td) / "toy_lowrank.bga", lowrank=adapter)
+            rt = LowRankRuntime.from_bga(p)
+            # Baked OP_ORTHO_ROT must refuse .train(True).
+            with self.assertRaises(RuntimeError):
+                rt.blocks["3"].train(True)
+
+            model = _ToyModel(n_layers, n_embd)
+            with self.assertRaises(ValueError):
+                rt.attach(model, model_id="wrong-model")
+            rt.attach(model, model_id="toy-4b")
+
+            # 1. batch_size=2 fails closed.
+            x_b2 = torch.zeros((2, 3, n_embd), dtype=torch.float32)
+            with rt.request_scope(), rt.step_scope("prefill", is_prompt_boundary=True):
+                with self.assertRaisesRegex(ValueError, "batch_size"):
+                    model(x_b2)
+
+            # 2. Single-token prefill (T=1) still routes properly.
+            x_t1 = torch.zeros((1, 1, n_embd), dtype=torch.float32)
+            x_t1[0, 0, 0] = 3.0
+            with rt.request_scope():
+                with rt.step_scope("prefill", is_prompt_boundary=True):
+                    y_t1 = model(x_t1)
+                self.assertTrue(rt._req_enabled)
+                self.assertFalse(torch.equal(y_t1, x_t1))
+
+            # 3. 2+2 chunked prefill matches 4-token full prefill bitwise, leaving [0..2] 0-ULP!
+            x4 = torch.randn((1, 4, n_embd), dtype=torch.float32) * 0.1
+            x4[0, 1, 0] = 3.0  # non-boundary spike must NEVER be written
+            x4[0, 3, 0] = 3.0  # boundary triggers
+            with rt.request_scope():
+                with rt.step_scope("prefill", is_prompt_boundary=True):
+                    y_full = model(x4)
+            with rt.request_scope():
+                with rt.step_scope("prefill", is_prompt_boundary=False):
+                    y_c1 = model(x4[:, :2, :])
+                with rt.step_scope("prefill", is_prompt_boundary=True):
+                    y_c2 = model(x4[:, 2:, :])
+            y_chunked = torch.cat([y_c1, y_c2], dim=1)
+            self.assertTrue(torch.equal(y_full.view(torch.int32), y_chunked.view(torch.int32)))
+            self.assertTrue(torch.equal(y_full[:, :3, :].view(torch.int32), x4[:, :3, :].view(torch.int32)))
+
+            # 4. Forward outside request_scope fails closed (no cross-request leak).
+            with self.assertRaisesRegex(RuntimeError, "request_scope"):
+                model(x_t1)
+            rt.detach()
 
 
 if __name__ == "__main__":

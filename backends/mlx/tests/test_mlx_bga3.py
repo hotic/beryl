@@ -429,11 +429,12 @@ class TestMLXBga3(unittest.TestCase):
         )
         self.assertGreater(float(y_stock[1, 0, 0].item()), float(y_mix[1, 0, 0].item()) + 1.0)
 
-    def test_super_bga_companion_bop_hot_reload_preserves_cache_salt_and_nudges_logits(self) -> None:
+    def test_unified_bga_hot_reload_preserves_cache_salt_and_nudges_logits(self) -> None:
         import os
         import time
         from beryl.bundle import save_bundle
-        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec, save_bop
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankWriteBlock
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
 
         sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
         vecs = np.zeros((1, 32), dtype=np.float32)
@@ -461,20 +462,21 @@ class TestMLXBga3(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             p_super = save_bundle(Path(td) / "qwen-v4.bga", sidecar=sc, bop=bop_v1)
-            mlx_sc = MLXBgaSidecar.from_file(p_super, allow_env_override=False)
+            mlx_sc = MLXBgaSidecar.from_file(p_super)
             self.assertTrue(mlx_sc.has_residual and mlx_sc.has_bop)
             salt_before = mlx_sc.cache_salt(gate=1)
 
-            # Drop a version-bound companion `qwen-v4.bga.bop` -> hot-reloads BOP without changing cache salt!
-            comp = save_bop(Path(f"{p_super}.bop"), bop_v2)
-            os.utime(comp, (time.time() + 2, time.time() + 2))
+            # Repacking the same `.bga` with updated probe params hot-reloads without changing cache salt!
+            save_bundle(p_super, sidecar=sc, bop=bop_v2)
+            os.utime(p_super, (time.time() + 2, time.time() + 2))
             self.assertTrue(mlx_sc.maybe_reload())
             self.assertEqual(mlx_sc.cache_salt(gate=1), salt_before)
             assert mlx_sc.bop is not None
             self.assertAlmostEqual(mlx_sc.bop.cfg.bias_init, 4.0, places=5)
 
-            # Standalone `.bop` runs in 0-ULP probe-only mode and nudges only `</think>` logit.
-            mlx_bop_only = MLXBgaSidecar.from_file(comp, allow_env_override=False)
+            # Probe-only `.bga` runs in 0-ULP probe-only mode and nudges only `</think>` logit.
+            p_probe_only = save_bundle(Path(td) / "qwen-probe-only.bga", bop=bop_v2)
+            mlx_bop_only = MLXBgaSidecar.from_file(p_probe_only)
             self.assertFalse(mlx_bop_only.has_residual)
             self.assertTrue(mlx_bop_only.has_bop)
             self.assertEqual(mlx_bop_only.cache_salt(gate=1), "__beryl_gate:0__")
@@ -494,6 +496,25 @@ class TestMLXBga3(unittest.TestCase):
             mx.eval(nudged)
             self.assertAlmostEqual(float(nudged[0, 5].item()), 4.0, places=5)
             self.assertEqual(float(nudged[0, 4].item()), 0.0)
+
+            # Embedded BRL1 low-rank `.bga` fails closed in MLXBgaSidecar until Metal low-rank kernel lands.
+            lr = LowRankAdapter(
+                n_layers=2,
+                n_embd=32,
+                blocks=(
+                    LowRankWriteBlock(
+                        site=3,
+                        rank=2,
+                        op_kind=BRL_OP_LOWRANK_SILU,
+                        B=np.zeros((2, 32), dtype=np.float32),
+                        b=np.zeros((2,), dtype=np.float32),
+                        U_T=np.zeros((2, 32), dtype=np.float32),
+                    ),
+                ),
+            )
+            p_lr = save_bundle(Path(td) / "qwen-lowrank.bga", lowrank=lr)
+            with self.assertRaises(NotImplementedError):
+                MLXBgaSidecar.from_file(p_lr)
 
     def test_gate_relu_disabled_parity_with_oracle(self) -> None:
         n_layers, n_embd = 2, 32

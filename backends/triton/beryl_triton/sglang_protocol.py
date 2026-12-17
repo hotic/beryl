@@ -112,7 +112,7 @@ def set_cached_residual_digest(path_str: str, digest: str | None) -> None:
 
 
 def validate_startup_env() -> str | None:
-    """Validate startup env and bundle integrity (`.bga`, `.bop`, or dir); fails closed."""
+    """Validate startup env and `.bga` file integrity; fails closed."""
     path_str = env_bga_path()
     per_req = env_per_request()
     if not path_str:

@@ -1,14 +1,13 @@
-"""Engine-agnostic BGA v1 / v2 / v3 + BOP1 runtime sidecar for PyTorch, SGLang, and vLLM.
+"""Engine-agnostic `.bga` runtime sidecar for PyTorch, SGLang, and vLLM.
 
 Key properties:
-- Zero mutation of base model weights: loads a unified `.bga` super-bag, companion
-  `<bga>.bop` overlay, standalone `.bop`, or bundle directory via `beryl.load_bundle`.
+- Zero mutation of base model weights: loads a single `.bga` file via `beryl.load_bundle`.
 - Exact mathematical parity with the Beryl FP32 oracle (`beryl.ops`) and CUDA/Metal backends:
   - Strict 0-ULP bitwise pass-through on disabled, stage-mismatched, or benign tokens.
   - Supports BGA1 (1 axis), BGA2 (1..4 linear axes), BGA3 (1..8 axes with per-axis
     linear projection or norm-preserving spherical geodesic rotation + stage gating +
     stateless cross-layer consensus + `BGA_FLAG_GATE_RELU` parity).
-  - Supports read-only `.bop` (BOP1) overthinking probe observation with 0-ULP hidden states.
+  - Supports embedded `BOP1` read-only overthinking probe observation with 0-ULP hidden states.
 - CUDA Graph pointer invariance: `state_buf` and `token_gate_mask` reside in fixed-address
   GPU buffers updated in-place before replay with automatic padding tail zeroing.
 - Tensor-parallel safety (`tp_size > 1`): rank-0 coefficient authority broadcast with full
@@ -156,15 +155,18 @@ class BGARuntimeSidecar:
         default_gate: int = int(TokenGate.ENABLE),
         max_gate_tokens: int = 65536,
         telemetry: bool | None = None,
-        allow_env_override: bool = True,
     ) -> None:
         self.path = str(bga_path)
         self.device = _canonical_device(device)
         self.bundle: BerylBundle = load_bundle(
             bga_path,
-            allow_env_override=allow_env_override,
             require_stateless=True,
         )
+        if self.bundle.has_lowrank:
+            raise NotImplementedError(
+                "BGARuntimeSidecar executes directional BGA axes and embedded BOP1 probes; "
+                "use beryl_triton.lowrank.LowRankRuntime for `.bga` files containing embedded BRL1 low-rank chunks."
+            )
         self.n_layers = self.bundle.n_layers
         self.n_embd = self.bundle.n_embd
         self.n_sites = 2 * self.n_layers

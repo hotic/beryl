@@ -221,7 +221,7 @@ class TestVLLMPlugin(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = save_bundle(Path(td) / "vllm_probe_only.bga", bop=bop)
             model = _FakeVLLMModel(n_layers)
-            sc = BGARuntimeSidecar(p, device="cpu", allow_env_override=False)
+            sc = BGARuntimeSidecar(p, device="cpu")
             handles = attach_beryl_to_model(model, sc, use_custom_op=False)
             self.assertEqual(len(handles), 1)
             self.assertEqual(make_cache_salt(1, digest="aabbccddeeff"), "__beryl_gate:1:aabbccddeeff__")

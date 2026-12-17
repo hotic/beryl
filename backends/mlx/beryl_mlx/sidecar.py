@@ -115,13 +115,15 @@ class MLXBgaSidecar:
         default_enabled: bool = True,
         per_request: bool = False,
         force_pure: bool = False,
-        allow_env_override: bool = True,
     ) -> "MLXBgaSidecar":
-        """Load any Beryl artifact (`.bga` super-bag, companion `.bga.bop`, standalone `.bop`, or dir)."""
+        """Load a single `.bga` file (directional axes and/or embedded read-only probe)."""
         p = Path(path)
-        bundle: BerylBundle = load_bundle(
-            p, allow_env_override=allow_env_override, require_stateless=True
-        )
+        bundle: BerylBundle = load_bundle(p, require_stateless=True)
+        if bundle.has_lowrank:
+            raise NotImplementedError(
+                "beryl-mlx does not yet execute embedded BRL1 low-rank chunks; "
+                "use beryl-triton or the NumPy reference operator."
+            )
         return cls(
             bundle.sidecar,
             bop=bundle.bop,
@@ -212,19 +214,18 @@ class MLXBgaSidecar:
         return self._digest or ""
 
     def maybe_reload(self) -> bool:
-        """Hot-reload the backing `.bga` and/or version-bound companion `<bga>.bop` if changed."""
+        """Hot-reload the backing `.bga` file if its mtime changed."""
         if self.path is None or not self.path.exists():
             return False
-        # Also watch companion `<path>.bop` even if created after startup.
-        probe_candidates = list(self._watched_paths)
-        if self.path.is_file():
-            comp = Path(f"{self.path}.bop")
-            if comp.is_file() and comp not in probe_candidates:
-                probe_candidates.append(comp)
-        cur_mtimes = _snapshot_mtimes(tuple(probe_candidates))
+        cur_mtimes = _snapshot_mtimes(self._watched_paths)
         if cur_mtimes == self._mtimes:
             return False
         bundle = load_bundle(self.path, require_stateless=True)
+        if bundle.has_lowrank:
+            raise NotImplementedError(
+                "beryl-mlx does not yet execute embedded BRL1 low-rank chunks; "
+                "use beryl-triton or the NumPy reference operator."
+            )
         if bundle.n_layers != self.n_layers or bundle.n_embd != self.n_embd:
             raise ValueError(
                 f"Hot-reload shape mismatch: expected ({self.n_layers}, {self.n_embd}), "

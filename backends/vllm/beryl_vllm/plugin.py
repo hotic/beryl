@@ -1,10 +1,10 @@
-"""Out-of-tree vLLM v1 plugin for Beryl BGA v1-v3 (BGX3) and BOP1 runtime sidecars.
+"""Out-of-tree vLLM v1 plugin for Beryl `.bga` runtime sidecars.
 
 Integration requires ZERO modification to vLLM source files:
   - Auto-discovered via the official ``vllm.general_plugins`` entry point
     (``beryl = "beryl_vllm:register"``) whenever ``BERYL_BGA_PATH`` is set.
-  - Accepts a unified `.bga` super-bag, companion `<bga>.bop` overlay, standalone `.bop`,
-    or bundle directory through the single `BERYL_BGA_PATH` variable.
+  - Loads a single `.bga` container (directional axes and/or embedded read-only probe)
+    through the single `BERYL_BGA_PATH` variable.
   - Registers ``torch.ops.beryl.apply_site`` via ``torch.library.custom_op`` (with
     ``register_fake``) so ``torch.compile`` / Inductor and vLLM Piecewise/Full CUDA
     Graphs execute Beryl's fixed-address Triton ``BGX3`` kernel with zero graph breaks.
@@ -12,7 +12,7 @@ Integration requires ZERO modification to vLLM source files:
     and MLP/FFN (site ``2*l + 1``) post-AllReduce, pre-residual-add hooks across
     Llama, Qwen2/3/3.5, Gemma, DeepSeek, Mistral, and Mixtral architectures.
   - Hooks ``GPUModelRunner._prepare_inputs`` to compute exact per-token ``TokenGate``
-    bitmasks and clean up per-request `.bop` trackers on finished requests.
+    bitmasks and clean up per-request probe trackers on finished requests.
   - Stamps content-hashed ``cache_salt`` (``__beryl_gate:1:<residual_digest>__``)
     and supports unified HTTP Header-OR-Body gating (HTTP 400 on conflict).
 """
