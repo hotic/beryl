@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -256,19 +257,32 @@ void test_graph_topology_discovery() {
     auto* l1_ffn_unnamed = make_node("node_99", 256);
     auto* l1_out = make_node("l_out-1", 256, l1_ffn_unnamed, l1_ffn_inp);
 
-    // Layer 2: Gemma2/Gemma3/Gemma-Embedding style (explicit attn_post_norm-2 + sa_out-2 + ffn_out-2)
-    auto* l2_attn_post = make_node("attn_post_norm-2", 256);
+    // Layer 2: Gemma3 style (both pre-norm attn_out-2/ffn_out-2 AND numbered post-norm
+    // attn_post_norm-2/ffn_post_norm-2 present -> post-norm nodes MUST win right before residual add).
+    auto* l2_attn_pre = make_node("attn_out-2", 256);
+    auto* l2_attn_post = make_node("attn_post_norm-2", 256, l2_attn_pre);
     auto* l2_sa_out = make_node("sa_out-2", 256, l2_attn_post, l1_out);
-    auto* l2_ffn_out = make_node("ffn_out-2", 256);
-    auto* l2_out = make_node("l_out-2", 256, l2_ffn_out, l2_sa_out);
+    auto* l2_ffn_pre = make_node("ffn_out-2", 256);
+    auto* l2_ffn_post = make_node("ffn_post_norm-2", 256, l2_ffn_pre);
+    auto* l2_out = make_node("l_out-2", 256, l2_ffn_post, l2_sa_out);
 
-    // MTP draft node at index 5 must be ignored so inferred_layers remains 3.
+    // Layer 3: Upstream Gemma2 style (`cb(cur, "ffn_post_norm", -1)` -> unnumbered "ffn_post_norm"
+    // feeding `l_out-3` even though pre-norm `ffn_out-3` IS numbered -> unnumbered post-norm MUST win!).
+    auto* l3_attn_pre = make_node("attn_out-3", 256);
+    auto* l3_attn_post_unnum = make_node("attn_post_norm", 256, l3_attn_pre);
+    auto* l3_ffn_inp = make_node("ffn_inp-3", 256, l3_attn_post_unnum, l2_out);
+    auto* l3_ffn_pre = make_node("ffn_out-3", 256);
+    auto* l3_ffn_post_unnum = make_node("ffn_post_norm", 256, l3_ffn_pre);
+    auto* l3_out = make_node("l_out-3", 256, l3_ffn_post_unnum, l3_ffn_inp);
+
+    // MTP draft node at index 5 must be ignored so inferred_layers remains 4.
     auto* mtp_attn = make_node("mtp_attn_out-5", 256);
 
     const void* nodes[] = {
         inp_embd, l0_attn_unnamed, l0_ffn_inp, l0_ffn_out, l0_out,
         l1_attn, l1_ffn_inp, l1_ffn_unnamed, l1_out,
-        l2_attn_post, l2_sa_out, l2_ffn_out, l2_out,
+        l2_attn_pre, l2_attn_post, l2_sa_out, l2_ffn_pre, l2_ffn_post, l2_out,
+        l3_attn_pre, l3_attn_post_unnum, l3_ffn_inp, l3_ffn_pre, l3_ffn_post_unnum, l3_out,
         mtp_attn,
     };
     auto getter = [](const void* p) -> const char* {
@@ -276,15 +290,21 @@ void test_graph_topology_discovery() {
         return (it != names.end()) ? it->second.c_str() : "";
     };
 
-    const ResolvedGraphPlan plan = resolve_graph_nodes(nodes, 14, getter);
-    require(plan.inferred_layers == 3u, "inferred_layers must be 3 (ignoring mtp_attn_out-5)");
+    const ResolvedGraphPlan plan = resolve_graph_nodes(nodes, 22, getter);
+    require(plan.inferred_layers == 4u, "inferred_layers must be 4 (ignoring mtp_attn_out-5)");
     require(plan.inferred_embd == 256u, "inferred_embd must be 256");
     require(plan.tensor_to_site.at(l0_attn_unnamed) == 0u, "unnamed Qwen3 attn branch resolved via ffn_inp-0");
     require(plan.tensor_to_site.at(l0_ffn_out) == 1u, "explicit ffn_out-0 resolved to site 1");
     require(plan.tensor_to_site.at(l1_attn) == 2u, "explicit linear_attn_out-1 resolved to site 2");
     require(plan.tensor_to_site.at(l1_ffn_unnamed) == 3u, "unnamed FFN branch resolved via l_out-1");
-    require(plan.tensor_to_site.at(l2_attn_post) == 4u, "Gemma2/3 attn_post_norm-2 resolved to site 4");
-    require(plan.tensor_to_site.at(l2_ffn_out) == 5u, "Gemma2/3 ffn_out-2 resolved to site 5");
+    require(plan.tensor_to_site.count(l2_attn_pre) == 0u, "pre-norm attn_out-2 must yield to attn_post_norm-2");
+    require(plan.tensor_to_site.at(l2_attn_post) == 4u, "Gemma3 attn_post_norm-2 resolved to site 4");
+    require(plan.tensor_to_site.count(l2_ffn_pre) == 0u, "pre-norm ffn_out-2 must yield to ffn_post_norm-2");
+    require(plan.tensor_to_site.at(l2_ffn_post) == 5u, "Gemma3 ffn_post_norm-2 resolved to site 5");
+    require(plan.tensor_to_site.count(l3_attn_pre) == 0u, "Gemma2 pre-norm attn_out-3 must yield to unnumbered attn_post_norm");
+    require(plan.tensor_to_site.at(l3_attn_post_unnum) == 6u, "Gemma2 unnumbered attn_post_norm resolved to site 6");
+    require(plan.tensor_to_site.count(l3_ffn_pre) == 0u, "Gemma2 pre-norm ffn_out-3 must yield to unnumbered ffn_post_norm");
+    require(plan.tensor_to_site.at(l3_ffn_post_unnum) == 7u, "Gemma2 unnumbered ffn_post_norm resolved to site 7");
     require(plan.tensor_to_site.count(mtp_attn) == 0u, "mtp_attn_out-5 must not be mapped");
 
     for (const void* p : nodes) delete static_cast<const GgmlTensorView*>(p);
@@ -424,6 +444,8 @@ void test_common_wire_stateless_rejection_and_super_bga_bundle() {
     brl_chunk.push_back(0u);    // OP_LOWRANK_SILU
     brl_chunk.push_back(0u);    // resv
     brl_chunk.resize(brl_chunk.size() + (2u * 2u * 2u * 64u + 4u * 2u), 0u);
+    const uint32_t brl_crc = beryl::common::detail::compute_brl1_crc32(brl_chunk.data(), brl_chunk.size());
+    std::memcpy(brl_chunk.data() + 32u, &brl_crc, sizeof(brl_crc));
 
     const std::string p_brl_bga = "/tmp/beryl_ggml_lowrank.bga";
     {
@@ -444,6 +466,76 @@ void test_common_wire_stateless_rejection_and_super_bga_bundle() {
             "resolve_bundle_path must unpack lowrank-only .bga");
     require(!resolved.has_bga && !resolved.has_bop && resolved.has_brl && resolved.brl_bytes == brl_chunk,
             "lowrank-only .bga must expose embedded BRL1 chunk");
+
+    // 5. Hardened security & fail-closed regression tests:
+    // 5a. Bit-flipping BRL1 payload MUST fail CRC32 check.
+    {
+        std::vector<uint8_t> bad_brl_bga;
+        require(beryl::common::detail::read_file_bytes(fs::path(p_brl_bga), bad_brl_bga, err), "read brl bga");
+        bad_brl_bga.back() ^= 0x01u;
+        require(!beryl::common::parse_bga_bytes(bad_brl_bga.data(), bad_brl_bga.size(), bad_parsed, err, 0u, 0u,
+                                               "bad_crc", /*allow_probe_only=*/true),
+                "corrupted BRL1 payload must fail CRC32 check");
+    }
+    // 5b. 32-byte uint64 wrap-around header (L=2^26, A=8, N=2^31-2, HAS_DET) MUST fail closed cleanly.
+    {
+        std::vector<uint8_t> ovf;
+        write_u32(ovf, beryl::common::kBgaMagicV3);
+        write_u32(ovf, 3u);
+        write_u32(ovf, 0x04000000u);
+        write_u32(ovf, 0x7FFFFFFEu);
+        write_u32(ovf, beryl::common::kBgaFlagHasDet);
+        write_u32(ovf, 1u);
+        write_u32(ovf, 8u);
+        write_u32(ovf, 0u);
+        require(!beryl::common::parse_bga_bytes(ovf.data(), ovf.size(), bad_parsed, err),
+                "uint64 wrap-around BGA header must fail closed without throwing");
+    }
+    // 5c. Truncating BGX3 right at core_bytes while kBgaFlagHasExt is set MUST fail closed (no fail-open!).
+    {
+        require(!beryl::common::parse_bga_bytes(raw.data(), bgx_pos, bad_parsed, err),
+                "truncated BGX3 extension with kBgaFlagHasExt set must fail closed");
+    }
+    // 5d. NaN inside core tensors MUST fail closed.
+    {
+        std::vector<uint8_t> nan_raw = raw;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(nan_raw.data() + 32u, &qnan, sizeof(qnan));
+        require(!beryl::common::parse_bga_bytes(nan_raw.data(), nan_raw.size(), bad_parsed, err),
+                "NaN inside BGA params4 must fail closed");
+    }
+    // 5e. llama::load_bga_file MUST fail closed on combined BOP1 or BRL1 files.
+    {
+        SidecarTable tmp_tbl;
+        require(!load_bga_file(p_super, tmp_tbl, err),
+                "beryl-llama must fail closed on unsupported embedded BOP1 chunk");
+        require(!load_bga_file(p_brl_bga, tmp_tbl, err),
+                "beryl-llama must fail closed on unsupported embedded BRL1 chunk");
+    }
+
+    // 5f. FP16 NaN inside BRL1 tensor payload (even with valid recomputed CRC32) MUST fail closed.
+    {
+        std::vector<uint8_t> nan_brl = brl_chunk;
+        const uint16_t fp16_qnan = 0x7E00u;
+        std::memcpy(nan_brl.data() + 72u, &fp16_qnan, sizeof(fp16_qnan));
+        std::memset(nan_brl.data() + 32u, 0, 4u);
+        const uint32_t c_nan = beryl::common::detail::compute_brl1_crc32(nan_brl.data(), nan_brl.size());
+        std::memcpy(nan_brl.data() + 32u, &c_nan, sizeof(c_nan));
+
+        std::vector<uint8_t> lb_nan;
+        write_u32(lb_nan, beryl::common::kBgaMagicV3);
+        write_u32(lb_nan, 3u);
+        write_u32(lb_nan, 2u);
+        write_u32(lb_nan, 64u);
+        write_u32(lb_nan, beryl::common::kBgaFlagHasBrl);
+        write_u32(lb_nan, 1u);
+        write_u32(lb_nan, 0u);
+        write_u32(lb_nan, 0u);
+        lb_nan.insert(lb_nan.end(), nan_brl.begin(), nan_brl.end());
+        require(!beryl::common::parse_bga_bytes(lb_nan.data(), lb_nan.size(), bad_parsed, err, 0u, 0u,
+                                               "nan_brl", /*allow_probe_only=*/true),
+                "FP16 NaN inside BRL1 tensor payload must fail closed even with valid CRC32");
+    }
 
     std::remove(p_ok.c_str());
     std::remove(p_super.c_str());

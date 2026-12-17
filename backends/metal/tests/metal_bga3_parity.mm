@@ -1,6 +1,6 @@
 // macOS Apple Silicon Metal GPU parity & 0-ULP verification suite for Beryl BGA3 / BGX3.
 // Build:
-//   xcrun clang++ -std=c++20 -O2 -Ibackends/metal/include -Ibackends/metal/src \
+//   xcrun clang++ -std=c++20 -O2 -Ibackends/common/include -Ibackends/metal/include -Ibackends/metal/src \
 //     backends/metal/src/bga_loader.cpp backends/metal/tests/metal_bga3_parity.mm \
 //     -framework Metal -framework Foundation -o /tmp/metal_bga3_parity
 #import <Foundation/Foundation.h>
@@ -352,11 +352,22 @@ int main(int argc, char **argv) {
       auto *ptr = static_cast<uint16_t *>([branch contents]);
       ptr[1 * hidden + 0] = f32_to_bf16(2.0f);
       run_site(queue, pso, branch, slab, table, tg_buf, agg_buf, rows, 2);
+      // After site 2: row 1 had only 1/3 votes -> consensus veto MUST preserve 0-ULP (-0.0 canary & y[0]=2.0).
+      require(ptr[1 * hidden + 3] == 0x8000u && ptr[1 * hidden + 0] == f32_to_bf16(2.0f),
+              "BF16 row 1 consensus veto at site 2 must be 0-ULP");
+
       run_site(queue, pso, branch, slab, table, tg_buf, agg_buf, rows, 3);
 
-      require(std::fabs(bf16_to_f32(ptr[0 * hidden + 0])) < 1e-3f, "BF16 row 0 linear fired");
-      require(ptr[1 * hidden + 3] == 0x8000u || std::fabs(bf16_to_f32(ptr[1 * hidden + 1]) - 1.2f) > 0.1f,
-              "BF16 row 1 spherical fired");
+      require(std::fabs(bf16_to_f32(ptr[0 * hidden + 0])) < 1e-3f && ptr[0 * hidden + 1] == init_bf16[0 * hidden + 1],
+              "BF16 row 0 linear fired at site 2 and stayed 0-ULP stage-masked at site 3");
+      double bf_norm2 = 0.0;
+      for (uint32_t c = 0; c < hidden; ++c) {
+        const float v = bf16_to_f32(ptr[1 * hidden + c]);
+        bf_norm2 += double(v) * v;
+      }
+      require(std::fabs(bf16_to_f32(ptr[1 * hidden + 1]) - 1.2f) > 1.0f &&
+                  std::fabs(std::sqrt(bf_norm2) - 3.8) < 0.05,
+              "BF16 row 1 spherical fired and preserved L2 norm");
       require(ptr[2 * hidden + 3] == 0x8000u && ptr[3 * hidden + 3] == 0x8000u,
               "BF16 benign/bypass -0.0 canary must be 0-ULP");
       std::printf("[PASS] %s (BGX3 parity + 0-ULP)\n", kname);
@@ -380,6 +391,73 @@ int main(int argc, char **argv) {
       require(ptr[2 * hidden + 3] == 0x8000u && ptr[3 * hidden + 3] == 0x8000u,
               "FP16 benign/bypass -0.0 canary must be 0-ULP");
       std::printf("[PASS] beryl_bga_apply_f16_generic (BGX3 parity + 0-ULP)\n");
+    }
+
+    // --- Test 4: Multi-axis continuous FP32 precision on BF16 generic (hidden=2560 != 2048) ---
+    {
+      const uint32_t h_gen = 2560u;
+      std::vector<uint8_t> mraw;
+      write_u32(mraw, kMagicV3);
+      write_u32(mraw, 3u);
+      write_u32(mraw, 1u);
+      write_u32(mraw, h_gen);
+      write_u32(mraw, BERYL_BGA_FLAG_HAS_DET | BERYL_BGA_FLAG_GATE_RELU);
+      write_u32(mraw, 1u);
+      write_u32(mraw, 2u);
+      // Both axes SPHERICAL at site 0: sequential FP32 evaluation must NOT quantize to BF16 mid-loop.
+      write_u32(mraw, (BERYL_BGA_MODE_SPHERICAL << 0) | (BERYL_BGA_MODE_SPHERICAL << 2));
+      std::vector<float> mp4(2u * 2u * 4u, 0.0f);
+      mp4[0] = 0.65f; mp4[3] = 0.1f;
+      mp4[4] = 0.55f; mp4[7] = 0.1f;
+      std::vector<float> mdir(2u * 2u * h_gen, 0.0f);
+      std::vector<float> mdet(2u * 2u * h_gen, 0.0f);
+      const float inv_s = 1.0f / std::sqrt(float(h_gen));
+      for (uint32_t c = 0; c < h_gen; ++c) {
+        mdir[0 * h_gen + c] = inv_s;
+        mdet[0 * h_gen + c] = inv_s;
+        mdir[1 * h_gen + c] = (c % 2 == 0) ? inv_s : -inv_s;
+        mdet[1 * h_gen + c] = (c % 2 == 0) ? inv_s : -inv_s;
+      }
+      auto app = [&](const std::vector<float> &v) {
+        const size_t o = mraw.size();
+        mraw.resize(o + v.size() * 4);
+        std::memcpy(mraw.data() + o, v.data(), v.size() * 4);
+      };
+      app(mp4); app(mdir); app(mdet);
+      const std::string mpath = "/tmp/beryl_metal_multiaxis_2560.bga";
+      {
+        std::ofstream mo(mpath, std::ios::binary);
+        mo.write(reinterpret_cast<const char *>(mraw.data()), static_cast<std::streamsize>(mraw.size()));
+      }
+      auto mtable = beryl::metal::load_bga_file(mpath, 1u, h_gen);
+      id<MTLBuffer> mslab = [dev newBufferWithBytes:mtable.packed_storage.data()
+                                             length:mtable.packed_storage.size()
+                                            options:MTLResourceStorageModeShared];
+      std::vector<uint16_t> x_bf(h_gen);
+      std::vector<float> x_f32(h_gen);
+      for (uint32_t c = 0; c < h_gen; ++c) {
+        const float v = 0.5f + 0.3f * std::sin(float(c) * 0.17f);
+        x_bf[c] = f32_to_bf16(v);
+        x_f32[c] = bf16_to_f32(x_bf[c]);
+      }
+      id<MTLBuffer> b_bf = [dev newBufferWithBytes:x_bf.data() length:h_gen * 2 options:MTLResourceStorageModeShared];
+      id<MTLBuffer> b_f32 = [dev newBufferWithBytes:x_f32.data() length:h_gen * 4 options:MTLResourceStorageModeShared];
+      uint8_t one_tg = BERYL_TOKEN_GATE_ENABLE | BERYL_TOKEN_GATE_IN_ANSWER;
+      id<MTLBuffer> one_tg_buf = [dev newBufferWithBytes:&one_tg length:1 options:MTLResourceStorageModeShared];
+      run_site(queue, pso_bf16, b_bf, mslab, mtable, one_tg_buf, agg_buf, 1u, 0u);
+      run_site(queue, pso_f32, b_f32, mslab, mtable, one_tg_buf, agg_buf, 1u, 0u);
+
+      const auto *got_bf = static_cast<const uint16_t *>([b_bf contents]);
+      const auto *got_f32 = static_cast<const float *>([b_f32 contents]);
+      uint32_t max_ulp = 0u;
+      for (uint32_t c = 0; c < h_gen; ++c) {
+        const uint16_t ref_bf = f32_to_bf16(got_f32[c]);
+        const uint32_t d = (got_bf[c] > ref_bf) ? (got_bf[c] - ref_bf) : (ref_bf - got_bf[c]);
+        if (d > max_ulp) max_ulp = d;
+      }
+      require(max_ulp <= 1u, "BF16 generic multi-axis must evaluate in continuous FP32 (<=1 BF16 ULP vs FP32)");
+      std::remove(mpath.c_str());
+      std::printf("[PASS] beryl_bga_apply_generic 2560D multi-axis continuous FP32 parity (max_bf16_ulp=%u)\n", max_ulp);
     }
 
     std::remove(bga_path.c_str());

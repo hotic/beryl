@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 
 namespace beryl::cuda {
 namespace {
@@ -24,6 +26,7 @@ constexpr int kDevices = 64;
 
 struct DevOverthink {
     float* vecs = nullptr;          // [n_probes * n_embd]
+    float2* params = nullptr;       // [n_probes] = {mu, inv_sd} (device-resident for CUDA Graph invariance)
     float* scores = nullptr;        // [kBopMaxTokens]
     float* saved_logits = nullptr;  // [kBopMaxTokens] pre-bias exact scalars for 0-ULP restore
     int n_probes = 0;
@@ -33,6 +36,7 @@ struct DevOverthink {
 OverthinkProbeState g_op;
 DevOverthink g_dev[kDevices];
 std::vector<float> g_vecs_host;
+std::atomic<bool> g_ot_poisoned{false};
 std::mutex g_ot_mu;
 std::string g_file_path;
 std::filesystem::file_time_type g_file_mtime{};
@@ -48,16 +52,28 @@ int cur_device() {
 
 void free_dev(DevOverthink& t) {
     if (t.vecs) cudaFree(t.vecs);
+    if (t.params) cudaFree(t.params);
     if (t.scores) cudaFree(t.scores);
     if (t.saved_logits) cudaFree(t.saved_logits);
     t = DevOverthink{};
 }
 
+std::vector<float2> pack_probe_params(const std::vector<OverthinkProbeSpec>& specs) {
+    std::vector<float2> out(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        out[i] = make_float2(specs[i].mu, specs[i].inv_sd);
+    }
+    return out;
+}
+
 bool upload_here(std::string& err) {
     DevOverthink& t = g_dev[cur_device()];
-    if (t.vecs != nullptr) free_dev(t);
+    if (t.vecs != nullptr || t.params != nullptr) free_dev(t);
     const size_t v_bytes = g_vecs_host.size() * sizeof(float);
+    const std::vector<float2> h_params = pack_probe_params(g_op.probes);
+    const size_t p_bytes = h_params.size() * sizeof(float2);
     if (cudaMalloc(&t.vecs, v_bytes) != cudaSuccess ||
+        cudaMalloc(&t.params, p_bytes) != cudaSuccess ||
         cudaMalloc(&t.scores, (size_t) kBopMaxTokens * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&t.saved_logits, (size_t) kBopMaxTokens * sizeof(float)) != cudaSuccess) {
         free_dev(t);
@@ -65,6 +81,7 @@ bool upload_here(std::string& err) {
         return false;
     }
     if (cudaMemcpy(t.vecs, g_vecs_host.data(), v_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(t.params, h_params.data(), p_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemset(t.scores, 0, (size_t) kBopMaxTokens * sizeof(float)) != cudaSuccess ||
         cudaMemset(t.saved_logits, 0, (size_t) kBopMaxTokens * sizeof(float)) != cudaSuccess) {
         free_dev(t);
@@ -90,8 +107,9 @@ __global__ void ot_reset_kernel(float* __restrict__ scores, int n_tokens) {
 }
 
 __global__ void __launch_bounds__(kThreads)
-ot_accum_kernel(const float* __restrict__ bo, const float* __restrict__ w, float* __restrict__ scores,
-                int n_embd, float mu, float inv_sd) {
+ot_accum_kernel(const float* __restrict__ bo, const float* __restrict__ w,
+                const float2* __restrict__ d_param, float* __restrict__ scores,
+                int n_embd) {
     pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -118,7 +136,10 @@ ot_accum_kernel(const float* __restrict__ bo, const float* __restrict__ w, float
     __syncthreads();
     if (warp == 0) {
         const float tot = warp_sum(lane < kWarps ? sm[lane] : 0.0f);
-        if (lane == 0) scores[t] += (tot - mu) * inv_sd;
+        if (lane == 0) {
+            const float2 pm = __ldg(d_param);
+            scores[t] += (tot - pm.x) * pm.y;
+        }
     }
     pdl_launch_dependents();
 }
@@ -264,6 +285,7 @@ bool overthink_probe_upload(const std::vector<OverthinkProbeSpec>& specs, const 
         }
     }
     std::lock_guard<std::mutex> lk(g_ot_mu);
+    g_ot_poisoned.store(false, std::memory_order_release);
     g_op.n_layers = n_layers;
     g_op.n_embd = n_embd;
     g_op.n_probes = (int) specs.size();
@@ -393,24 +415,89 @@ void overthink_probe_maybe_reload_cfg() {
     if (!beryl::common::resolve_bundle_path(g_file_path, bundle, rerr,
                                             static_cast<uint32_t>(g_op.n_layers),
                                             static_cast<uint32_t>(g_op.n_embd)) ||
-        !bundle.has_bop || bundle.bop_bytes.size() < sizeof(uint32_t) * 8 + sizeof(OverthinkCfg)) {
+        bundle.has_brl || !bundle.has_bop ||
+        bundle.bop_bytes.size() < sizeof(uint32_t) * 8 + sizeof(OverthinkCfg)) {
         return;
     }
     uint32_t hdr[8] = {};
     std::memcpy(hdr, bundle.bop_bytes.data(), sizeof(hdr));
     if (hdr[0] != kBopMagic || hdr[1] != 1u) return;
     if ((int64_t) hdr[2] != g_op.n_layers || (int64_t) hdr[3] != g_op.n_embd || (int) hdr[4] != g_op.n_probes) return;
+    const int np = g_op.n_probes;
+    const size_t ne = static_cast<size_t>(g_op.n_embd);
+    const size_t body_need = static_cast<size_t>(np) * (sizeof(OverthinkProbeSpec) + ne * sizeof(float));
+    size_t off = sizeof(hdr) + sizeof(OverthinkCfg);
+    if (bundle.bop_bytes.size() - off < body_need) return;
+
     OverthinkCfg cfg{};
     std::memcpy(&cfg, bundle.bop_bytes.data() + sizeof(hdr), sizeof(OverthinkCfg));
     if (!sanitize_cfg(cfg)) return;
     apply_cfg_env_override(cfg);
+
+    std::vector<OverthinkProbeSpec> specs(static_cast<size_t>(np));
+    std::vector<float> vecs(static_cast<size_t>(np) * ne);
+    for (int i = 0; i < np; ++i) {
+        std::memcpy(&specs[static_cast<size_t>(i)], bundle.bop_bytes.data() + off, sizeof(OverthinkProbeSpec));
+        off += sizeof(OverthinkProbeSpec);
+        std::memcpy(vecs.data() + static_cast<size_t>(i) * ne, bundle.bop_bytes.data() + off, ne * sizeof(float));
+        off += ne * sizeof(float);
+        const auto& sp = specs[static_cast<size_t>(i)];
+        if (sp.layer < 0 || sp.layer >= g_op.n_layers || (sp.half != 0 && sp.half != 1) ||
+            !std::isfinite(sp.mu) || !std::isfinite(sp.inv_sd)) {
+            return;
+        }
+        // Reject graph-topology site moves during in-place hot-reload; update mu/inv_sd & vecs only when sites match.
+        if (sp.layer != g_op.probes[static_cast<size_t>(i)].layer ||
+            sp.half != g_op.probes[static_cast<size_t>(i)].half) {
+            return;
+        }
+    }
+    for (float v : vecs) {
+        if (!std::isfinite(v)) return;
+    }
+
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) return;
+    const size_t v_bytes = vecs.size() * sizeof(float);
+    const std::vector<float2> h_params = pack_probe_params(specs);
+    const size_t p_bytes = h_params.size() * sizeof(float2);
+    bool touched_any_device = false;
+    for (int d = 0; d < kDevices; ++d) {
+        if (g_dev[d].vecs == nullptr || g_dev[d].params == nullptr) continue;
+        if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            if (touched_any_device) {
+                g_ot_poisoned.store(true, std::memory_order_release);
+            }
+            cudaSetDevice(prev);
+            return;
+        }
+        touched_any_device = true;
+        if (cudaMemcpy(g_dev[d].vecs, vecs.data(), v_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(g_dev[d].params, h_params.data(), p_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            g_ot_poisoned.store(true, std::memory_order_release);
+            cudaSetDevice(prev);
+            return;
+        }
+    }
+    cudaSetDevice(prev);
+
     g_op.cfg = cfg;
+    g_op.probes = std::move(specs);
+    g_vecs_host = std::move(vecs);
     g_file_mtime = mt;
     g_file_size = sz;
     g_file_gen = hdr[5];
 }
 
+inline void check_ot_not_poisoned() {
+    if (g_ot_poisoned.load(std::memory_order_acquire)) {
+        throw std::runtime_error("overthink_probe: poisoned after partial device reload failure");
+    }
+}
+
 void overthink_probe_reset(int n_tokens, void* stream, float* d_scores) {
+    check_ot_not_poisoned();
     if (!g_op.loaded() || n_tokens <= 0 || n_tokens > kBopMaxTokens) return;
     float* sc = d_scores != nullptr ? d_scores : g_dev[cur_device()].scores;
     if (sc == nullptr) return;
@@ -418,18 +505,20 @@ void overthink_probe_reset(int n_tokens, void* stream, float* d_scores) {
 }
 
 void overthink_probe_accum(const float* bo, int64_t layer, int half, int n_tokens, int64_t n_embd, void* stream, float* d_scores) {
+    check_ot_not_poisoned();
     if (!g_op.covers(layer, half) || n_tokens <= 0 || n_tokens > kBopMaxTokens) return;
     const DevOverthink& t = g_dev[cur_device()];
     float* sc = d_scores != nullptr ? d_scores : t.scores;
-    if (t.vecs == nullptr || sc == nullptr) return;
+    if (t.vecs == nullptr || t.params == nullptr || sc == nullptr) return;
     const int pi = g_op.site_probe[(size_t) (2 * layer + half)];
-    const auto& sp = g_op.probes[(size_t) pi];
     const float* w = t.vecs + (size_t) pi * (size_t) n_embd;
+    const float2* d_param = t.params + (size_t) pi;
     launch_pdl(ot_accum_kernel, dim3((unsigned) n_tokens), dim3(kThreads), 0, (cudaStream_t) stream,
-               bo, w, sc, (int) n_embd, sp.mu, sp.inv_sd);
+               bo, w, d_param, sc, (int) n_embd);
 }
 
 void overthink_probe_publish(float* m_scores, int n_tokens, void* stream, const float* d_scores) {
+    check_ot_not_poisoned();
     if (!g_op.loaded() || m_scores == nullptr || n_tokens <= 0 || n_tokens > kBopMaxTokens) return;
     const float* sc = d_scores != nullptr ? d_scores : g_dev[cur_device()].scores;
     if (sc == nullptr) return;
@@ -439,6 +528,7 @@ void overthink_probe_publish(float* m_scores, int n_tokens, void* stream, const 
 
 void overthink_probe_add_bias(float* logits, int n_tokens, int64_t n_vocab, int32_t target_id,
                               const OverthinkRowBias& row_bias, void* stream, float* saved_logits) {
+    check_ot_not_poisoned();
     if (logits == nullptr || n_tokens <= 0 || n_tokens > kBopMaxTokens || target_id < 0 || target_id >= n_vocab) return;
     float* dst = saved_logits != nullptr ? saved_logits : g_dev[cur_device()].saved_logits;
     ot_add_bias_kernel<<<1, (unsigned) n_tokens, 0, (cudaStream_t) stream>>>(logits, dst, n_tokens, n_vocab, target_id, row_bias);
@@ -464,6 +554,7 @@ void overthink_probe_reset_all() {
     cudaSetDevice(prev);
     if (g_trace_fp != nullptr) { std::fclose(g_trace_fp); g_trace_fp = nullptr; }
     g_op = OverthinkProbeState{};
+    g_ot_poisoned.store(false, std::memory_order_release);
     g_vecs_host.clear();
     g_file_path.clear();
     g_file_size = 0;

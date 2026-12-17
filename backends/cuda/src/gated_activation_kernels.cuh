@@ -963,8 +963,26 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
     __shared__ float s_alpha;
     __shared__ float s_dot_d;
     __shared__ int s_fired;
+    __shared__ float s_app_alpha[kBgaMaxAxes];
+    __shared__ float s_app_beta[kBgaMaxAxes];
+    __shared__ uint32_t s_app_idx[kBgaMaxAxes];
 
-    for (int a = 0; a < n_axes; ++a) {
+    auto eval_running_f32 = [&](int col, int n_applied) -> float {
+        float v = __bfloat162float(__ushort_as_bfloat16(y[col]));
+        for (int j = 0; j < n_applied; ++j) {
+            const uint32_t raw_j = s_app_idx[j];
+            const float rj = dir[(size_t) (raw_j & 0x7FFFFFFFu) * (size_t) n_embd + (size_t) col];
+            if ((raw_j & 0x80000000u) != 0u) {
+                v = fmaf(s_app_alpha[j], v, s_app_beta[j] * rj);
+            } else {
+                v = fmaf(s_app_beta[j], rj, v);
+            }
+        }
+        return v;
+    };
+
+    int n_applied = 0;
+    for (int a = 0; a < n_axes && a < (int) kBgaMaxAxes; ++a) {
         const int idx = base_idx + a;
         const int mode = (int) ((static_cast<uint32_t>(st) >> (16u + 2u * (uint32_t) a)) & 3u);
         if (!bga_stage_allowed(tg, mode, st_masks, a)) continue;
@@ -980,7 +998,7 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
                 const float* d = (has_det ? det : dir) + off;
                 float dot_d = 0.0f;
                 for (int i = tid; i < n_embd; i += kThreads)
-                    dot_d = fmaf(__bfloat162float(__ushort_as_bfloat16(y[i])), d[i], dot_d);
+                    dot_d = fmaf(eval_running_f32(i, n_applied), d[i], dot_d);
                 dot_d = warp_sum(dot_d);
                 if (lane == 0) sm[warp] = dot_d;
                 __syncthreads();
@@ -1000,7 +1018,7 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
         float dot_r = 0.0f;
         float dot_y2 = 0.0f;
         for (int i = tid; i < n_embd; i += kThreads) {
-            const float v = __bfloat162float(__ushort_as_bfloat16(y[i]));
+            const float v = eval_running_f32(i, n_applied);
             dot_r = fmaf(v, r[i], dot_r);
             if ((mode & 1) != 0) dot_y2 = fmaf(v, v, dot_y2);
         }
@@ -1039,21 +1057,20 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
         __syncthreads();
 
         const int act_kind = s_fired;
-        if (act_kind == 1) {
-            const float coeff = s_coeff;
-            for (int i = tid; i < n_embd; i += kThreads) {
-                float v = __bfloat162float(__ushort_as_bfloat16(y[i]));
-                y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(fmaf(-coeff, r[i], v)));
+        if (act_kind == 1 || act_kind == 2) {
+            if (tid == 0) {
+                s_app_alpha[n_applied] = (act_kind == 2) ? s_alpha : 1.0f;
+                s_app_beta[n_applied] = (act_kind == 2) ? s_coeff : -s_coeff;
+                s_app_idx[n_applied] = static_cast<uint32_t>(idx) | ((act_kind == 2) ? 0x80000000u : 0u);
             }
             __syncthreads();
-        } else if (act_kind == 2) {
-            const float alpha = s_alpha;
-            const float gamma = s_coeff;
-            for (int i = tid; i < n_embd; i += kThreads) {
-                float v = __bfloat162float(__ushort_as_bfloat16(y[i]));
-                y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(fmaf(alpha, v, gamma * r[i])));
-            }
-            __syncthreads();
+            ++n_applied;
+        }
+    }
+
+    if (n_applied > 0) {
+        for (int i = tid; i < n_embd; i += kThreads) {
+            y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(eval_running_f32(i, n_applied)));
         }
     }
     pdl_launch_dependents();

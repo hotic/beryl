@@ -116,6 +116,14 @@ size_t g_cuda_tg_cap[64] = {};
 bool ensure_cuda_sidecar_on_device(const SidecarTable& table, int dev) {
     if (dev < 0 || dev >= 64) return false;
     std::lock_guard<std::mutex> lk(g_cuda_mu);
+    int prev_dev = 0;
+    const bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    struct RestoreDev {
+        bool active;
+        int dev;
+        ~RestoreDev() { if (active) (void) cudaSetDevice(dev); }
+    } restore_guard{has_prev && prev_dev != dev, prev_dev};
+
     if (cudaSetDevice(dev) != cudaSuccess) return false;
     if (g_cuda_loaded_path != table.path || g_cuda_loaded_gen != table.gen ||
         !beryl::cuda::gated_ablation().loaded()) {
@@ -201,8 +209,24 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
 
     std::unordered_map<uint32_t, const GgmlTensorView*> ffn_inp_nodes;
     std::unordered_map<uint32_t, const GgmlTensorView*> l_out_nodes;
+    std::unordered_map<uint32_t, const GgmlTensorView*> site_to_tensor;
     std::unordered_set<uint32_t> mapped_sites;
+    std::unordered_set<uint32_t> post_norm_sites;
     std::unordered_set<const void*> residual_ptrs;
+
+    auto bind_site = [&](uint32_t site, const GgmlTensorView* tv, bool is_post_norm) {
+        const auto existing = site_to_tensor.find(site);
+        if (existing != site_to_tensor.end()) {
+            // Post-sublayer RMSNorm (e.g. Gemma 2/3 attn_post_norm / ffn_post_norm) sits right before
+            // residual addition and MUST take precedence over pre-norm attn_out / ffn_out nodes.
+            if (!is_post_norm || post_norm_sites.count(site) > 0u) return;
+            plan.tensor_to_site.erase(existing->second);
+        }
+        site_to_tensor[site] = tv;
+        mapped_sites.insert(site);
+        if (is_post_norm) post_norm_sites.insert(site);
+        plan.tensor_to_site[tv] = site;
+    };
 
     // Pass 1: discover explicit site names, residual markers, and model geometry (L, N).
     std::string prefix;
@@ -223,8 +247,8 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
 
         const bool is_layer_node =
             (prefix == "l_out" || prefix == "ffn_inp" || prefix == "sa_out" ||
-             prefix == "ffn_out" || prefix == "ffn_moe_out" || prefix == "attn_out" ||
-             prefix == "attn_output" || prefix == "attn_post_norm" ||
+             prefix == "ffn_out" || prefix == "ffn_moe_out" || prefix == "ffn_post_norm" ||
+             prefix == "attn_out" || prefix == "attn_output" || prefix == "attn_post_norm" ||
              prefix == "linear_attn_out" || prefix == "ssm_out" || prefix == "attn_norm" ||
              prefix == "ffn_norm");
         if (!is_layer_node) continue;
@@ -243,17 +267,11 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
                    prefix == "attn_post_norm" || prefix == "linear_attn_out" ||
                    prefix == "ssm_out") {
             if (expected_embd == 0u || static_cast<uint32_t>(tv->ne[0]) == expected_embd) {
-                const uint32_t site = 2u * il;
-                if (mapped_sites.insert(site).second) {
-                    plan.tensor_to_site[tv] = site;
-                }
+                bind_site(2u * il, tv, prefix == "attn_post_norm");
             }
-        } else if (prefix == "ffn_out" || prefix == "ffn_moe_out") {
+        } else if (prefix == "ffn_out" || prefix == "ffn_moe_out" || prefix == "ffn_post_norm") {
             if (expected_embd == 0u || static_cast<uint32_t>(tv->ne[0]) == expected_embd) {
-                const uint32_t site = 2u * il + 1u;
-                if (mapped_sites.insert(site).second) {
-                    plan.tensor_to_site[tv] = site;
-                }
+                bind_site(2u * il + 1u, tv, prefix == "ffn_post_norm");
             }
         }
     }
@@ -289,24 +307,34 @@ ResolvedGraphPlan resolve_graph_nodes(const void* const* nodes, int n_nodes, Ten
         return s0;
     };
 
+    auto is_unnumbered_post_norm = [&](const GgmlTensorView* cand, const char* exact_name) -> bool {
+        if (!cand) return false;
+        const char* nm = get_name_fn(cand);
+        return nm != nullptr && std::strcmp(nm, exact_name) == 0;
+    };
+
     for (const auto& [il, add_node] : ffn_inp_nodes) {
         const uint32_t site = 2u * il;
-        if (mapped_sites.count(site) > 0u) continue;
+        if (post_norm_sites.count(site) > 0u) continue;
         if (const GgmlTensorView* branch = pick_branch_operand(add_node)) {
-            if (plan.tensor_to_site.count(branch) == 0u) {
-                plan.tensor_to_site[branch] = site;
-                mapped_sites.insert(site);
+            if (is_unnumbered_post_norm(branch, "attn_post_norm")) {
+                // Upstream Gemma 2 style: cb(cur, "attn_post_norm", -1) without layer suffix.
+                bind_site(site, branch, /*is_post_norm=*/true);
+            } else if (mapped_sites.count(site) == 0u && plan.tensor_to_site.count(branch) == 0u) {
+                bind_site(site, branch, /*is_post_norm=*/false);
             }
         }
     }
 
     for (const auto& [il, out_node] : l_out_nodes) {
         const uint32_t site = 2u * il + 1u;
-        if (mapped_sites.count(site) > 0u) continue;
+        if (post_norm_sites.count(site) > 0u) continue;
         if (const GgmlTensorView* branch = pick_branch_operand(out_node)) {
-            if (plan.tensor_to_site.count(branch) == 0u) {
-                plan.tensor_to_site[branch] = site;
-                mapped_sites.insert(site);
+            if (is_unnumbered_post_norm(branch, "ffn_post_norm")) {
+                // Upstream Gemma 2 style: cb(cur, "ffn_post_norm", -1) supersedes pre-norm ffn_out-il!
+                bind_site(site, branch, /*is_post_norm=*/true);
+            } else if (mapped_sites.count(site) == 0u && plan.tensor_to_site.count(branch) == 0u) {
+                bind_site(site, branch, /*is_post_norm=*/false);
             }
         }
     }
@@ -333,35 +361,22 @@ void RuntimeEngine::init_from_env() {
 
     const auto paths = parse_env_sidecar_paths();
     for (const auto& p : paths) {
-        beryl::common::ResolvedBundleBytes bundle;
-        std::string berr;
-        if (!beryl::common::resolve_bundle_path(p, bundle, berr)) {
-            std::fprintf(stderr, "[beryl-llama] warning: %s\n", berr.c_str());
-            continue;
-        }
-        if (bundle.has_brl) {
-            std::fprintf(stderr,
-                         "[beryl-llama] error: %s contains embedded BRL1 low-rank chunk, which is not supported by beryl-llama yet\n",
-                         p.c_str());
-            continue;
-        }
-        if (!bundle.has_bga) {
-            std::fprintf(stderr, "[beryl-llama] info: %s is probe-only; no directional BGA axes\n", p.c_str());
-            continue;
-        }
         LoadedEntry e;
         std::string err;
-        if (load_bga_file(bundle.bga_path, e.table, err)) {
+        if (load_bga_file(p, e.table, err)) {
             std::error_code ec;
-            e.mtime = std::filesystem::last_write_time(bundle.bga_path, ec);
-            e.file_size = std::filesystem::file_size(bundle.bga_path, ec);
+            e.mtime = std::filesystem::last_write_time(p, ec);
+            e.file_size = std::filesystem::file_size(p, ec);
             std::fprintf(stderr,
                          "[beryl-llama] loaded v%u sidecar %s (%uL x %uD, %u axes, bgx3_agg=%d)\n",
-                         e.table.version, bundle.bga_path.c_str(), e.table.n_layers, e.table.n_embd,
+                         e.table.version, p.c_str(), e.table.n_layers, e.table.n_embd,
                          e.table.n_axes, e.table.has_agg_gates ? 1 : 0);
             g_entries.push_back(std::move(e));
         } else {
-            std::fprintf(stderr, "[beryl-llama] warning: %s\n", err.c_str());
+            // Mandatory fail-closed invariant: never fall back to stock inference silently when
+            // BERYL_BGA_PATH / BERYL_BGA_MAP points to a corrupt or unsupported (.bop/.brl) artifact.
+            std::fprintf(stderr, "[beryl-llama] fatal: %s\n", err.c_str());
+            std::_Exit(1);
         }
     }
     g_env_inited.store(true, std::memory_order_release);

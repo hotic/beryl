@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace beryl::llama {
@@ -235,6 +236,14 @@ bool steer_row_f32(float* row_f, size_t row_idx, const SidecarTable& table, uint
 bool load_bga_file(const std::string& path, SidecarTable& out, std::string& err) {
     beryl::common::ParsedBgaFile parsed;
     if (!beryl::common::load_bga_file(path, parsed, err)) return false;
+    if (parsed.has_brl()) {
+        err = "beryl-llama: embedded BRL1 low-rank chunk is not supported by beryl-llama yet in " + path;
+        return false;
+    }
+    if (parsed.has_bop()) {
+        err = "beryl-llama: embedded BOP1 read-only probe chunk is not supported by beryl-llama yet in " + path;
+        return false;
+    }
 
     SidecarTable t;
     t.path = path;
@@ -265,9 +274,19 @@ void build_default_token_gate(size_t rows, bool in_think, std::vector<uint8_t>& 
         out[0] = dec_flag;
         return;
     }
+    size_t tail_k = 1u;
+    if (const char* raw_k = std::getenv("BERYL_PREFILL_TAIL_TOKENS"); raw_k && raw_k[0]) {
+        char* end = nullptr;
+        const long parsed_k = std::strtol(raw_k, &end, 10);
+        if (end != raw_k && *end == '\0' && parsed_k >= 0 && parsed_k <= 64) {
+            tail_k = static_cast<size_t>(parsed_k);
+        }
+    }
     const uint8_t pf_flag = kGateEnable | kGateInPrefill;
-    std::fill(out.begin(), out.end() - 1, pf_flag);
-    out.back() = dec_flag;
+    const size_t keep_dec = std::min(rows, tail_k);
+    const size_t n_pf = rows - keep_dec;
+    std::fill(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(n_pf), pf_flag);
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(n_pf), out.end(), dec_flag);
 }
 
 size_t apply_site_f32(float* y, size_t rows, const SidecarTable& table, uint32_t site,
@@ -279,7 +298,8 @@ size_t apply_site_f32(float* y, size_t rows, const SidecarTable& table, uint32_t
     }
     size_t modified = 0u;
     const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
+    thread_local std::vector<float> tmp;
+    if (tmp.size() < N) tmp.resize(N);
     for (size_t r = 0u; r < rows; ++r) {
         const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
         if ((tg & kGateEnable) == 0u) continue;
@@ -302,7 +322,8 @@ size_t apply_site_f16(uint16_t* y, size_t rows, const SidecarTable& table, uint3
     }
     size_t modified = 0u;
     const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
+    thread_local std::vector<float> tmp;
+    if (tmp.size() < N) tmp.resize(N);
     for (size_t r = 0u; r < rows; ++r) {
         const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
         if ((tg & kGateEnable) == 0u) continue;
@@ -325,7 +346,8 @@ size_t apply_site_bf16(uint16_t* y, size_t rows, const SidecarTable& table, uint
     }
     size_t modified = 0u;
     const uint32_t N = table.n_embd;
-    std::vector<float> tmp(N);
+    thread_local std::vector<float> tmp;
+    if (tmp.size() < N) tmp.resize(N);
     for (size_t r = 0u; r < rows; ++r) {
         const uint8_t tg = token_gate ? token_gate[r] : (kGateEnable | kGateInAnswer);
         if ((tg & kGateEnable) == 0u) continue;

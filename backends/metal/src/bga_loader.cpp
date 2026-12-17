@@ -22,6 +22,9 @@ HostBgaTable load_bga_file(const std::string &path, uint32_t expected_layers,
   if (parsed.has_brl()) {
     throw std::runtime_error("beryl-metal: embedded BRL1 low-rank chunk is not supported by beryl-metal yet");
   }
+  if (parsed.has_bop()) {
+    throw std::runtime_error("beryl-metal: embedded BOP1 read-only probe chunk is not supported by beryl-metal yet");
+  }
 
   const bool has_det = parsed.has_det();
   const uint64_t p4_bytes = parsed.params4.size() * sizeof(float);

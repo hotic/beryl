@@ -158,15 +158,20 @@ bool upload_or_update_here(std::string& err, bool allow_realloc = true) {
 
 #include "gated_activation_kernels.cuh"
 
-bool parse_bga_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
-                    std::vector<float>& params4, std::vector<float>& dir, std::vector<float>& det,
-                    int64_t& n_layers, int64_t& n_embd, int64_t& n_axes, uint32_t& flags, uint32_t& axis_modes,
-                    uint32_t& stage_masks, std::vector<float>& agg_cfg, std::string& err) {
+bool parse_bga_bytes_checked(const uint8_t* raw, size_t raw_size, const std::string& source_label,
+                             int64_t expected_layers, int64_t expected_embd,
+                             std::vector<float>& params4, std::vector<float>& dir, std::vector<float>& det,
+                             int64_t& n_layers, int64_t& n_embd, int64_t& n_axes, uint32_t& flags, uint32_t& axis_modes,
+                             uint32_t& stage_masks, std::vector<float>& agg_cfg, uint32_t& gen, std::string& err) {
     beryl::common::ParsedBgaFile parsed;
     const uint32_t exp_l = expected_layers > 0 ? static_cast<uint32_t>(expected_layers) : 0u;
     const uint32_t exp_e = expected_embd > 0 ? static_cast<uint32_t>(expected_embd) : 0u;
-    if (!beryl::common::load_bga_file(path, parsed, err, exp_l, exp_e)) {
+    if (!beryl::common::parse_bga_bytes(raw, raw_size, parsed, err, exp_l, exp_e, source_label)) {
         err = "gated ablation: " + err;
+        return false;
+    }
+    if (parsed.has_brl()) {
+        err = "gated ablation: embedded BRL1 low-rank chunk is not supported by libberyl_cuda yet";
         return false;
     }
     n_layers = static_cast<int64_t>(parsed.n_layers);
@@ -175,11 +180,26 @@ bool parse_bga_file(const std::string& path, int64_t expected_layers, int64_t ex
     flags = parsed.flags;
     axis_modes = parsed.axis_modes;
     stage_masks = parsed.stage_masks;
+    gen = parsed.gen;
     params4 = std::move(parsed.params4);
     dir = std::move(parsed.dir_v);
     det = std::move(parsed.det_v);
     agg_cfg = std::move(parsed.agg_cfg);
     return true;
+}
+
+bool parse_bga_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
+                    std::vector<float>& params4, std::vector<float>& dir, std::vector<float>& det,
+                    int64_t& n_layers, int64_t& n_embd, int64_t& n_axes, uint32_t& flags, uint32_t& axis_modes,
+                    uint32_t& stage_masks, std::vector<float>& agg_cfg, uint32_t& gen, std::string& err) {
+    std::vector<uint8_t> raw;
+    if (!beryl::common::detail::read_file_bytes(std::filesystem::path(path), raw, err)) {
+        err = "gated ablation: " + err;
+        return false;
+    }
+    return parse_bga_bytes_checked(raw.data(), raw.size(), path, expected_layers, expected_embd,
+                                   params4, dir, det, n_layers, n_embd, n_axes, flags, axis_modes,
+                                   stage_masks, agg_cfg, gen, err);
 }
 
 }  // namespace
@@ -396,18 +416,14 @@ bool gated_ablation_load_file(const std::string& path, int64_t expected_layers, 
                               bool hot_reload, std::string& err) {
     std::vector<float> params4, dir, det, agg_cfg;
     int64_t nl = 0, ne = 0, na = 1;
-    uint32_t flags = 0, axis_modes = 0, stage_masks = kBgaStageMasksAll;
-    if (!parse_bga_file(path, expected_layers, expected_embd, params4, dir, det, nl, ne, na, flags, axis_modes, stage_masks, agg_cfg, err)) return false;
+    uint32_t flags = 0, axis_modes = 0, stage_masks = kBgaStageMasksAll, gen = 1;
+    if (!parse_bga_file(path, expected_layers, expected_embd, params4, dir, det, nl, ne, na, flags, axis_modes, stage_masks, agg_cfg, gen, err)) return false;
     if (!gated_ablation_upload(params4, dir, det, nl, ne, flags, hot_reload, err, na, axis_modes, stage_masks, agg_cfg)) return false;
     g_file_path = path;
     std::error_code ec;
     g_file_mtime = std::filesystem::last_write_time(path, ec);
     g_file_size = std::filesystem::file_size(path, ec);
-    {
-        std::ifstream h(path, std::ios::binary);
-        uint32_t hdr[8] = {};
-        if (h.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) g_file_gen = hdr[5];
-    }
+    g_file_gen = gen;
     int n_active = 0;
     for (bool a : g_abl.active) n_active += a ? 1 : 0;
     beryl::log::info("beryl-cuda",
@@ -496,6 +512,7 @@ bool gated_ablation_load_env(int64_t n_layers, int64_t n_embd, std::string& err)
 }
 
 bool gated_ablation_replicate(std::string& err) {
+    std::lock_guard<std::mutex> lk(g_bga_mu);
     if (!g_abl.loaded()) return true;
     return upload_or_update_here(err);
 }
@@ -508,19 +525,22 @@ void gated_ablation_maybe_reload() {
     if (ec) return;
     const auto sz = std::filesystem::file_size(g_file_path, ec);
     if (ec) return;
-    uint32_t gen = g_file_gen;
-    {
-        std::ifstream h(g_file_path, std::ios::binary);
-        uint32_t hdr[8] = {};
-        if (h.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) gen = hdr[5];
+
+    std::vector<uint8_t> raw;
+    std::string err;
+    if (!beryl::common::detail::read_file_bytes(std::filesystem::path(g_file_path), raw, err) || raw.size() < 32u) {
+        return;
     }
-    if (mt == g_file_mtime && sz == g_file_size && gen == g_file_gen) return;
+    uint32_t hdr[8] = {};
+    std::memcpy(hdr, raw.data(), sizeof(hdr));
+    const uint32_t peek_gen = hdr[5];
+    if (mt == g_file_mtime && raw.size() == g_file_size && peek_gen == g_file_gen) return;
 
     std::vector<float> params4, dir, det, agg_cfg;
     int64_t nl = 0, ne = 0, na = 1;
-    uint32_t flags = 0, axis_modes = 0, stage_masks = kBgaStageMasksAll;
-    std::string err;
-    if (!parse_bga_file(g_file_path, g_abl.n_layers, g_abl.n_embd, params4, dir, det, nl, ne, na, flags, axis_modes, stage_masks, agg_cfg, err)) {
+    uint32_t flags = 0, axis_modes = 0, stage_masks = kBgaStageMasksAll, gen = peek_gen;
+    if (!parse_bga_bytes_checked(raw.data(), raw.size(), g_file_path, g_abl.n_layers, g_abl.n_embd,
+                                 params4, dir, det, nl, ne, na, flags, axis_modes, stage_masks, agg_cfg, gen, err)) {
         beryl::log::warn("beryl-cuda", "gated ablation hot-reload skipped: %s", err.c_str());
         return;
     }
@@ -657,7 +677,7 @@ void gated_ablation_maybe_reload() {
     g_det_host = std::move(new_det);
     g_agg_cfg_host = std::move(new_agg_cfg);
     g_file_mtime = mt;
-    g_file_size = sz;
+    g_file_size = raw.size();
     g_file_gen = gen;
 }
 
@@ -665,6 +685,8 @@ void gated_ablation_set_enabled(bool on) {
     std::lock_guard<std::mutex> lk(g_bga_mu);
     if (!g_abl.loaded() || g_reload_poisoned.load(std::memory_order_acquire) ||
         on == g_on_host.load(std::memory_order_acquire)) return;
+    ReloadGate reload_gate;
+    if (g_reload_poisoned.load(std::memory_order_acquire)) return;
     g_on_host.store(on, std::memory_order_release);
     const int st_word = host_state_word();
     int prev = 0;
@@ -754,6 +776,9 @@ void gated_ablation_bo_bf16(uint16_t* bo, int64_t layer, int half, int64_t T, in
 void gated_ablation_add_bf16(uint16_t* x, float* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
                              const uint8_t* token_gate) {
     if (T <= 0) return;
+    if (g_reload_poisoned.load(std::memory_order_acquire)) {
+        throw std::runtime_error("gated_ablation_add_bf16: instance poisoned by failed hot-reload");
+    }
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
         throw std::runtime_error("gated_ablation_add_bf16: tables not replicated on this device");

@@ -5,16 +5,21 @@
 // Shared across CUDA, Apple Metal, and llama.cpp/ggml backends.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace beryl::common {
+
+static_assert(std::endian::native == std::endian::little,
+              "Beryl .bga binary wire format requires a little-endian target architecture");
 
 constexpr uint32_t kBgaMagicV1 = 0x31414742u;    // "BGA1"
 constexpr uint32_t kBgaMagicV2 = 0x32414742u;    // "BGA2"
@@ -37,6 +42,13 @@ constexpr uint32_t kBgaFlagHasBop = 1u << 3;
 constexpr uint32_t kBgaFlagHasBrl = 1u << 4;
 constexpr uint32_t kBgaProbeTailFlags = kBgaFlagHasBop;
 constexpr uint32_t kBgaContainerTailFlags = kBgaFlagHasBop | kBgaFlagHasBrl;
+constexpr uint32_t kBgaSupportedFlags =
+    kBgaFlagHasDet | kBgaFlagGateRelu | kBgaFlagHasExt | kBgaFlagHasBop | kBgaFlagHasBrl;
+
+constexpr uint64_t kBrlCapLowrankSilu = 1ull << 0;
+constexpr uint64_t kBrlCapOrthoRot = 1ull << 1;
+constexpr uint64_t kBrlCapAutoRoute = 1ull << 2;
+constexpr uint64_t kBrlSupportedCaps = kBrlCapLowrankSilu | kBrlCapOrthoRot | kBrlCapAutoRoute;
 
 constexpr uint32_t kBgaAxisLinear = 0u;
 constexpr uint32_t kBgaAxisSpherical = 1u;
@@ -106,6 +118,38 @@ inline bool read_pod(const uint8_t* data, size_t size, size_t& off, T& out) noex
     return true;
 }
 
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    out = a + b;
+    return true;
+}
+
+inline bool all_finite(const std::vector<float>& vals) noexcept {
+    for (float v : vals) {
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+// IEEE 802.3 CRC-32 over a BRL1 chunk with header CRC field [32..36) zeroed.
+inline uint32_t compute_brl1_crc32(const uint8_t* chunk, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t byte = (i >= 32u && i < 36u) ? 0u : chunk[i];
+        crc ^= static_cast<uint32_t>(byte);
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
 inline std::string with_source(const std::string& msg, const std::string& source_label) {
     if (source_label.empty()) return msg;
     return msg + " in " + source_label;
@@ -144,6 +188,33 @@ inline bool peek_magic(const std::filesystem::path& path, uint32_t& magic) noexc
     return true;
 }
 
+inline bool is_finite_brl_tensor(const uint8_t* ptr, uint64_t count, uint16_t dtype_code) noexcept {
+    if (dtype_code == 0u) {
+        // IEEE-754 binary16: exponent bits [14..10] == 0x1F indicates Inf or NaN.
+        for (uint64_t i = 0u; i < count; ++i) {
+            uint16_t u = 0u;
+            std::memcpy(&u, ptr + i * 2u, 2u);
+            if ((u & 0x7C00u) == 0x7C00u) return false;
+        }
+        return true;
+    }
+    if (dtype_code == 1u) {
+        // bfloat16: exponent bits [14..7] == 0xFF indicates Inf or NaN.
+        for (uint64_t i = 0u; i < count; ++i) {
+            uint16_t u = 0u;
+            std::memcpy(&u, ptr + i * 2u, 2u);
+            if ((u & 0x7F80u) == 0x7F80u) return false;
+        }
+        return true;
+    }
+    for (uint64_t i = 0u; i < count; ++i) {
+        float f = 0.0f;
+        std::memcpy(&f, ptr + i * 4u, 4u);
+        if (!std::isfinite(f)) return false;
+    }
+    return true;
+}
+
 inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
                                uint32_t n_layers, uint32_t n_embd,
                                size_t& chunk_len, std::string& err, const std::string& source_label) {
@@ -174,8 +245,6 @@ inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
         err = with_source("truncated embedded BRL1 header", source_label);
         return false;
     }
-    (void) req_caps;
-    (void) crc32;
     pos += 24u; // 24-byte model_fingerprint
 
     if (magic != kBrlMagic || ver != kBrlVersion || cflags != 0u || resv != 0u ||
@@ -183,12 +252,21 @@ inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
         err = with_source("invalid embedded BRL1 chunk header", source_label);
         return false;
     }
+    if ((req_caps & ~kBrlSupportedCaps) != 0ull) {
+        err = with_source("unsupported must-understand BRL1 capabilities", source_label);
+        return false;
+    }
     if ((n_route > 0u && bk != 1u) || (n_route == 0u && bk != 0u)) {
         err = with_source("invalid embedded BRL1 route_boundary_k", source_label);
         return false;
     }
 
+    const uint64_t max_sites = uint64_t{2u} * uint64_t{n_layers};
     const uint64_t elem_bytes = (dtype_code == 2u) ? 4u : 2u;
+    uint64_t seen_caps = 0ull;
+    uint32_t first_write_site = 0u;
+    uint32_t prev_write_site = 0u;
+
     for (uint16_t i = 0u; i < n_write; ++i) {
         uint32_t site = 0u;
         uint16_t rank = 0u;
@@ -200,14 +278,24 @@ inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
             err = with_source("truncated embedded BRL1 block header", source_label);
             return false;
         }
-        if (blk_resv != 0u || site >= 2u * n_layers || rank == 0u || rank > n_embd) {
+        if (blk_resv != 0u || uint64_t{site} >= max_sites || rank == 0u || rank > n_embd) {
             err = with_source("invalid embedded BRL1 block header", source_label);
             return false;
         }
+        if (i == 0u) {
+            first_write_site = site;
+        } else if (site <= prev_write_site) {
+            err = with_source("BRL1 write sites must be strictly ascending", source_label);
+            return false;
+        }
+        prev_write_site = site;
+
         uint64_t body = 0u;
         if (op_kind == 0u) {
+            seen_caps |= kBrlCapLowrankSilu;
             body = 2u * elem_bytes * uint64_t{rank} * uint64_t{n_embd} + 4u * uint64_t{rank};
         } else if (op_kind == 1u) {
+            seen_caps |= kBrlCapOrthoRot;
             if (rank < 2u) {
                 err = with_source("invalid embedded BRL1 ORTHO_ROT rank < 2", source_label);
                 return false;
@@ -221,10 +309,30 @@ inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
             err = with_source("truncated embedded BRL1 block payload", source_label);
             return false;
         }
+        if (op_kind == 0u) {
+            const uint64_t mat_elems = uint64_t{rank} * uint64_t{n_embd};
+            const size_t b_off = pos + static_cast<size_t>(elem_bytes * mat_elems);
+            const size_t ut_off = b_off + static_cast<size_t>(4u * uint64_t{rank});
+            if (!is_finite_brl_tensor(data + pos, mat_elems, dtype_code) ||
+                !is_finite_brl_tensor(data + b_off, rank, 2u) ||
+                !is_finite_brl_tensor(data + ut_off, mat_elems, dtype_code)) {
+                err = with_source("non-finite weight in embedded BRL1 LOWRANK_SILU block", source_label);
+                return false;
+            }
+        } else {
+            const uint64_t q_elems = uint64_t{rank} * uint64_t{n_embd};
+            const size_t m_off = pos + static_cast<size_t>(elem_bytes * q_elems);
+            if (!is_finite_brl_tensor(data + pos, q_elems, dtype_code) ||
+                !is_finite_brl_tensor(data + m_off, uint64_t{rank} * uint64_t{rank}, 2u)) {
+                err = with_source("non-finite weight in embedded BRL1 ORTHO_ROT block", source_label);
+                return false;
+            }
+        }
         pos += static_cast<size_t>(body);
     }
 
     if (n_route > 0u) {
+        seen_caps |= kBrlCapAutoRoute;
         const uint64_t rbytes = 4u + 4u * uint64_t{n_route} +
                                 elem_bytes * uint64_t{n_route} * uint64_t{n_embd} +
                                 8u * uint64_t{n_route};
@@ -232,10 +340,67 @@ inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
             err = with_source("truncated embedded BRL1 AutoRoute payload", source_label);
             return false;
         }
+        size_t rpos = pos;
+        float r_thresh = 0.0f;
+        if (!read_pod(data, size, rpos, r_thresh) || !std::isfinite(r_thresh)) {
+            err = with_source("non-finite BRL1 AutoRoute threshold", source_label);
+            return false;
+        }
+        uint32_t prev_rs = 0u;
+        uint32_t last_rs = 0u;
+        for (uint16_t i = 0u; i < n_route; ++i) {
+            uint32_t rs = 0u;
+            if (!read_pod(data, size, rpos, rs) || uint64_t{rs} >= max_sites) {
+                err = with_source("BRL1 route site out of range", source_label);
+                return false;
+            }
+            if (i > 0u && rs <= prev_rs) {
+                err = with_source("BRL1 route sites must be strictly ascending", source_label);
+                return false;
+            }
+            prev_rs = rs;
+            last_rs = rs;
+        }
+        if (last_rs >= first_write_site) {
+            err = with_source("BRL1 causality violation: max(route_sites) >= min(write_sites)", source_label);
+            return false;
+        }
+        const uint64_t rvec_elems = uint64_t{n_route} * uint64_t{n_embd};
+        if (!is_finite_brl_tensor(data + rpos, rvec_elems, dtype_code)) {
+            err = with_source("non-finite BRL1 AutoRoute vector element", source_label);
+            return false;
+        }
+        rpos += static_cast<size_t>(elem_bytes * rvec_elems);
+        for (uint16_t i = 0u; i < n_route; ++i) {
+            float mu = 0.0f;
+            if (!read_pod(data, size, rpos, mu) || !std::isfinite(mu)) {
+                err = with_source("non-finite BRL1 AutoRoute mu", source_label);
+                return false;
+            }
+        }
+        for (uint16_t i = 0u; i < n_route; ++i) {
+            float inv_sd = 0.0f;
+            if (!read_pod(data, size, rpos, inv_sd) || !std::isfinite(inv_sd) || !(inv_sd > 0.0f)) {
+                err = with_source("invalid BRL1 AutoRoute inv_sd", source_label);
+                return false;
+            }
+        }
         pos += static_cast<size_t>(rbytes);
     }
 
-    chunk_len = pos - off;
+    if ((req_caps & seen_caps) != seen_caps) {
+        err = with_source("BRL1 required_caps missing used feature bits", source_label);
+        return false;
+    }
+
+    const size_t total_len = pos - off;
+    const uint32_t actual_crc = compute_brl1_crc32(data + off, total_len);
+    if (actual_crc != crc32) {
+        err = with_source("BRL1 CRC32 integrity mismatch", source_label);
+        return false;
+    }
+
+    chunk_len = total_len;
     return true;
 }
 
@@ -342,6 +507,14 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         err = detail::with_source("invalid BGA header geometry", source_label);
         return false;
     }
+    if ((flags & ~kBgaSupportedFlags) != 0u) {
+        err = detail::with_source("unsupported BGA header flags", source_label);
+        return false;
+    }
+    if (ver < 3u && ((flags & (kBgaFlagHasExt | kBgaContainerTailFlags)) != 0u || hdr[7] != 0u)) {
+        err = detail::with_source("BGA3 flags or axis_modes present in pre-v3 header", source_label);
+        return false;
+    }
     if ((expected_layers != 0u && n_layers != expected_layers) ||
         (expected_embd != 0u && n_embd != expected_embd)) {
         err = detail::with_source("BGA model shape mismatch", source_label);
@@ -350,8 +523,18 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
 
     // Tail-only BGA3 container (n_axes == 0 with embedded BOP1 and/or BRL1 chunks).
     if (ver == 3u && n_axes == 0u && (flags & kBgaContainerTailFlags) != 0u) {
+        if ((flags & kBgaFlagHasExt) != 0u) {
+            err = detail::with_source("tail-only BGA container (n_axes=0) cannot carry BGX3", source_label);
+            return false;
+        }
         if (!allow_probe_only) {
             err = detail::with_source("tail-only BGA container (n_axes=0) has no directional axes", source_label);
+            return false;
+        }
+        uint64_t n_sites_tail = 0u;
+        if (!detail::checked_mul_u64(2u, n_layers, n_sites_tail) ||
+            n_sites_tail > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            err = detail::with_source("BGA layer count overflow", source_label);
             return false;
         }
         ParsedBgaFile parsed;
@@ -363,7 +546,7 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         parsed.gen = gen;
         parsed.axis_modes = 0u;
         parsed.stage_masks = kBgaStageMasksAll;
-        parsed.active_site.assign(static_cast<size_t>(2u * n_layers), 0u);
+        parsed.active_site.assign(static_cast<size_t>(n_sites_tail), 0u);
         if (!detail::parse_tail_chunks(data, size, 32u, n_layers, n_embd, flags,
                                        parsed.bop_chunk, parsed.brl_chunk, err, source_label)) {
             return false;
@@ -377,21 +560,28 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         err = detail::with_source("invalid BGA header geometry", source_label);
         return false;
     }
-    for (uint32_t a = 0u; a < n_axes && a < kBgaMaxAxes; ++a) {
-        const uint32_t mode = (axis_modes >> (2u * a)) & 3u;
-        if (mode > kBgaAxisSphericalThinkOnly) {
-            err = detail::with_source("unsupported BGA axis mode", source_label);
-            return false;
-        }
-    }
 
-    const uint64_t n_sites = uint64_t{2u} * n_layers;
+    uint64_t n_sites = 0u;
+    uint64_t site_axes = 0u;
+    uint64_t p4_elems = 0u;
+    uint64_t vec_elems = 0u;
+    uint64_t p4_bytes = 0u;
+    uint64_t vec_bytes = 0u;
+    uint64_t core_bytes = 32u;
     const bool has_det = (flags & kBgaFlagHasDet) != 0u;
-    const uint64_t p4_elems = n_sites * n_axes * 4u;
-    const uint64_t vec_elems = n_sites * n_axes * n_embd;
-    const uint64_t p4_bytes = p4_elems * sizeof(float);
-    const uint64_t vec_bytes = vec_elems * sizeof(float);
-    const uint64_t core_bytes = 32u + p4_bytes + vec_bytes + (has_det ? vec_bytes : 0u);
+    if (!detail::checked_mul_u64(2u, n_layers, n_sites) ||
+        !detail::checked_mul_u64(n_sites, n_axes, site_axes) ||
+        !detail::checked_mul_u64(site_axes, 4u, p4_elems) ||
+        !detail::checked_mul_u64(site_axes, n_embd, vec_elems) ||
+        !detail::checked_mul_u64(p4_elems, sizeof(float), p4_bytes) ||
+        !detail::checked_mul_u64(vec_elems, sizeof(float), vec_bytes) ||
+        !detail::checked_add_u64(core_bytes, p4_bytes, core_bytes) ||
+        !detail::checked_add_u64(core_bytes, vec_bytes, core_bytes) ||
+        (has_det && !detail::checked_add_u64(core_bytes, vec_bytes, core_bytes)) ||
+        core_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        err = detail::with_source("BGA tensor byte size overflow", source_label);
+        return false;
+    }
     if (static_cast<uint64_t>(size) < core_bytes) {
         err = detail::with_source("truncated BGA payload", source_label);
         return false;
@@ -421,14 +611,20 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         off += static_cast<size_t>(vec_bytes);
     }
 
-    // Optional BGX3 extension block: per-axis stage masks & stateless cross-layer consensus gates.
-    if (ver >= 3u && (flags & kBgaFlagHasExt) != 0u && off < size) {
+    if (!detail::all_finite(parsed.params4) || !detail::all_finite(parsed.dir_v) ||
+        (has_det && !detail::all_finite(parsed.det_v))) {
+        err = detail::with_source("BGA payload contains NaN or Inf", source_label);
+        return false;
+    }
+
+    // Optional BGX3 extension block: MUST fail closed when kBgaFlagHasExt is set even if truncated at core_bytes.
+    if ((flags & kBgaFlagHasExt) != 0u) {
         uint32_t ext_magic = 0u;
         uint32_t ext_ver = 0u;
         if (!detail::read_pod(data, size, off, ext_magic) ||
             !detail::read_pod(data, size, off, ext_ver) ||
             ext_magic != kBgaExtMagicV3 || ext_ver != kBgaExtVersion) {
-            err = detail::with_source("invalid BGX3 extension header", source_label);
+            err = detail::with_source("invalid or truncated BGX3 extension header", source_label);
             return false;
         }
         if (size - off < 8u) {
@@ -451,6 +647,7 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         if (n_agg > 0u) {
             parsed.has_agg_gates = true;
             parsed.agg_cfg.assign(static_cast<size_t>(p4_elems), 0.0f);
+            uint32_t seen_axes_mask = 0u;
             for (uint32_t g = 0u; g < n_agg; ++g) {
                 uint32_t axis_id = 0u;
                 uint32_t n_taps = 0u;
@@ -464,10 +661,15 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
                     !detail::read_pod(data, size, off, agg_thresh) ||
                     !detail::read_pod(data, size, off, k_consec) ||
                     !detail::read_pod(data, size, off, decay) ||
-                    axis_id >= n_axes || n_taps == 0u) {
+                    axis_id >= n_axes || n_taps == 0u || decay == 0u || !std::isfinite(agg_thresh)) {
                     err = detail::with_source("malformed BGX3 AggGateSpec", source_label);
                     return false;
                 }
+                if ((seen_axes_mask & (1u << axis_id)) != 0u) {
+                    err = detail::with_source("duplicate BGX3 AggGateSpec for axis", source_label);
+                    return false;
+                }
+                seen_axes_mask |= (1u << axis_id);
                 if (!std::isfinite(ema_alpha) || std::fabs(ema_alpha - 1.0f) > 1e-6f || k_consec != 1u) {
                     err = detail::with_source(
                         "unsupported stateful BGX3 AggGateSpec (runtime requires ema_alpha==1.0 and k_consec==1)",
@@ -489,6 +691,11 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
                 off += static_cast<size_t>(flt_bytes);
                 std::memcpy(inv_sds.data(), data + off, static_cast<size_t>(flt_bytes));
                 off += static_cast<size_t>(flt_bytes);
+
+                if (!detail::all_finite(mus) || !detail::all_finite(inv_sds)) {
+                    err = detail::with_source("BGX3 tap parameters contain NaN or Inf", source_label);
+                    return false;
+                }
 
                 uint32_t first_tap = static_cast<uint32_t>(n_sites);
                 for (uint32_t s : taps) {
