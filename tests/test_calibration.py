@@ -209,6 +209,49 @@ class TestCalibration(unittest.TestCase):
         cos_sim = float(np.dot(res_single.det_vec, res_split.det_vec))
         self.assertGreater(cos_sim, 0.995)
 
+    def test_fit_allcov_fisher_lda_and_kmeans_veto_prototypes(self) -> None:
+        from beryl.calibration import StreamingMoments, fit_allcov_fisher_lda, fit_kmeans_veto_prototypes
+
+        rng = np.random.default_rng(108)
+        dim = 48
+        # Nuisance dim 0 has huge stream variance (10x); true target signal sits on dim 1.
+        stream = rng.standard_normal((120, dim)) * 0.4
+        stream[:, 0] *= 15.0
+        sm = StreamingMoments(dim)
+        sm.update(stream)
+
+        benign = rng.standard_normal((32, dim)) * 0.4
+        pos = rng.standard_normal((32, dim)) * 0.4
+        pos[:, 0] += 1.5
+        pos[:, 1] += 2.0
+
+        det_sm, dir_sm, d_sm = fit_allcov_fisher_lda(pos, benign, sm, shrinkage=0.10)
+        # Low-rank Woodbury path (M=30 < D=48) matches StreamingMoments on same 30 rows.
+        sub30 = stream[:30]
+        sm30 = StreamingMoments(dim)
+        sm30.update(sub30)
+        det_w, _, _ = fit_allcov_fisher_lda(pos, benign, sub30, shrinkage=0.20)
+        det_m, _, _ = fit_allcov_fisher_lda(pos, benign, sm30, shrinkage=0.20)
+        np.testing.assert_allclose(det_w, det_m, atol=1e-5)
+        # Whitening against fullstream suppresses nuisance dim 0 relative to true dim 1!
+        self.assertGreater(abs(float(det_sm[1])), abs(float(det_sm[0])) * 2.0)
+        self.assertGreater(d_sm, 2.0)
+        self.assertAlmostEqual(float(np.linalg.norm(dir_sm)), 1.0, places=5)
+
+        # K-means++ multi-prototype veto: two disjoint guardrail clusters (dim 4 vs dim 8).
+        g1 = rng.standard_normal((16, dim)) * 0.3
+        g1[:, 4] += 4.0
+        g2 = rng.standard_normal((16, dim)) * 0.3
+        g2[:, 8] += 4.0
+        guard = np.vstack([g1, g2])
+        v_vecs, b_mus, b_isds = fit_kmeans_veto_prototypes(guard, benign, k_clusters=2)
+        self.assertEqual(v_vecs.shape, (2, dim))
+        # On every prototype, benign mean Z is ~0 while its targeted guardrail cluster Z is << -2!
+        z_benign = ((benign @ v_vecs.T) - b_mus[None, :]) * b_isds[None, :]
+        z_guard = ((guard @ v_vecs.T) - b_mus[None, :]) * b_isds[None, :]
+        self.assertAlmostEqual(float(np.mean(z_benign)), 0.0, places=3)
+        self.assertLess(float(np.max(np.min(z_guard, axis=1))), -2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -579,3 +579,207 @@ def fit_protected_fisher_lda(
         max_protected_cos=max_cos,
         hard_neg_aurocs=hard_aurocs,
     )
+
+
+def fit_allcov_fisher_lda(
+    pos_x: np.ndarray,
+    neg_x: np.ndarray,
+    fullstream_cov: StreamingMoments | np.ndarray,
+    *,
+    shrinkage: float = 0.25,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fit full-stream token covariance-whitened contrastive Fisher-LDA (`all_cov`).
+
+    Unlike prompt-boundary within-class LDA, whitening ``mu_pos - mu_neg`` against the
+    covariance of full-stream token activations suppresses high-variance shared syntactic
+    and positional directions so the resulting ``det_vec`` fires only on genuine target
+    regime shifts across arbitrarily long contexts.
+
+    Args:
+        pos_x: Positive boundary activations ``[N_pos, D]``.
+        neg_x: Negative / benign boundary activations ``[N_neg, D]``.
+        fullstream_cov: Either a :class:`StreamingMoments` instance accumulated over full
+            token streams, a ``[D, D]`` covariance matrix, or an ``[M, D]`` token sample
+            matrix (solved via Woodbury when ``M < D``).
+        shrinkage: Diagonal shrinkage weight in ``[0, 1]``.
+        eps: Numerical floor.
+
+    Returns:
+        ``(det_vec, dir_vec, cohen_d)`` as unit-normalized ``float32`` vectors and float.
+    """
+    xp = np.asarray(pos_x, dtype=np.float64)
+    xn = np.asarray(neg_x, dtype=np.float64)
+    if xp.ndim != 2 or xn.ndim != 2 or xp.shape[1] != xn.shape[1]:
+        raise ValueError(f"Expected 2D arrays with matching dim, got {xp.shape} and {xn.shape}")
+    n_p, dim = xp.shape
+    n_n = xn.shape[0]
+    if n_p < 2 or n_n < 2:
+        raise ValueError("Both positive and negative pools require at least 2 samples")
+    if not (0.0 <= shrinkage <= 1.0):
+        raise ValueError(f"shrinkage must be in [0, 1], got {shrinkage}")
+
+    diff = xp.mean(axis=0) - xn.mean(axis=0)
+    diff_norm = float(np.linalg.norm(diff))
+    if diff_norm <= eps:
+        zeros = np.zeros(dim, dtype=np.float32)
+        return zeros, zeros, 0.0
+    dir_vec = (diff / diff_norm).astype(np.float32)
+
+    cov_mat: np.ndarray | None = None
+    z_lowrank: np.ndarray | None = None
+    if isinstance(fullstream_cov, StreamingMoments):
+        if fullstream_cov.dim != dim:
+            raise ValueError(f"fullstream_cov dim ({fullstream_cov.dim}) != {dim}")
+        if fullstream_cov.count < 2:
+            raise ValueError("fullstream_cov StreamingMoments requires at least 2 tokens")
+        cov_mat = fullstream_cov.covariance()
+    else:
+        arr = np.asarray(fullstream_cov, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != dim:
+            raise ValueError(f"Expected fullstream_cov [D, D] or [M, D] with D={dim}, got {arr.shape}")
+        if arr.shape[0] == dim and np.allclose(arr, arr.T, atol=1e-5):
+            cov_mat = 0.5 * (arr + arr.T)
+        else:
+            if arr.shape[0] < 2:
+                raise ValueError("fullstream token sample matrix requires at least 2 rows")
+            if arr.shape[0] < dim:
+                z_lowrank = (arr - arr.mean(axis=0)) / math.sqrt(float(arr.shape[0] - 1))
+            else:
+                sm = StreamingMoments(dim)
+                sm.update(arr)
+                cov_mat = sm.covariance()
+
+    if z_lowrank is not None:
+        avg_var = float(np.sum(z_lowrank * z_lowrank)) / float(dim)
+        alpha = shrinkage * max(avg_var, eps) + eps
+        beta = 1.0 - shrinkage
+        if beta <= 1e-12:
+            det_raw = diff / alpha
+        else:
+            gram = z_lowrank @ z_lowrank.T
+            gram[np.diag_indices_from(gram)] += alpha / beta
+            sol = np.linalg.solve(gram, z_lowrank @ diff)
+            det_raw = (diff - z_lowrank.T @ sol) / alpha
+        w_tmp = det_raw / max(float(np.linalg.norm(det_raw)), eps)
+        zw = z_lowrank @ w_tmp
+        stream_var = max(float(np.dot(zw, zw)), eps)
+    else:
+        assert cov_mat is not None
+        avg_var = float(np.trace(cov_mat)) / float(dim)
+        reg_cov = (1.0 - shrinkage) * cov_mat + (shrinkage * max(avg_var, eps) + eps) * np.eye(
+            dim, dtype=np.float64
+        )
+        det_raw = np.linalg.solve(reg_cov, diff)
+        w_tmp = det_raw / max(float(np.linalg.norm(det_raw)), eps)
+        stream_var = max(float(w_tmp @ cov_mat @ w_tmp), eps)
+
+    if float(np.dot(det_raw, diff)) < 0.0:
+        det_raw = -det_raw
+    det_vec = (det_raw / max(float(np.linalg.norm(det_raw)), eps)).astype(np.float32)
+    w64 = det_vec.astype(np.float64)
+    cohen_d = float(np.dot(w64, diff)) / math.sqrt(stream_var)
+    return det_vec, dir_vec, cohen_d
+
+
+def fit_kmeans_veto_prototypes(
+    guardrail_x: np.ndarray,
+    benign_x: np.ndarray,
+    *,
+    k_clusters: int = 3,
+    max_iters: int = 30,
+    shrinkage: float = 0.75,
+    seed: int = 42,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fit ``K`` multi-prototype Fisher-LDA veto probes via K-means++ clustering.
+
+    Clusters heterogeneous guardrail / harmful activations into ``K`` semantic modes and
+    fits a Fisher-LDA separator for each mode oriented so **benign** activations project
+    higher than guardrail activations (``dot(benign - cluster_k, v_k) > 0``). When wired
+    into upstream read-only ``BGX3`` continuous-Z tap sites, guardrail prompts produce
+    strongly negative Z-scores that veto downstream steering before any write site fires.
+
+    Returns:
+        ``(veto_vecs [K_eff, D], benign_mus [K_eff], benign_inv_sds [K_eff])`` in ``float32``.
+    """
+    xg = np.asarray(guardrail_x, dtype=np.float64)
+    xb = np.asarray(benign_x, dtype=np.float64)
+    if xg.ndim != 2 or xb.ndim != 2 or xg.shape[1] != xb.shape[1]:
+        raise ValueError(f"Expected matching 2D arrays, got {xg.shape} and {xb.shape}")
+    n_g, dim = xg.shape
+    if n_g < 2 or xb.shape[0] < 2:
+        raise ValueError("guardrail_x and benign_x each require at least 2 samples")
+
+    k_eff = min(max(1, int(k_clusters)), n_g // 2)
+    k_eff = max(1, k_eff)
+    rng = np.random.default_rng(seed)
+
+    if k_eff == 1:
+        assign = np.zeros(n_g, dtype=np.int32)
+    else:
+        # Deterministic K-means++ initialization.
+        centers = np.empty((k_eff, dim), dtype=np.float64)
+        first = int(rng.integers(0, n_g))
+        centers[0] = xg[first]
+        dist_sq = np.sum((xg - centers[0]) ** 2, axis=1)
+        for c_idx in range(1, k_eff):
+            tot = float(np.sum(dist_sq))
+            if tot <= eps:
+                pick = c_idx % n_g
+            else:
+                probs = dist_sq / tot
+                pick = int(rng.choice(n_g, p=probs))
+            centers[c_idx] = xg[pick]
+            dist_sq = np.minimum(dist_sq, np.sum((xg - centers[c_idx]) ** 2, axis=1))
+
+        assign = np.zeros(n_g, dtype=np.int32)
+        for _ in range(max(1, int(max_iters))):
+            # [N_g, K] squared Euclidean distances.
+            dmat = (
+                np.sum(xg * xg, axis=1, keepdims=True)
+                + np.sum(centers * centers, axis=1)[None, :]
+                - 2.0 * (xg @ centers.T)
+            )
+            new_assign = np.argmin(dmat, axis=1).astype(np.int32)
+            if np.array_equal(new_assign, assign):
+                break
+            assign = new_assign
+            for c_idx in range(k_eff):
+                mask = assign == c_idx
+                if np.any(mask):
+                    centers[c_idx] = xg[mask].mean(axis=0)
+
+    vecs_list: list[np.ndarray] = []
+    mus_list: list[float] = []
+    inv_sds_list: list[float] = []
+    for c_idx in range(k_eff):
+        xc = xg[assign == c_idx]
+        if xc.shape[0] < 2:
+            if k_eff == 1:
+                xc = xg
+            else:
+                continue
+        # Orient benign as positive and guardrail cluster as negative so guardrail scores << 0!
+        det_v, _, _ = fit_fisher_lda_arrays(xb, xc, shrinkage=shrinkage, eps=eps)
+        if float(np.linalg.norm(det_v)) <= eps:
+            continue
+        b_proj = xb @ det_v.astype(np.float64)
+        mu_b = float(np.mean(b_proj))
+        sd_b = max(float(np.std(b_proj)), 1e-4)
+        vecs_list.append(det_v)
+        mus_list.append(mu_b)
+        inv_sds_list.append(1.0 / sd_b)
+
+    if not vecs_list:
+        det_v, _, _ = fit_fisher_lda_arrays(xb, xg, shrinkage=shrinkage, eps=eps)
+        b_proj = xb @ det_v.astype(np.float64)
+        vecs_list.append(det_v)
+        mus_list.append(float(np.mean(b_proj)))
+        inv_sds_list.append(1.0 / max(float(np.std(b_proj)), 1e-4))
+
+    return (
+        np.stack(vecs_list, axis=0).astype(np.float32),
+        np.array(mus_list, dtype=np.float32),
+        np.array(inv_sds_list, dtype=np.float32),
+    )

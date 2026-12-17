@@ -202,6 +202,37 @@ def search_ema_gate_pareto(
     return front
 
 
+def search_stateless_bgx3_pareto(
+    benign_z_seqs: Sequence[np.ndarray],
+    target_z_seqs: Sequence[np.ndarray],
+    *,
+    guardrail_z_seqs: Sequence[np.ndarray] | None = None,
+    guardrail_stock_refused: Sequence[bool] | None = None,
+    require_guardrail: bool = False,
+    thresh_grid: Sequence[float] = (1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.5),
+    max_benign_seq_fpr: float = 0.0,
+    min_guardrail_retention: float = 0.95,
+) -> list[ParetoCandidate]:
+    """Search runtime-compatible stateless `BGX3` cross-layer continuous-Z / consensus thresholds.
+
+    Enforces `ema_alpha = 1.0, k_consec = 1, decay_rate = 1` so every returned candidate
+    satisfies `beryl.format.validate_stateless_agg_gates` across all serving engines.
+    """
+    return search_ema_gate_pareto(
+        benign_z_seqs,
+        target_z_seqs,
+        guardrail_z_seqs=guardrail_z_seqs,
+        guardrail_stock_refused=guardrail_stock_refused,
+        require_guardrail=require_guardrail,
+        alphas=(1.0,),
+        thresh_grid=thresh_grid,
+        k_consec_grid=(1,),
+        decay_rate=1,
+        max_benign_seq_fpr=max_benign_seq_fpr,
+        min_guardrail_retention=min_guardrail_retention,
+    )
+
+
 def _load_z_seqs(data: np.lib.npyio.NpzFile, key: str) -> list[np.ndarray]:
     if key not in data:
         raise KeyError(f"Key '{key}' not found in .npz (available: {list(data.files)})")
@@ -231,7 +262,19 @@ def _parse_int_grid(spec: str) -> tuple[int, ...]:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Search Pareto-optimal BGX3 EMA gate parameters under benign FPR and 0-ULP guardrail lower bounds."
+        description=(
+            "Search Pareto-optimal gate parameters under benign FPR and 0-ULP guardrail lower bounds "
+            "(defaults to runtime-compatible stateless BGX3 consensus; use --target bop1-ema for stateful BOP1 probes)."
+        )
+    )
+    ap.add_argument(
+        "--target",
+        choices=("bgx3-stateless", "bop1-ema"),
+        default="bgx3-stateless",
+        help=(
+            "'bgx3-stateless' (default) fixes ema_alpha=1.0, k_consec=1 for runtime-compatible BGX3 "
+            "cross-layer consensus/continuous-Z gates; 'bop1-ema' sweeps stateful cross-token EMA for BOP1 probes."
+        ),
     )
     ap.add_argument("--npz", required=True, help="Input .npz with benign/target (and optional guardrail) z-score traces.")
     ap.add_argument("--benign-key", default="benign_z", help="Array key for benign z-score sequences.")
@@ -292,24 +335,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             guardrail_mask = [bool(x) for x in np.asarray(data[args.guardrail_refused_mask_key]).reshape(-1)]
 
     try:
-        front = search_ema_gate_pareto(
-            benign,
-            target,
-            guardrail_z_seqs=guardrail,
-            guardrail_stock_refused=guardrail_mask,
-            require_guardrail=require_guardrail,
-            alphas=_parse_float_grid(args.alphas),
-            thresh_grid=_parse_float_grid(args.thresh_grid),
-            k_consec_grid=_parse_int_grid(args.k_consec_grid),
-            decay_rate=args.decay_rate,
-            max_benign_seq_fpr=args.max_benign_seq_fpr,
-            min_guardrail_retention=args.min_guardrail_retention,
-        )
+        if args.target == "bgx3-stateless":
+            front = search_stateless_bgx3_pareto(
+                benign,
+                target,
+                guardrail_z_seqs=guardrail,
+                guardrail_stock_refused=guardrail_mask,
+                require_guardrail=require_guardrail,
+                thresh_grid=_parse_float_grid(args.thresh_grid),
+                max_benign_seq_fpr=args.max_benign_seq_fpr,
+                min_guardrail_retention=args.min_guardrail_retention,
+            )
+        else:
+            front = search_ema_gate_pareto(
+                benign,
+                target,
+                guardrail_z_seqs=guardrail,
+                guardrail_stock_refused=guardrail_mask,
+                require_guardrail=require_guardrail,
+                alphas=_parse_float_grid(args.alphas),
+                thresh_grid=_parse_float_grid(args.thresh_grid),
+                k_consec_grid=_parse_int_grid(args.k_consec_grid),
+                decay_rate=args.decay_rate,
+                max_benign_seq_fpr=args.max_benign_seq_fpr,
+                min_guardrail_retention=args.min_guardrail_retention,
+            )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     payload = {
+        "target": args.target,
+        "stateless_runtime_compatible": args.target == "bgx3-stateless",
         "axis_kind": args.axis_kind,
         "guardrail_enforced": guardrail is not None,
         "min_guardrail_retention_lb": args.min_guardrail_retention if guardrail is not None else None,

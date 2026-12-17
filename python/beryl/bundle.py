@@ -112,6 +112,13 @@ class BerylBundle:
         return self.sidecar is not None or self.lowrank is not None
 
     @property
+    def is_stage_sensitive(self) -> bool:
+        """Return True iff residual mutations depend on prompt-boundary or generation stage."""
+        if self.lowrank is not None:
+            return True
+        return self.sidecar is not None and self.sidecar.is_stage_sensitive
+
+    @property
     def residual_digest(self) -> str | None:
         """Content hash over residual-mutating components only (`None` for probe-only `.bga`).
 

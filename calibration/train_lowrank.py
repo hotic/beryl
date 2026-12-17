@@ -85,11 +85,11 @@ def default_write_and_route_sites(n_layers: int) -> tuple[list[int], list[int]]:
     n_write = min(8, max(1, n_layers // 4))
     # Prefer the final quarter's MLP sites (2*l + 1), stepping sparsely on deep models.
     start_layer = max(1, n_layers - n_write)
-    write_sites = [2 * l + 1 for l in range(start_layer, n_layers)]
+    write_sites = [2 * lyr + 1 for lyr in range(start_layer, n_layers)]
     first_write = write_sites[0]
 
     # Place up to 4 read-only route taps strictly upstream of `first_write`.
-    cand_route = [2 * l for l in range(max(0, start_layer - 4), start_layer) if 2 * l < first_write]
+    cand_route = [2 * lyr for lyr in range(max(0, start_layer - 4), start_layer) if 2 * lyr < first_write]
     if not cand_route:
         cand_route = [0] if 0 < first_write else [first_write - 1]
     return write_sites, cand_route

@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+from typing import Sequence
+
 import numpy as np
 
-from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
-from ct_scan import run_grouped_ct_scan
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_ROOT / "python", _ROOT / "calibration"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec  # noqa: E402
+from ct_scan import run_grouped_ct_scan  # noqa: E402
 
 
 def fit_overthink_probe(
@@ -56,3 +65,14 @@ def fit_overthink_probe(
         cfg=cfg or OverthinkConfig(),
     )
     return probe, summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from beryl.cli import main as _cli_main
+
+    args = list(sys.argv[1:] if argv is None else argv)
+    return _cli_main(["calibrate-probe", *args])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
+import json
+from pathlib import Path
+import sys
+from typing import Sequence
 
 import numpy as np
 
-from beryl.calibration import StreamingMoments, compute_auroc, fit_fisher_lda
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "python"))
+
+from beryl.calibration import StreamingMoments, compute_auroc, fit_fisher_lda  # noqa: E402
 
 
 @dataclass
@@ -93,3 +102,65 @@ def run_grouped_ct_scan(
 
     results.sort(key=lambda r: (r.oof_auroc, r.cohen_d), reverse=True)
     return results
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Run grouped K-fold out-of-fold CT scan across 2*L residual sublayer sites."
+    )
+    ap.add_argument("--npz", required=True, help="Input .npz with pos_acts/neg_acts or labels + site_<s>.")
+    ap.add_argument("--pos-key", default="pos_acts")
+    ap.add_argument("--neg-key", default="neg_acts")
+    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--shrinkage", type=float, default=0.80)
+    ap.add_argument("--top-k", type=int, default=16)
+    ap.add_argument("--json-out", default=None, help="Optional JSON output path.")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from beryl.pipeline import load_calibration_npz
+
+    args = build_parser().parse_args(argv)
+    loaded = load_calibration_npz(args.npz, pos_key=args.pos_key, neg_key=args.neg_key)
+    pos_acts = loaded["pos_acts"]
+    neg_acts = loaded["neg_acts"]
+    if isinstance(pos_acts, dict):
+        sites = sorted(set(pos_acts) & set(neg_acts))
+        site_acts = {s: np.vstack([pos_acts[s], neg_acts[s]]) for s in sites}
+        n_p = pos_acts[sites[0]].shape[0]
+        n_n = neg_acts[sites[0]].shape[0]
+    else:
+        n_p = pos_acts.shape[0]
+        n_n = neg_acts.shape[0]
+        site_acts = {
+            s: np.vstack([pos_acts[:, s, :], neg_acts[:, s, :]])
+            for s in range(pos_acts.shape[1])
+        }
+    labels = np.concatenate([np.ones(n_p, dtype=np.int8), np.zeros(n_n, dtype=np.int8)])
+    groups = np.arange(n_p + n_n, dtype=np.int32)
+    res = run_grouped_ct_scan(
+        site_acts, labels, groups, n_folds=args.n_folds, shrinkage=args.shrinkage
+    )
+    rows = [
+        {
+            "site": r.site,
+            "layer": r.site // 2,
+            "sublayer": "attn" if (r.site % 2 == 0) else "ffn",
+            "oof_auroc": round(r.oof_auroc, 6),
+            "cohen_d": round(r.cohen_d, 4),
+            "tpr_at_1pct_fpr": round(r.tpr_at_1pct_fpr, 6),
+            "neg_mean": round(r.neg_mean, 6),
+            "neg_std": round(r.neg_std, 6),
+        }
+        for r in res[: max(1, args.top_k)]
+    ]
+    payload = {"npz": str(args.npz), "total_sites": len(res), "top_sites": rows}
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

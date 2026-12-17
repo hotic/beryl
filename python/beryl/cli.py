@@ -14,6 +14,14 @@ from beryl.bundle import load_bundle, save_bundle
 from beryl.format import save_bga
 from beryl.lowrank import apply_lowrank_block, validate_lowrank_adapter
 from beryl.ops import apply_bga_site
+from beryl.pipeline import (
+    calibrate_bga_from_activations,
+    calibrate_bop_from_activations,
+    collect_hf_activations,
+    load_calibration_npz,
+    load_prompts_jsonl,
+)
+from beryl.probes import OverthinkConfig
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -173,6 +181,169 @@ def cmd_unpack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_calibration_inputs(args: argparse.Namespace) -> dict[str, object]:
+    if args.npz:
+        p_keys = [x.strip() for x in (getattr(args, "protect_keys", "") or "").split(",") if x.strip()]
+        h_keys = [x.strip() for x in (getattr(args, "hard_neg_keys", "") or "").split(",") if x.strip()]
+        return load_calibration_npz(
+            args.npz,
+            pos_key=args.pos_key,
+            neg_key=args.neg_key,
+            guardrail_key=getattr(args, "guardrail_key", None),
+            fullstream_key=getattr(args, "fullstream_key", None),
+            protect_keys=p_keys,
+            hard_neg_keys=h_keys,
+        )
+    if not (args.model and args.pos_jsonl and args.neg_jsonl):
+        raise ValueError("Provide either --npz <activations.npz> OR (--model + --pos-jsonl + --neg-jsonl)")
+
+    pos_prompts = load_prompts_jsonl(args.pos_jsonl)
+    neg_prompts = load_prompts_jsonl(args.neg_jsonl)
+    fs_jsonl = getattr(args, "fullstream_jsonl", None)
+    use_fs = bool(fs_jsonl) or bool(getattr(args, "all_cov", False))
+    moments = {} if use_fs else None
+    pos_acts, moments = collect_hf_activations(
+        args.model,
+        pos_prompts,
+        device=args.device,
+        dtype=args.dtype,
+        trust_remote_code=args.trust_remote_code,
+        accumulate_fullstream_moments=use_fs,
+        existing_moments=moments,
+    )
+    neg_acts, moments = collect_hf_activations(
+        args.model,
+        neg_prompts,
+        device=args.device,
+        dtype=args.dtype,
+        trust_remote_code=args.trust_remote_code,
+        accumulate_fullstream_moments=use_fs,
+        existing_moments=moments,
+    )
+    if fs_jsonl:
+        fs_prompts = load_prompts_jsonl(fs_jsonl)
+        _, moments = collect_hf_activations(
+            args.model,
+            fs_prompts,
+            device=args.device,
+            dtype=args.dtype,
+            trust_remote_code=args.trust_remote_code,
+            accumulate_fullstream_moments=True,
+            existing_moments=moments,
+        )
+    guard_acts = None
+    if getattr(args, "guardrail_jsonl", None):
+        g_prompts = load_prompts_jsonl(args.guardrail_jsonl)
+        guard_acts, _ = collect_hf_activations(
+            args.model,
+            g_prompts,
+            device=args.device,
+            dtype=args.dtype,
+            trust_remote_code=args.trust_remote_code,
+        )
+    prot_acts = None
+    if getattr(args, "protect_jsonl", None):
+        p_prompts = load_prompts_jsonl(args.protect_jsonl)
+        p_arr, _ = collect_hf_activations(
+            args.model,
+            p_prompts,
+            device=args.device,
+            dtype=args.dtype,
+            trust_remote_code=args.trust_remote_code,
+        )
+        prot_acts = {"protected": p_arr}
+
+    return {
+        "pos_acts": pos_acts,
+        "neg_acts": neg_acts,
+        "guardrail_acts": guard_acts,
+        "fullstream_covs": moments,
+        "protected_acts": prot_acts,
+        "hard_neg_acts": None,
+        "n_layers": None,
+    }
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    try:
+        inputs = _resolve_calibration_inputs(args)
+        sidecar, report = calibrate_bga_from_activations(
+            inputs["pos_acts"],  # type: ignore[arg-type]
+            inputs["neg_acts"],  # type: ignore[arg-type]
+            n_layers=args.n_layers or inputs["n_layers"],  # type: ignore[arg-type]
+            mode=args.mode,
+            stage=args.stage,
+            top_k_sites=args.top_k_sites,
+            weight=args.weight,
+            quantile=args.quantile,
+            margin_sigma=args.margin_sigma,
+            hard_clamp_benign=(not args.no_hard_clamp),
+            consensus=args.consensus,
+            min_votes=args.min_votes,
+            veto_clusters=args.veto_clusters,
+            min_guardrail_retention=args.min_guardrail_retention,
+            fullstream_covs=inputs["fullstream_covs"],  # type: ignore[arg-type]
+            protected_acts=inputs["protected_acts"],  # type: ignore[arg-type]
+            hard_neg_acts=inputs["hard_neg_acts"],  # type: ignore[arg-type]
+            guardrail_acts=inputs["guardrail_acts"],  # type: ignore[arg-type]
+            shrinkage=args.shrinkage,
+        )
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    out_path = save_bundle(args.output, sidecar=sidecar)
+    if args.report_json:
+        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"CALIBRATED: {out_path} ({out_path.stat().st_size} bytes, "
+        f"mode={args.mode}, stage={args.stage}, consensus={args.consensus}, "
+        f"digest={sidecar.residual_digest()})"
+    )
+    return 0
+
+
+def cmd_calibrate_probe(args: argparse.Namespace) -> int:
+    try:
+        inputs = _resolve_calibration_inputs(args)
+        cfg = OverthinkConfig(
+            ema_alpha=args.ema_alpha,
+            thresh=args.thresh,
+            k_consec=args.k_consec,
+            min_think_toks=args.min_think_toks,
+            bias_init=args.bias_init,
+            bias_step=args.bias_step,
+            max_bias=args.max_bias,
+            decay_rate=args.decay_rate,
+        )
+        probe, report = calibrate_bop_from_activations(
+            inputs["pos_acts"],  # type: ignore[arg-type]
+            inputs["neg_acts"],  # type: ignore[arg-type]
+            n_layers=args.n_layers or inputs["n_layers"],  # type: ignore[arg-type]
+            top_k_sites=args.top_k_sites,
+            shrinkage=args.shrinkage,
+            cfg=cfg,
+        )
+        base_sidecar = None
+        base_lowrank = None
+        if args.base:
+            base_bundle = load_bundle(args.base)
+            base_sidecar = base_bundle.sidecar
+            base_lowrank = base_bundle.lowrank
+        out_path = save_bundle(args.output, sidecar=base_sidecar, bop=probe, lowrank=base_lowrank)
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    if args.report_json:
+        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"CALIBRATED_PROBE: {out_path} ({out_path.stat().st_size} bytes, "
+        f"sites={len(probe.specs)}, merged_base={bool(args.base)})"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beryl",
@@ -222,6 +393,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_unp.add_argument("--probe", default=None, help="Output path for probe-only .bga.")
     p_unp.add_argument("--lowrank", default=None, help="Output path for low-rank-only .bga.")
     p_unp.set_defaults(func=cmd_unpack)
+
+    def _add_source_args(ap: argparse.ArgumentParser) -> None:
+        ap.add_argument("--npz", default=None, help="Pre-captured activation .npz archive.")
+        ap.add_argument("--pos-key", default="pos_acts", help="Positive activation key in --npz.")
+        ap.add_argument("--neg-key", default="neg_acts", help="Negative/benign activation key in --npz.")
+        ap.add_argument("--model", default=None, help="HuggingFace model ID or path for live capture.")
+        ap.add_argument("--pos-jsonl", default=None, help="JSONL of positive contrast prompts/messages.")
+        ap.add_argument("--neg-jsonl", default=None, help="JSONL of benign contrast prompts/messages.")
+        ap.add_argument("--device", default=None, help="Capture device (e.g. cuda, cpu).")
+        ap.add_argument("--dtype", default="bfloat16", help="Capture dtype (bfloat16, float16, float32).")
+        ap.add_argument("--trust-remote-code", action="store_true")
+        ap.add_argument("--n-layers", type=int, default=None, help="Explicit model layer count override.")
+        ap.add_argument("--shrinkage", type=float, default=0.80, help="Fisher-LDA covariance shrinkage.")
+        ap.add_argument("--report-json", default=None, help="Optional JSON report output path.")
+        ap.add_argument("-o", "--output", required=True, help="Output .bga file path.")
+
+    p_cal = sub.add_parser(
+        "calibrate",
+        help="End-to-end BGA3 (BGX3) directional sidecar calibration from .npz or HuggingFace model.",
+    )
+    _add_source_args(p_cal)
+    p_cal.add_argument("--mode", choices=("spherical", "linear", "spherical_think", "linear_think"), default="spherical")
+    p_cal.add_argument("--stage", choices=("decode", "all", "answer", "think", "prefill"), default="decode")
+    p_cal.add_argument("--top-k-sites", type=int, default=4)
+    p_cal.add_argument("--weight", type=float, default=None)
+    p_cal.add_argument("--quantile", type=float, default=0.995)
+    p_cal.add_argument("--margin-sigma", type=float, default=0.5)
+    p_cal.add_argument("--no-hard-clamp", action="store_true")
+    p_cal.add_argument("--consensus", choices=("vote", "staggered_veto", "none"), default="vote")
+    p_cal.add_argument("--min-votes", type=int, default=2)
+    p_cal.add_argument("--veto-clusters", type=int, default=3)
+    p_cal.add_argument("--min-guardrail-retention", type=float, default=0.95)
+    p_cal.add_argument("--guardrail-key", default=None, help="Guardrail activation key in --npz.")
+    p_cal.add_argument("--fullstream-key", default=None, help="Full-stream token activation key in --npz.")
+    p_cal.add_argument("--protect-keys", default="", help="Comma-separated protected activation keys in --npz.")
+    p_cal.add_argument("--hard-neg-keys", default="", help="Comma-separated hard-negative keys in --npz.")
+    p_cal.add_argument("--all-cov", action="store_true", help="Whiten against full-stream token covariance.")
+    p_cal.add_argument("--fullstream-jsonl", default=None, help="Optional JSONL for full-stream covariance capture.")
+    p_cal.add_argument("--guardrail-jsonl", default=None, help="Optional JSONL of Stock-refused guardrail prompts.")
+    p_cal.add_argument("--protect-jsonl", default=None, help="Optional JSONL of protected capability prompts.")
+    p_cal.set_defaults(func=cmd_calibrate)
+
+    p_bop = sub.add_parser(
+        "calibrate-probe",
+        help="End-to-end read-only BOP1 overthinking probe calibration into a .bga container.",
+    )
+    _add_source_args(p_bop)
+    p_bop.add_argument("--base", default=None, help="Optional base .bga to merge the calibrated BOP1 probe into.")
+    p_bop.add_argument("--top-k-sites", type=int, default=6)
+    p_bop.add_argument("--ema-alpha", type=float, default=0.10)
+    p_bop.add_argument("--thresh", type=float, default=2.20)
+    p_bop.add_argument("--k-consec", type=float, default=16.0)
+    p_bop.add_argument("--min-think-toks", type=float, default=64.0)
+    p_bop.add_argument("--bias-init", type=float, default=1.50)
+    p_bop.add_argument("--bias-step", type=float, default=0.50)
+    p_bop.add_argument("--max-bias", type=float, default=6.00)
+    p_bop.add_argument("--decay-rate", type=float, default=2.0)
+    p_bop.set_defaults(func=cmd_calibrate_probe)
 
     return parser
 

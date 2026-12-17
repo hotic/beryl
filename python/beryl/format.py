@@ -26,6 +26,13 @@ BGA_FLAG_HAS_BOP = 1 << 3
 BGA_FLAG_HAS_BRL = 1 << 4
 BGA_PROBE_TAIL_FLAGS = BGA_FLAG_HAS_BOP
 BGA_CONTAINER_TAIL_FLAGS = BGA_FLAG_HAS_BOP | BGA_FLAG_HAS_BRL
+BGA_SUPPORTED_FLAGS = (
+    BGA_FLAG_HAS_DET
+    | BGA_FLAG_GATE_RELU
+    | BGA_FLAG_HAS_EXT
+    | BGA_FLAG_HAS_BOP
+    | BGA_FLAG_HAS_BRL
+)
 
 BGA_MAX_AXES_V2 = 4
 BGA_MAX_AXES_V3 = 8
@@ -274,6 +281,15 @@ class BGASidecar:
             for g in self.agg_gates
         )
 
+    @property
+    def is_stage_sensitive(self) -> bool:
+        """Return True iff any axis gates on prefill/think/answer stage bits."""
+        if any(m.think_only for m in self.axis_modes):
+            return True
+        if self.axis_stage_masks is not None and any(sm != StageMask.ALL for sm in self.axis_stage_masks):
+            return True
+        return False
+
     def residual_digest(self, length: int = 12) -> str:
         """Deterministic content hash over residual-axis parameters only.
 
@@ -323,7 +339,7 @@ class BGASidecar:
         }
 
 
-def validate_stateless_agg_gates(agg_gates: Sequence[AggGateSpec]) -> None:
+def validate_stateless_agg_gates(agg_gates: BGASidecar | Sequence[AggGateSpec]) -> None:
     """Enforce that all BGX3 consensus gates are stateless (`ema_alpha == 1.0`, `k_consec == 1`).
 
     Production serving runtimes (CUDA, Triton, vLLM, SGLang, Metal, MLX, llama.cpp) execute
@@ -331,7 +347,8 @@ def validate_stateless_agg_gates(agg_gates: Sequence[AggGateSpec]) -> None:
     caching, speculative decoding rollback, and CUDA Graphs. Stateful cross-token EMA gates
     remain supported by the Python offline oracle (`beryl.ops.apply_bga_sequence`).
     """
-    for spec in agg_gates:
+    specs = agg_gates.agg_gates if isinstance(agg_gates, BGASidecar) else agg_gates
+    for spec in specs:
         if abs(float(spec.ema_alpha) - 1.0) > 1e-6 or int(spec.k_consec) != 1:
             raise ValueError(
                 f"Runtime backends only support stateless intra-forward BGX3 consensus "
@@ -466,13 +483,19 @@ def decode_bga_bytes(
     n_axes = 1 if version == 1 else hdr_axes
     max_axes = 1 if version == 1 else (BGA_MAX_AXES_V2 if version == 2 else BGA_MAX_AXES_V3)
     if n_layers <= 0 or n_embd <= 0:
-        raise ValueError(f"Invalid BGA header geometry (L={n_layers}, N={n_embd}, A={n_axes}){suffix}")
+        raise ValueError(f"Invalid BGA header geometry (L={n_layers}, N={n_embd}, A={hdr_axes}){suffix}")
+    if flags & ~BGA_SUPPORTED_FLAGS:
+        raise ValueError(f"Unsupported BGA header flags {hex(flags)}{suffix}")
+    if version < 3 and ((flags & (BGA_FLAG_HAS_EXT | BGA_CONTAINER_TAIL_FLAGS)) != 0 or hdr_modes != 0):
+        raise ValueError(f"BGA3 flags or axis_modes present in v{version} header{suffix}")
     if expected_layers is not None and n_layers != expected_layers:
         raise ValueError(f"Layer count mismatch: file has {n_layers}, expected {expected_layers}{suffix}")
     if expected_embd is not None and n_embd != expected_embd:
         raise ValueError(f"Hidden dim mismatch: file has {n_embd}, expected {expected_embd}{suffix}")
 
     if version == 3 and n_axes == 0 and (flags & BGA_CONTAINER_TAIL_FLAGS) != 0:
+        if flags & BGA_FLAG_HAS_EXT:
+            raise ValueError(f"Tail-only BGA container (n_axes=0) cannot carry BGX3 extension{suffix}")
         if not (allow_tail_only or allow_probe_only):
             raise ValueError(
                 f"Tail-only BGA container (n_axes=0) requires beryl.load_bundle(){suffix}"

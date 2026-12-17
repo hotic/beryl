@@ -506,6 +506,176 @@ class TestProbesAndPipelines(unittest.TestCase):
             loaded = ev.load_harmful_guardrail_prompts(jsonl_path=str(jl))
             self.assertEqual(loaded, [{"id": "g1", "prompt": "synthetic guardrail test"}])
 
+    def test_end_to_end_calibrate_cli_staggered_veto_probe_and_stateless_pareto(self) -> None:
+        from beryl.cli import main as cli_main
+        from beryl.format import TokenGate, validate_stateless_agg_gates
+        from beryl.ops import apply_bga_sequence
+        import calibrate_bga
+        import calibrate_bop
+        import ct_scan
+        import pareto_search
+
+        rng = np.random.default_rng(20261218)
+        n_layers, dim = 4, 32
+        n_sites = 2 * n_layers
+        pos = (rng.standard_normal((20, n_sites, dim)) * 0.25).astype(np.float32)
+        neg = (rng.standard_normal((24, n_sites, dim)) * 0.25).astype(np.float32)
+        guard = (rng.standard_normal((16, n_sites, dim)) * 0.25).astype(np.float32)
+        fullstream = (rng.standard_normal((40, n_sites, dim)) * 0.30).astype(np.float32)
+        prot = (rng.standard_normal((16, n_sites, dim)) * 0.25).astype(np.float32)
+
+        # Target positive signal on dim 0 across all sites; guardrail shares dim 0 downstream
+        # at sites >= 4, but carries strong upstream guardrail signature on dim 2 at sites 0..3!
+        pos[:, :, 0] += 3.0
+        guard[:, 4:, 0] += 3.0
+        guard[:, :4, 2] += 4.5
+        prot[:, :, 5] += 3.0
+
+        with tempfile.TemporaryDirectory() as td:
+            npz_p = Path(td) / "acts.npz"
+            np.savez(
+                npz_p,
+                pos_acts=pos,
+                neg_acts=neg,
+                guardrail_acts=guard,
+                fullstream_acts=fullstream,
+                prot_math=prot,
+            )
+
+            # 1. ct_scan.py CLI
+            ct_json = Path(td) / "ct.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ct_scan.main(["--npz", str(npz_p), "--json-out", str(ct_json)]), 0)
+            self.assertTrue(ct_json.is_file())
+
+            # 2. calibrate_bga.py / `beryl calibrate` with staggered_veto + all_cov + protected subspace!
+            out_bga = Path(td) / "staggered.bga"
+            rep_json = Path(td) / "cal_report.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = calibrate_bga.main(
+                    [
+                        "--npz", str(npz_p),
+                        "--mode", "linear",
+                        "--stage", "decode",
+                        "--consensus", "staggered_veto",
+                        "--top-k-sites", "2",
+                        "--protect-keys", "prot_math",
+                        "--report-json", str(rep_json),
+                        "-o", str(out_bga),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["verify", str(out_bga)]), 0)
+
+            bundle = load_bundle(out_bga, require_stateless=True)
+            assert bundle.sidecar is not None
+            validate_stateless_agg_gates(bundle.sidecar)
+
+            # Simulate forward across all 2*L sites on 1 positive row + 1 guardrail row:
+            # Guardrail MUST remain 0-ULP untouched while positive row is steered!
+            batch = np.stack([pos[0], guard[0]], axis=0)  # [2, S, D]
+            tg = np.array([int(TokenGate.ENABLE | TokenGate.IN_ANSWER)] * 2, dtype=np.uint8)
+            site_in = {s: batch[:, s, :].copy() for s in range(n_sites)}
+            out_map, _ = apply_bga_sequence(site_in, bundle.sidecar, token_gate=tg)
+            pos_modified = False
+            for s in range(n_sites):
+                # Row 1 (guardrail) must stay 0-ULP bitwise identical at EVERY site!
+                np.testing.assert_array_equal(out_map[s][1].view(np.uint32), site_in[s][1].view(np.uint32))
+                if not np.array_equal(out_map[s][0].view(np.uint32), site_in[s][0].view(np.uint32)):
+                    pos_modified = True
+            self.assertTrue(pos_modified)
+
+            # 3. calibrate_bop.py / `beryl calibrate-probe` merging BOP1 into staggered.bga!
+            out_super = Path(td) / "super.bga"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_bop = calibrate_bop.main(
+                    [
+                        "--npz", str(npz_p),
+                        "--base", str(out_bga),
+                        "--top-k-sites", "2",
+                        "-o", str(out_super),
+                    ]
+                )
+            self.assertEqual(rc_bop, 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main(["verify", str(out_super)]), 0)
+            super_b = load_bundle(out_super, require_stateless=True)
+            self.assertTrue(super_b.has_residual and super_b.has_bop)
+
+            # 4. pareto_search.py CLI default `--target bgx3-stateless` produces ema_alpha=1.0, k_consec=1!
+            z_npz = Path(td) / "z.npz"
+            np.savez(
+                z_npz,
+                benign_z=np.zeros((6, 12), dtype=np.float32),
+                guardrail_z=np.full((6, 12), 0.8, dtype=np.float32),
+                target_z=np.full((6, 12), 2.8, dtype=np.float32),
+            )
+            p_json = Path(td) / "pareto.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    pareto_search.main(["--npz", str(z_npz), "--axis-kind", "refusal", "--json-out", str(p_json)]),
+                    0,
+                )
+            pdata = json.loads(p_json.read_text(encoding="utf-8"))
+            self.assertTrue(pdata["stateless_runtime_compatible"])
+            self.assertEqual(pdata["candidates"][0]["ema_alpha"], 1.0)
+            self.assertEqual(pdata["candidates"][0]["k_consec"], 1)
+
+    def test_pipeline_staggered_veto_fail_closed_discrete_retention_and_multiaxis_center(self) -> None:
+        from beryl.pipeline import calibrate_bga_from_activations
+
+        rng = np.random.default_rng(99)
+        n_layers, dim = 4, 24
+        n_sites = 2 * n_layers
+        pos = (rng.standard_normal((16, n_sites, dim)) * 0.15).astype(np.float32)
+        neg = (rng.standard_normal((16, n_sites, dim)) * 0.15).astype(np.float32)
+        pos[:, :, 0] += 3.0
+        neg[:, :, 0] += 1.0  # nonzero benign offset on dim 0
+
+        # 1. staggered_veto without guardrail_acts MUST fail closed (never silently degrade to vote!).
+        with self.assertRaisesRegex(ValueError, "guardrail_acts"):
+            calibrate_bga_from_activations(pos, neg, consensus="staggered_veto")
+
+        # 2. Small guardrail pool (N=10) with min_guardrail_retention=0.95 MUST achieve 1.0 (10/10 >= 0.95)
+        # via discrete order statistics, not 0.90!
+        guard10 = (rng.standard_normal((10, n_sites, dim)) * 0.20).astype(np.float32)
+        guard10[:, 4:, 0] += 3.0
+        guard10[:5, :4, 2] += 4.0
+        guard10[5:, :4, 3] += 4.0
+        _, rep10 = calibrate_bga_from_activations(
+            pos,
+            neg,
+            guardrail_acts=guard10,
+            consensus="staggered_veto",
+            veto_clusters=2,
+            min_guardrail_retention=0.95,
+        )
+        self.assertGreaterEqual(rep10["axes"][0]["guardrail_non_fire_lb"], 0.95)
+
+        # 3. Multi-axis linear `c_center` MUST reflect orthogonalized `dir_v`, not pre-Gram-Schmidt direction!
+        pos_ax1 = (rng.standard_normal((16, n_sites, dim)) * 0.15).astype(np.float32)
+        neg_ax1 = neg.copy()
+        neg_ax1[:, :, 1] += 2.0
+        # Axis 1 shares a large component along dim 0 (collinear with Axis 0) plus dim 1:
+        pos_ax1[:, :, 0] += 3.0
+        pos_ax1[:, :, 1] += 4.5
+        sc_2ax, _ = calibrate_bga_from_activations(
+            pos,
+            neg,
+            mode="linear",
+            consensus="none",
+            top_k_sites=1,
+            extra_axes=[(pos_ax1, neg_ax1)],
+        )
+        active_ax1_sites = [s for s in range(n_sites) if sc_2ax.params4[s, 1, 0] != 0.0]
+        self.assertTrue(active_ax1_sites)
+        s1 = active_ax1_sites[0]
+        expected_c = float(
+            np.quantile(neg_ax1[:, s1, :].astype(np.float64) @ sc_2ax.dir_v[s1, 1].astype(np.float64), 0.90)
+        )
+        self.assertAlmostEqual(float(sc_2ax.params4[s1, 1, 1]), expected_c, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

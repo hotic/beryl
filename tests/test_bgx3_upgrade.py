@@ -44,7 +44,7 @@ class TestBGX3AndUpgrade(unittest.TestCase):
         self.assertEqual(pack_stage_masks(None, 2), 0x77777777)
 
     def test_vote_mode_consensus_blocks_single_rogue_site(self) -> None:
-        n_layers, n_embd, n_axes = 2, 16, 1
+        n_layers, n_embd = 2, 16
         p4 = np.zeros((4, 1, 4), dtype=np.float32)
         dv = np.zeros((4, 1, n_embd), dtype=np.float32)
         dt = np.zeros((4, 1, n_embd), dtype=np.float32)
