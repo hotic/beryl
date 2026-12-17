@@ -158,6 +158,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
+          # Restore annotated tag object (actions/checkout overwrites refs/tags/<tag> with the dereferenced commit SHA).
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
           python3 - <<'PY'
           import os, subprocess, textwrap
           from pathlib import Path
