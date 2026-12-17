@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
 
 import numpy as np
@@ -99,6 +101,19 @@ class TestVLLMPlugin(unittest.TestCase):
             prefill_tail_tokens=1,
         )
         self.assertEqual(gates_k1, [pre, pre, pre, pre, ans, ans, 0, 0])
+
+        # Decode tokens inside `<think>` receive ENABLE | IN_THINK while prompt tail stays IN_ANSWER.
+        think = int(TokenGate.ENABLE | TokenGate.IN_THINK)
+        gates_think = build_vllm_token_gates(
+            req_ids=["rB", "rC"],
+            num_scheduled_tokens={"rB": 2, "rC": 1},
+            num_prompt_tokens=[4, 10],
+            num_computed_tokens=[2, 10],
+            req_gates={"rB": 1, "rC": 1},
+            prefill_tail_tokens=1,
+            in_think_flags={"rB": True, "rC": True},
+        )
+        self.assertEqual(gates_think, [pre, ans, think])
 
     def test_attach_hooks_bgx3_consensus_stage_and_zero_ulp(self) -> None:
         n_layers, n_embd = 2, 16
@@ -255,6 +270,133 @@ class TestVLLMPlugin(unittest.TestCase):
             apply_bop_to_logits(sc, logits, ["r0", "r1"], think_end_id=4, in_think_flags=[True, True])
             self.assertAlmostEqual(float(logits[0, 4].item()), 3.0, places=5)
             self.assertEqual(float(logits[1, 4].item()), 0.0)
+
+            # Mixed prefill+decode continuous batch: r_pre occupies rows 0..2 (score at row 2 = 0.1),
+            # r_dec occupies row 3 (score at row 3 = 2.5), while r_off has gate=0 (0-ULP bypass).
+            x_mix = torch.zeros((5, n_embd), dtype=torch.float32)
+            x_mix[0, 0] = 9.0  # non-final prompt token of r_pre MUST NOT trigger BOP1!
+            x_mix[2, 0] = 0.1  # final prompt token of r_pre -> benign
+            x_mix[3, 0] = 2.5  # decode token of r_dec -> triggers!
+            x_mix[4, 0] = 9.0  # decode token of r_off (gate=0) -> 0-ULP bypass!
+            _ = model(x_mix)
+            logits_mix = torch.zeros((3, 10), dtype=torch.float32)
+            apply_bop_to_logits(
+                sc,
+                logits_mix,
+                ["r_pre", "r_dec", "r_off"],
+                think_end_id=4,
+                in_think_flags=[True, True, True],
+                req_gates={"r_pre": 1, "r_dec": 1, "r_off": 0},
+                score_row_indices=[2, 3, 4],
+            )
+            self.assertEqual(float(logits_mix[0, 4].item()), 0.0)
+            self.assertAlmostEqual(float(logits_mix[1, 4].item()), 3.0, places=5)
+            self.assertEqual(float(logits_mix[2, 4].item()), 0.0)
+
+        # 3. Test build_vllm_lowrank_rows + Gemma sandwich post-norm & layer mismatch fail-closed.
+        from beryl_vllm.plugin import build_vllm_lowrank_rows
+
+        rids_lr, bnds_lr = build_vllm_lowrank_rows(
+            req_ids=["r_pre", "r_dec", "r_off"],
+            num_scheduled_tokens={"r_pre": 3, "r_dec": 1, "r_off": 2},
+            num_prompt_tokens=[3, 5, 2],
+            num_computed_tokens=[0, 5, 0],
+            req_gates={"r_pre": 1, "r_dec": 1, "r_off": 0},
+        )
+        self.assertEqual(rids_lr, [None, None, "r_pre", "r_dec", None, None])
+        self.assertEqual(bnds_lr, [False, False, True, False, False, False])
+
+        with tempfile.TemporaryDirectory() as td:
+            p_mm = save_bundle(Path(td) / "mm.bga", bop=bop)
+            sc_mm = BGARuntimeSidecar(p_mm, device="cpu")
+            wrong_layers_model = _FakeVLLMModel(n_layers + 1)
+            with self.assertRaises(RuntimeError):
+                attach_beryl_to_model(wrong_layers_model, sc_mm, use_custom_op=False)
+
+            # 4. Intermediate chunked-prefill steps (`sample_valid_flags=[False, True]`) MUST NOT advance
+            # BOP1 streak/token counters on unfinished prompt chunks!
+            model_ok = _FakeVLLMModel(n_layers)
+            attach_beryl_to_model(model_ok, sc_mm, use_custom_op=False)
+            x_chunk = torch.zeros((2, n_embd), dtype=torch.float32)
+            x_chunk[:, 0] = 2.5
+            _ = model_ok(x_chunk)
+            logits_chunk = torch.zeros((2, 10), dtype=torch.float32)
+            apply_bop_to_logits(
+                sc_mm,
+                logits_chunk,
+                ["r_mid_chunk", "r_decode_ready"],
+                think_end_id=4,
+                in_think_flags=[True, True],
+                sample_valid_flags=[False, True],
+            )
+            self.assertEqual(float(logits_chunk[0, 4].item()), 0.0)
+            self.assertAlmostEqual(float(logits_chunk[1, 4].item()), 3.0, places=5)
+            assert sc_mm.bop is not None
+            self.assertNotIn("r_mid_chunk", sc_mm.bop._trackers)
+            self.assertIn("r_decode_ready", sc_mm.bop._trackers)
+
+            # 5. 0-token finish batch (`sync_vllm_request_lifecycle`) cleans up trackers & gate dicts!
+            from beryl_vllm.plugin import _STATE, _assert_vllm_supported_parallelism, sync_vllm_request_lifecycle
+
+            _STATE["req_gate_by_id"]["r_decode_ready"] = 1
+            _STATE["req_tail_k_by_id"]["r_decode_ready"] = 4
+            zero_tok_sched_out = types.SimpleNamespace(
+                scheduled_new_reqs=[],
+                finished_req_ids=["r_decode_ready"],
+                num_scheduled_tokens={},
+                total_num_scheduled_tokens=0,
+            )
+            sync_vllm_request_lifecycle(zero_tok_sched_out, sc_mm)
+            self.assertNotIn("r_decode_ready", _STATE["req_gate_by_id"])
+            self.assertNotIn("r_decode_ready", _STATE["req_tail_k_by_id"])
+            self.assertNotIn("r_decode_ready", sc_mm.bop._trackers)
+
+            # 6. Multi-token speculative verification updates `<think>` causally per position!
+            verify_gates = build_vllm_token_gates(
+                req_ids=["r_spec"],
+                num_scheduled_tokens={"r_spec": 3},
+                num_prompt_tokens=[2],
+                num_computed_tokens=[2],
+                in_think_flags=[True],
+                req_token_ids=[[10, 90, 5, 91, 6]],  # pos 2: tok 5 (THINK), pos 3: tok 91 (ANSWER), pos 4: tok 6 (ANSWER)
+                think_start_id=90,
+                think_end_id=91,
+            )
+            self.assertEqual(
+                verify_gates,
+                [
+                    int(TokenGate.ENABLE | TokenGate.IN_THINK),
+                    int(TokenGate.ENABLE | TokenGate.IN_ANSWER),
+                    int(TokenGate.ENABLE | TokenGate.IN_ANSWER),
+                ],
+            )
+
+            # 7. PassConfig.enable_sp and async_scheduling (with BOP1) fail closed!
+            fake_runner_sp = types.SimpleNamespace(
+                vllm_config=types.SimpleNamespace(
+                    compilation_config=types.SimpleNamespace(
+                        pass_config=types.SimpleNamespace(enable_sp=True)
+                    )
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "enable_sp"):
+                _assert_vllm_supported_parallelism(fake_runner_sp)
+
+            old_bga_env = os.environ.get("BERYL_BGA_PATH")
+            os.environ["BERYL_BGA_PATH"] = str(p_mm)
+            try:
+                fake_runner_async = types.SimpleNamespace(
+                    vllm_config=types.SimpleNamespace(
+                        scheduler_config=types.SimpleNamespace(async_scheduling=True)
+                    )
+                )
+                with self.assertRaisesRegex(RuntimeError, "async_scheduling"):
+                    _assert_vllm_supported_parallelism(fake_runner_async)
+            finally:
+                if old_bga_env is None:
+                    os.environ.pop("BERYL_BGA_PATH", None)
+                else:
+                    os.environ["BERYL_BGA_PATH"] = old_bga_env
 
     def test_cuda_triton_and_vllm_register_idempotent(self) -> None:
         if not torch.cuda.is_available():
