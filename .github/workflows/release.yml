@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package versions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          expected = tag.removeprefix("v")
+          for rel in (
+              "pyproject.toml",
+              "backends/triton/pyproject.toml",
+              "backends/vllm/pyproject.toml",
+              "backends/mlx/pyproject.toml",
+          ):
+              ver = tomllib.loads(Path(rel).read_text(encoding="utf-8"))["project"]["version"]
+              assert ver == expected, f"{rel} version {ver!r} != tag {expected!r}"
+          init_txt = Path("python/beryl/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_txt, re.MULTILINE)
+          assert m and m.group(1) == expected, f"python/beryl/__init__.py version mismatch vs {expected!r}"
+          print(f"Verified all package versions match {tag} ({expected})")
+          PY
+
+      - name: Install and run release test gate
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" build
+          pytest -v tests/
+          python -m unittest discover -s backends/triton/tests -p "test_*.py" -v
+          python -m compileall -q python calibration benchmarks backends/triton backends/vllm backends/mlx
+          cmake -S backends/llama-cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/llama-cpp -j
+          ctest --test-dir build/llama-cpp --output-on-failure
+
+      - name: Build wheels and source distributions
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          for pkg in . backends/triton backends/vllm backends/mlx; do
+            python -m build --outdir dist "$pkg"
+          done
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          elif [[ "$(git cat-file -t "refs/tags/$TAG")" == "tag" ]]; then
+            gh release create "$TAG" dist/* \
+              --title "Beryl $TAG" \
+              --notes-from-tag \
+              $PRE_FLAG
+          else
+            gh release create "$TAG" dist/* \
+              --title "Beryl $TAG" \
+              --generate-notes \
+              $PRE_FLAG
+          fi
