@@ -1,8 +1,8 @@
 #pragma once
 
-// Header-only C++20 wire codec and bundle resolver for Beryl BGA v1-v3 (BGX3) and BOP1 probes.
-// Shared across CUDA, Apple Metal, and llama.cpp/ggml backends to keep binary parsing,
-// stateless consensus enforcement, and single-entry BERYL_BGA_PATH auto-discovery unified.
+// Header-only C++20 wire codec for single-format `.bga` containers
+// (BGA v1-v3 core + optional BGX3 extension + optional embedded BOP1 / BRL1 chunks).
+// Shared across CUDA, Apple Metal, and llama.cpp/ggml backends.
 
 #include <algorithm>
 #include <cmath>
@@ -25,13 +25,18 @@ constexpr uint32_t kBgaExtVersion = 1u;
 constexpr uint32_t kBopMagic = 0x31504F42u;      // "BOP1"
 constexpr uint32_t kBopMaxProbes = 16u;
 
+constexpr uint32_t kBrlMagic = 0x314C5242u;      // "BRL1"
+constexpr uint16_t kBrlVersion = 1u;
+
 constexpr uint32_t kBgaMaxAxes = 8u;
 
 constexpr uint32_t kBgaFlagHasDet = 1u << 0;
 constexpr uint32_t kBgaFlagGateRelu = 1u << 1;
 constexpr uint32_t kBgaFlagHasExt = 1u << 2;
 constexpr uint32_t kBgaFlagHasBop = 1u << 3;
+constexpr uint32_t kBgaFlagHasBrl = 1u << 4;
 constexpr uint32_t kBgaProbeTailFlags = kBgaFlagHasBop;
+constexpr uint32_t kBgaContainerTailFlags = kBgaFlagHasBop | kBgaFlagHasBrl;
 
 constexpr uint32_t kBgaAxisLinear = 0u;
 constexpr uint32_t kBgaAxisSpherical = 1u;
@@ -65,25 +70,30 @@ struct ParsedBgaFile {
     std::vector<float> agg_cfg;       // [2*L, A, 4] = (flags_f, mu, inv_sd, agg_thresh)
     std::vector<uint8_t> active_site; // [2*L]
 
-    // Optional embedded read-only probe payload (byte-for-byte valid standalone BOP1).
+    // Optional embedded trailing chunks inside `.bga`.
     std::vector<uint8_t> bop_chunk;
+    std::vector<uint8_t> brl_chunk;
 
     [[nodiscard]] uint32_t n_sites() const noexcept { return 2u * n_layers; }
     [[nodiscard]] bool has_residual() const noexcept { return n_axes > 0u; }
     [[nodiscard]] bool has_det() const noexcept { return (flags & kBgaFlagHasDet) != 0u && !det_v.empty(); }
     [[nodiscard]] bool has_bop() const noexcept { return !bop_chunk.empty(); }
+    [[nodiscard]] bool has_brl() const noexcept { return !brl_chunk.empty(); }
 };
 
 struct ResolvedBundleBytes {
     bool has_bga = false;
     bool has_bop = false;
+    bool has_brl = false;
     uint32_t n_layers = 0;
     uint32_t n_embd = 0;
 
     std::string bga_path;
     std::string bop_source;
+    std::string brl_source;
     std::vector<uint8_t> bga_bytes;
     std::vector<uint8_t> bop_bytes;
+    std::vector<uint8_t> brl_bytes;
 };
 
 namespace detail {
@@ -134,27 +144,124 @@ inline bool peek_magic(const std::filesystem::path& path, uint32_t& magic) noexc
     return true;
 }
 
-inline bool parse_tail_probe_chunks(const uint8_t* data, size_t size, size_t off,
-                                    uint32_t n_layers, uint32_t n_embd, uint32_t flags,
-                                    std::vector<uint8_t>& bop_chunk,
-                                    std::string& err, const std::string& source_label) {
+inline bool measure_brl1_chunk(const uint8_t* data, size_t size, size_t off,
+                               uint32_t n_layers, uint32_t n_embd,
+                               size_t& chunk_len, std::string& err, const std::string& source_label) {
+    if (size - off < 64u) {
+        err = with_source("truncated embedded BRL1 header", source_label);
+        return false;
+    }
+    size_t pos = off;
+    uint32_t magic = 0u;
+    uint16_t ver = 0u, dtype_code = 0u;
+    uint32_t clayers = 0u, cembd = 0u;
+    uint16_t n_write = 0u, n_route = 0u, bk = 0u, cflags = 0u;
+    uint64_t req_caps = 0u;
+    uint32_t crc32 = 0u, resv = 0u;
+
+    if (!read_pod(data, size, pos, magic) ||
+        !read_pod(data, size, pos, ver) ||
+        !read_pod(data, size, pos, dtype_code) ||
+        !read_pod(data, size, pos, clayers) ||
+        !read_pod(data, size, pos, cembd) ||
+        !read_pod(data, size, pos, n_write) ||
+        !read_pod(data, size, pos, n_route) ||
+        !read_pod(data, size, pos, bk) ||
+        !read_pod(data, size, pos, cflags) ||
+        !read_pod(data, size, pos, req_caps) ||
+        !read_pod(data, size, pos, crc32) ||
+        !read_pod(data, size, pos, resv)) {
+        err = with_source("truncated embedded BRL1 header", source_label);
+        return false;
+    }
+    (void) req_caps;
+    (void) crc32;
+    pos += 24u; // 24-byte model_fingerprint
+
+    if (magic != kBrlMagic || ver != kBrlVersion || cflags != 0u || resv != 0u ||
+        clayers != n_layers || cembd != n_embd || n_write == 0u || dtype_code > 2u) {
+        err = with_source("invalid embedded BRL1 chunk header", source_label);
+        return false;
+    }
+    if ((n_route > 0u && bk != 1u) || (n_route == 0u && bk != 0u)) {
+        err = with_source("invalid embedded BRL1 route_boundary_k", source_label);
+        return false;
+    }
+
+    const uint64_t elem_bytes = (dtype_code == 2u) ? 4u : 2u;
+    for (uint16_t i = 0u; i < n_write; ++i) {
+        uint32_t site = 0u;
+        uint16_t rank = 0u;
+        uint8_t op_kind = 0u, blk_resv = 0u;
+        if (!read_pod(data, size, pos, site) ||
+            !read_pod(data, size, pos, rank) ||
+            !read_pod(data, size, pos, op_kind) ||
+            !read_pod(data, size, pos, blk_resv)) {
+            err = with_source("truncated embedded BRL1 block header", source_label);
+            return false;
+        }
+        if (blk_resv != 0u || site >= 2u * n_layers || rank == 0u || rank > n_embd) {
+            err = with_source("invalid embedded BRL1 block header", source_label);
+            return false;
+        }
+        uint64_t body = 0u;
+        if (op_kind == 0u) {
+            body = 2u * elem_bytes * uint64_t{rank} * uint64_t{n_embd} + 4u * uint64_t{rank};
+        } else if (op_kind == 1u) {
+            if (rank < 2u) {
+                err = with_source("invalid embedded BRL1 ORTHO_ROT rank < 2", source_label);
+                return false;
+            }
+            body = elem_bytes * uint64_t{rank} * uint64_t{n_embd} + 4u * uint64_t{rank} * uint64_t{rank};
+        } else {
+            err = with_source("unsupported embedded BRL1 op_kind", source_label);
+            return false;
+        }
+        if (static_cast<uint64_t>(size - pos) < body) {
+            err = with_source("truncated embedded BRL1 block payload", source_label);
+            return false;
+        }
+        pos += static_cast<size_t>(body);
+    }
+
+    if (n_route > 0u) {
+        const uint64_t rbytes = 4u + 4u * uint64_t{n_route} +
+                                elem_bytes * uint64_t{n_route} * uint64_t{n_embd} +
+                                8u * uint64_t{n_route};
+        if (static_cast<uint64_t>(size - pos) < rbytes) {
+            err = with_source("truncated embedded BRL1 AutoRoute payload", source_label);
+            return false;
+        }
+        pos += static_cast<size_t>(rbytes);
+    }
+
+    chunk_len = pos - off;
+    return true;
+}
+
+inline bool parse_tail_chunks(const uint8_t* data, size_t size, size_t off,
+                              uint32_t n_layers, uint32_t n_embd, uint32_t flags,
+                              std::vector<uint8_t>& bop_chunk,
+                              std::vector<uint8_t>& brl_chunk,
+                              std::string& err, const std::string& source_label) {
     while (off < size) {
         if (size - off < 32u) {
             err = with_source("truncated trailing chunk header", source_label);
             return false;
         }
-        uint32_t chdr[8]{};
-        std::memcpy(chdr, data + off, sizeof(chdr));
-        const uint32_t cmagic = chdr[0];
-        const uint32_t cver = chdr[1];
-        const uint32_t clayers = chdr[2];
-        const uint32_t cembd = chdr[3];
-        const uint32_t ccount = chdr[4];
+        uint32_t cmagic = 0u;
+        std::memcpy(&cmagic, data + off, sizeof(cmagic));
         if (cmagic == kBopMagic) {
             if (!bop_chunk.empty()) {
                 err = with_source("duplicate embedded BOP1 chunk", source_label);
                 return false;
             }
+            uint32_t chdr[8]{};
+            std::memcpy(chdr, data + off, sizeof(chdr));
+            const uint32_t cver = chdr[1];
+            const uint32_t clayers = chdr[2];
+            const uint32_t cembd = chdr[3];
+            const uint32_t ccount = chdr[4];
             if (cver != 1u || clayers != n_layers || cembd != n_embd ||
                 ccount == 0u || ccount > kBopMaxProbes) {
                 err = with_source("invalid embedded BOP1 chunk header", source_label);
@@ -167,6 +274,17 @@ inline bool parse_tail_probe_chunks(const uint8_t* data, size_t size, size_t off
             }
             bop_chunk.assign(data + off, data + off + static_cast<size_t>(need));
             off += static_cast<size_t>(need);
+        } else if (cmagic == kBrlMagic) {
+            if (!brl_chunk.empty()) {
+                err = with_source("duplicate embedded BRL1 chunk", source_label);
+                return false;
+            }
+            size_t clen = 0u;
+            if (!measure_brl1_chunk(data, size, off, n_layers, n_embd, clen, err, source_label)) {
+                return false;
+            }
+            brl_chunk.assign(data + off, data + off + clen);
+            off += clen;
         } else {
             err = with_source("unknown trailing chunk magic", source_label);
             return false;
@@ -174,6 +292,18 @@ inline bool parse_tail_probe_chunks(const uint8_t* data, size_t size, size_t off
     }
     if ((flags & kBgaFlagHasBop) != 0u && bop_chunk.empty()) {
         err = with_source("BGA header sets BGA_FLAG_HAS_BOP without BOP1 chunk", source_label);
+        return false;
+    }
+    if (!bop_chunk.empty() && (flags & kBgaFlagHasBop) == 0u) {
+        err = with_source("embedded BOP1 chunk present without BGA_FLAG_HAS_BOP", source_label);
+        return false;
+    }
+    if ((flags & kBgaFlagHasBrl) != 0u && brl_chunk.empty()) {
+        err = with_source("BGA header sets BGA_FLAG_HAS_BRL without BRL1 chunk", source_label);
+        return false;
+    }
+    if (!brl_chunk.empty() && (flags & kBgaFlagHasBrl) == 0u) {
+        err = with_source("embedded BRL1 chunk present without BGA_FLAG_HAS_BRL", source_label);
         return false;
     }
     return true;
@@ -218,10 +348,10 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         return false;
     }
 
-    // Probe-only BGA3 container (n_axes == 0 with embedded BOP1 tail chunk).
-    if (ver == 3u && n_axes == 0u && (flags & kBgaProbeTailFlags) != 0u) {
+    // Tail-only BGA3 container (n_axes == 0 with embedded BOP1 and/or BRL1 chunks).
+    if (ver == 3u && n_axes == 0u && (flags & kBgaContainerTailFlags) != 0u) {
         if (!allow_probe_only) {
-            err = detail::with_source("probe-only BGA container (n_axes=0) has no residual axes", source_label);
+            err = detail::with_source("tail-only BGA container (n_axes=0) has no directional axes", source_label);
             return false;
         }
         ParsedBgaFile parsed;
@@ -234,8 +364,8 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         parsed.axis_modes = 0u;
         parsed.stage_masks = kBgaStageMasksAll;
         parsed.active_site.assign(static_cast<size_t>(2u * n_layers), 0u);
-        if (!detail::parse_tail_probe_chunks(data, size, 32u, n_layers, n_embd, flags,
-                                             parsed.bop_chunk, err, source_label)) {
+        if (!detail::parse_tail_chunks(data, size, 32u, n_layers, n_embd, flags,
+                                       parsed.bop_chunk, parsed.brl_chunk, err, source_label)) {
             return false;
         }
         out = std::move(parsed);
@@ -338,7 +468,6 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
                     err = detail::with_source("malformed BGX3 AggGateSpec", source_label);
                     return false;
                 }
-                // Runtime backends strictly enforce stateless intra-forward consensus (ema_alpha==1, k_consec==1).
                 if (!std::isfinite(ema_alpha) || std::fabs(ema_alpha - 1.0f) > 1e-6f || k_consec != 1u) {
                     err = detail::with_source(
                         "unsupported stateful BGX3 AggGateSpec (runtime requires ema_alpha==1.0 and k_consec==1)",
@@ -387,10 +516,10 @@ inline bool parse_bga_bytes(const uint8_t* data, size_t size, ParsedBgaFile& out
         }
     }
 
-    // Optional tail-appended BOP1 read-only probe chunk.
-    if (off < size || (flags & kBgaProbeTailFlags) != 0u) {
-        if (!detail::parse_tail_probe_chunks(data, size, off, n_layers, n_embd, flags,
-                                             parsed.bop_chunk, err, source_label)) {
+    // Optional tail-appended BOP1 / BRL1 chunks.
+    if (off < size || (flags & kBgaContainerTailFlags) != 0u) {
+        if (!detail::parse_tail_chunks(data, size, off, n_layers, n_embd, flags,
+                                       parsed.bop_chunk, parsed.brl_chunk, err, source_label)) {
             return false;
         }
     }
@@ -424,8 +553,8 @@ inline bool load_bga_file(const std::string& path, ParsedBgaFile& out, std::stri
                            path, allow_probe_only);
 }
 
-// Single-entry auto-discovery matching Python `beryl.bundle.load_bundle`:
-// supports super `.bga`, companion `<bga>.bop`, standalone `.bop`, or bundle dir.
+// Single-format `.bga` container resolver matching Python `beryl.bundle.load_bundle`.
+// Rejects non-`.bga` files and directories (fail-closed).
 inline bool resolve_bundle_path(const std::string& path_str, ResolvedBundleBytes& out, std::string& err,
                                 uint32_t expected_layers = 0u, uint32_t expected_embd = 0u) {
     namespace fs = std::filesystem;
@@ -433,108 +562,47 @@ inline bool resolve_bundle_path(const std::string& path_str, ResolvedBundleBytes
     const fs::path p(path_str);
     std::error_code ec;
     if (!fs::exists(p, ec)) {
-        err = "Beryl artifact path not found: " + path_str;
+        err = "Beryl .bga file not found: " + path_str;
+        return false;
+    }
+    if (!fs::is_regular_file(p, ec)) {
+        err = "Beryl expects a single .bga file path: " + path_str;
         return false;
     }
 
-    auto load_bga_into = [&](const fs::path& fp) -> bool {
-        std::vector<uint8_t> raw;
-        if (!detail::read_file_bytes(fp, raw, err)) return false;
-        ParsedBgaFile parsed;
-        if (!parse_bga_bytes(raw.data(), raw.size(), parsed, err, expected_layers, expected_embd,
-                             fp.string(), /*allow_probe_only=*/true)) {
-            return false;
-        }
-        out.n_layers = parsed.n_layers;
-        out.n_embd = parsed.n_embd;
-        if (parsed.has_residual()) {
-            out.has_bga = true;
-            out.bga_path = fp.string();
-            out.bga_bytes = std::move(raw);
-        }
-        if (parsed.has_bop()) {
-            out.has_bop = true;
-            out.bop_source = fp.string() + "#BOP1";
-            out.bop_bytes = std::move(parsed.bop_chunk);
-        }
-        return true;
-    };
+    uint32_t magic = 0u;
+    if (!detail::peek_magic(p, magic) || !detail::is_bga_magic(magic)) {
+        err = "expected a .bga file (magic BGA1/BGA2/BGA3): " + path_str;
+        return false;
+    }
 
-    auto load_bop_into = [&](const fs::path& fp) -> bool {
-        std::vector<uint8_t> raw;
-        if (!detail::read_file_bytes(fp, raw, err)) return false;
-        if (raw.size() < 32u) {
-            err = "probe file too small: " + fp.string();
-            return false;
-        }
-        uint32_t hdr[8]{};
-        std::memcpy(hdr, raw.data(), sizeof(hdr));
-        if (hdr[0] != kBopMagic || hdr[1] != 1u) {
-            err = "invalid probe header in " + fp.string();
-            return false;
-        }
-        if ((expected_layers != 0u && hdr[2] != expected_layers) ||
-            (expected_embd != 0u && hdr[3] != expected_embd)) {
-            err = "probe model shape mismatch in " + fp.string();
-            return false;
-        }
-        if (out.n_layers != 0u && (hdr[2] != out.n_layers || hdr[3] != out.n_embd)) {
-            err = "bundle geometry mismatch in " + fp.string();
-            return false;
-        }
-        out.n_layers = hdr[2];
-        out.n_embd = hdr[3];
+    std::vector<uint8_t> raw;
+    if (!detail::read_file_bytes(p, raw, err)) return false;
+
+    ParsedBgaFile parsed;
+    if (!parse_bga_bytes(raw.data(), raw.size(), parsed, err, expected_layers, expected_embd,
+                         p.string(), /*allow_probe_only=*/true)) {
+        return false;
+    }
+
+    out.n_layers = parsed.n_layers;
+    out.n_embd = parsed.n_embd;
+    if (parsed.has_residual()) {
+        out.has_bga = true;
+        out.bga_path = p.string();
+        out.bga_bytes = std::move(raw);
+    }
+    if (parsed.has_bop()) {
         out.has_bop = true;
-        out.bop_source = fp.string();
-        out.bop_bytes = std::move(raw);
-        return true;
-    };
-
-    if (fs::is_regular_file(p, ec)) {
-        uint32_t magic = 0u;
-        if (!detail::peek_magic(p, magic)) {
-            err = "failed to read artifact magic: " + path_str;
-            return false;
-        }
-        if (detail::is_bga_magic(magic)) {
-            if (!load_bga_into(p)) return false;
-            const fs::path comp_bop(path_str + ".bop");
-            if (fs::is_regular_file(comp_bop, ec)) {
-                if (!load_bop_into(comp_bop)) return false;
-            }
-            return true;
-        }
-        if (magic == kBopMagic) return load_bop_into(p);
-        err = "unrecognized Beryl artifact magic in " + path_str;
-        return false;
+        out.bop_source = p.string() + "#BOP1";
+        out.bop_bytes = std::move(parsed.bop_chunk);
     }
-
-    if (fs::is_directory(p, ec)) {
-        std::vector<fs::path> bgas, bops;
-        for (const auto& entry : fs::directory_iterator(p, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const std::string fname = entry.path().filename().string();
-            if (!fname.empty() && fname[0] == '.') continue;
-            uint32_t m = 0u;
-            if (!detail::peek_magic(entry.path(), m)) continue;
-            if (detail::is_bga_magic(m)) bgas.push_back(entry.path());
-            else if (m == kBopMagic) bops.push_back(entry.path());
-        }
-        if (bgas.size() > 1u || bops.size() > 1u) {
-            err = "ambiguous Beryl bundle directory (multiple artifacts of same type): " + path_str;
-            return false;
-        }
-        if (bgas.empty() && bops.empty()) {
-            err = "no Beryl artifacts found in directory: " + path_str;
-            return false;
-        }
-        if (!bgas.empty() && !load_bga_into(bgas[0])) return false;
-        if (!bops.empty() && !load_bop_into(bops[0])) return false;
-        return true;
+    if (parsed.has_brl()) {
+        out.has_brl = true;
+        out.brl_source = p.string() + "#BRL1";
+        out.brl_bytes = std::move(parsed.brl_chunk);
     }
-
-    err = "unsupported Beryl artifact path: " + path_str;
-    return false;
+    return true;
 }
 
 } // namespace beryl::common

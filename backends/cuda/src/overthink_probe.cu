@@ -318,7 +318,8 @@ bool overthink_probe_load_bytes(const uint8_t* raw, size_t raw_size, const std::
     if (!overthink_probe_upload(specs, vecs, nl, ne, cfg, err)) return false;
     {
         std::lock_guard<std::mutex> lk(g_ot_mu);
-        g_file_path = (source_label.find('#') == std::string::npos) ? source_label : std::string{};
+        const size_t hash_pos = source_label.find('#');
+        g_file_path = (hash_pos == std::string::npos) ? source_label : source_label.substr(0, hash_pos);
         g_file_gen = hdr[5];
         std::error_code ec;
         if (!g_file_path.empty()) {
@@ -343,33 +344,23 @@ bool overthink_probe_load_bytes(const uint8_t* raw, size_t raw_size, const std::
 
 bool overthink_probe_load_file(const std::string& path, int64_t expected_layers, int64_t expected_embd,
                                std::string& err) {
-    std::vector<uint8_t> raw;
-    if (!beryl::common::detail::read_file_bytes(std::filesystem::path(path), raw, err)) {
+    beryl::common::ResolvedBundleBytes bundle;
+    if (!beryl::common::resolve_bundle_path(path, bundle, err,
+                                            expected_layers > 0 ? static_cast<uint32_t>(expected_layers) : 0u,
+                                            expected_embd > 0 ? static_cast<uint32_t>(expected_embd) : 0u)) {
         err = "overthink probe: " + err;
         return false;
     }
-    return overthink_probe_load_bytes(raw.data(), raw.size(), path, expected_layers, expected_embd, err);
+    if (!bundle.has_bop) {
+        err = "overthink probe: no embedded BOP1 chunk found in " + path;
+        return false;
+    }
+    return overthink_probe_load_bytes(bundle.bop_bytes.data(), bundle.bop_bytes.size(),
+                                      bundle.bop_source, expected_layers, expected_embd, err);
 }
 
 bool overthink_probe_load_env(int64_t n_layers, int64_t n_embd, std::string& err) {
-    const char* legacy_env = std::getenv("BERYL_BOP_PATH");
-    const char* legacy_name = "BERYL_BOP_PATH";
-    if (legacy_env == nullptr || legacy_env[0] == 0) {
-        legacy_env = std::getenv("BERYL_OVERTHINK_PROBE");
-        legacy_name = "BERYL_OVERTHINK_PROBE";
-    }
     const char* bga_env = std::getenv("BERYL_BGA_PATH");
-
-    if (legacy_env != nullptr && legacy_env[0] != 0) {
-        if (bga_env != nullptr && bga_env[0] != 0) {
-            beryl::log::warn("beryl-cuda",
-                             "legacy %s=%s overriding auto-discovered BOP from BERYL_BGA_PATH=%s "
-                             "(prefer companion <bga>.bop or embedded BOP1)",
-                             legacy_name, legacy_env, bga_env);
-        }
-        return overthink_probe_load_file(legacy_env, n_layers, n_embd, err);
-    }
-
     if (bga_env == nullptr || bga_env[0] == 0) return true;
     beryl::common::ResolvedBundleBytes bundle;
     if (!beryl::common::resolve_bundle_path(bga_env, bundle, err,
@@ -396,19 +387,21 @@ void overthink_probe_maybe_reload_cfg() {
     const auto mt = std::filesystem::last_write_time(g_file_path, ec);
     if (ec) return;
     const auto sz = std::filesystem::file_size(g_file_path, ec);
-    if (ec) return;
-    const uintmax_t expected_sz = sizeof(uint32_t) * 8 + sizeof(OverthinkCfg) +
-                                  (uintmax_t) g_op.n_probes * (sizeof(OverthinkProbeSpec) + (uintmax_t) g_op.n_embd * sizeof(float));
-    if (sz != expected_sz) return;
-    std::ifstream in(g_file_path, std::ios::binary);
-    if (!in) return;
+    if (ec || (mt == g_file_mtime && sz == g_file_size)) return;
+    beryl::common::ResolvedBundleBytes bundle;
+    std::string rerr;
+    if (!beryl::common::resolve_bundle_path(g_file_path, bundle, rerr,
+                                            static_cast<uint32_t>(g_op.n_layers),
+                                            static_cast<uint32_t>(g_op.n_embd)) ||
+        !bundle.has_bop || bundle.bop_bytes.size() < sizeof(uint32_t) * 8 + sizeof(OverthinkCfg)) {
+        return;
+    }
     uint32_t hdr[8] = {};
-    if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) return;
+    std::memcpy(hdr, bundle.bop_bytes.data(), sizeof(hdr));
     if (hdr[0] != kBopMagic || hdr[1] != 1u) return;
     if ((int64_t) hdr[2] != g_op.n_layers || (int64_t) hdr[3] != g_op.n_embd || (int) hdr[4] != g_op.n_probes) return;
-    if (mt == g_file_mtime && sz == g_file_size && hdr[5] == g_file_gen) return;
     OverthinkCfg cfg{};
-    if (!in.read(reinterpret_cast<char*>(&cfg), sizeof(OverthinkCfg))) return;
+    std::memcpy(&cfg, bundle.bop_bytes.data() + sizeof(hdr), sizeof(OverthinkCfg));
     if (!sanitize_cfg(cfg)) return;
     apply_cfg_env_override(cfg);
     g_op.cfg = cfg;

@@ -470,7 +470,7 @@ bool gated_ablation_load_env(int64_t n_layers, int64_t n_embd, std::string& err)
     g_abl.default_gate = def_gate;
     g_abl.trace_batch = (trace_env == "1" || trace_env == "true");
 
-    // Auto-discover bundle: handle super `.bga`, bundle directory, or probe-only `.bop`.
+    // Resolve single `.bga` container (fail-closed on unsupported embedded BRL1 chunks).
     beryl::common::ResolvedBundleBytes bundle;
     if (!beryl::common::resolve_bundle_path(env, bundle, err,
                                             n_layers > 0 ? static_cast<uint32_t>(n_layers) : 0u,
@@ -478,13 +478,17 @@ bool gated_ablation_load_env(int64_t n_layers, int64_t n_embd, std::string& err)
         err = "gated ablation: " + err;
         return false;
     }
+    if (bundle.has_brl) {
+        err = "gated ablation: embedded BRL1 low-rank chunk is not supported by libberyl_cuda yet";
+        return false;
+    }
     if (!bundle.has_bga) {
         if (per_req) {
-            err = "gated ablation: per-request mode requires residual BGA axes in BERYL_BGA_PATH";
+            err = "gated ablation: per-request mode requires directional BGA axes in BERYL_BGA_PATH";
             return false;
         }
         beryl::log::info("beryl-cuda",
-                         "BERYL_BGA_PATH (%s) is probe-only (bop=%d); residual ablation inactive",
+                         "BERYL_BGA_PATH (%s) is probe-only (bop=%d); directional steering inactive",
                          env, bundle.has_bop ? 1 : 0);
         return true;
     }

@@ -366,24 +366,91 @@ void test_common_wire_stateless_rejection_and_super_bga_bundle() {
     require(resolved.has_bga && resolved.has_bop && resolved.bop_bytes == bop_chunk,
             "super .bga must expose embedded BOP1 bytes verbatim");
 
-    // 3. Companion `<bga>.bop` auto-overrides embedded BOP1!
-    std::vector<uint8_t> comp_bop = bop_chunk;
-    const float new_thresh = 3.5f;
-    std::memcpy(comp_bop.data() + 36, &new_thresh, 4);
-    const std::string p_comp = p_super + ".bop";
+    // 3. Reject standalone BOP1 files and directories (fail-closed single-format `.bga` contract).
+    const std::string p_raw_bop = "/tmp/beryl_ggml_standalone.bop";
     {
-        std::ofstream out(p_comp, std::ios::binary);
-        out.write(reinterpret_cast<const char*>(comp_bop.data()), static_cast<std::streamsize>(comp_bop.size()));
+        std::ofstream out(p_raw_bop, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bop_chunk.data()), static_cast<std::streamsize>(bop_chunk.size()));
     }
-    require(beryl::common::resolve_bundle_path(p_super, resolved, err, 2u, 64u),
-            "companion <bga>.bop must auto-override");
-    require(resolved.bop_bytes == comp_bop && resolved.bop_source == p_comp,
-            "companion <bga>.bop bytes must take precedence over embedded BOP1");
+    require(!beryl::common::resolve_bundle_path(p_raw_bop, resolved, err, 2u, 64u),
+            "resolve_bundle_path must reject standalone BOP1 files");
+    require(!beryl::common::resolve_bundle_path("/tmp", resolved, err, 2u, 64u),
+            "resolve_bundle_path must reject directories");
+
+    // 4. Probe-only `.bga` (n_axes=0 + kBgaFlagHasBop) and low-rank `.bga` (n_axes=0 + kBgaFlagHasBrl) unpack cleanly.
+    const std::string p_probe_bga = "/tmp/beryl_ggml_probe_only.bga";
+    {
+        std::vector<uint8_t> po;
+        write_u32(po, beryl::common::kBgaMagicV3);
+        write_u32(po, 3u);
+        write_u32(po, 2u);
+        write_u32(po, 64u);
+        write_u32(po, beryl::common::kBgaFlagHasBop);
+        write_u32(po, 1u);
+        write_u32(po, 0u);
+        write_u32(po, 0u);
+        po.insert(po.end(), bop_chunk.begin(), bop_chunk.end());
+        std::ofstream out(p_probe_bga, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(po.data()), static_cast<std::streamsize>(po.size()));
+    }
+    require(beryl::common::resolve_bundle_path(p_probe_bga, resolved, err, 2u, 64u),
+            "resolve_bundle_path must unpack probe-only .bga");
+    require(!resolved.has_bga && resolved.has_bop && !resolved.has_brl && resolved.bop_bytes == bop_chunk,
+            "probe-only .bga must expose embedded BOP1 chunk");
+
+    // Minimal valid BRL1 chunk (1 SILU block, r=2, fp16, n_route=0) embedded inside `.bga`.
+    std::vector<uint8_t> brl_chunk;
+    write_u32(brl_chunk, beryl::common::kBrlMagic);
+    auto write_u16 = [](std::vector<uint8_t>& buf, uint16_t v) {
+        const size_t off = buf.size();
+        buf.resize(off + 2);
+        std::memcpy(buf.data() + off, &v, 2);
+    };
+    write_u16(brl_chunk, 1u);   // ver
+    write_u16(brl_chunk, 0u);   // dtype fp16
+    write_u32(brl_chunk, 2u);   // n_layers
+    write_u32(brl_chunk, 64u);  // n_embd
+    write_u16(brl_chunk, 1u);   // n_write
+    write_u16(brl_chunk, 0u);   // n_route
+    write_u16(brl_chunk, 0u);   // bk
+    write_u16(brl_chunk, 0u);   // flags
+    write_u32(brl_chunk, 1u);   // req_caps lo
+    write_u32(brl_chunk, 0u);   // req_caps hi
+    write_u32(brl_chunk, 0u);   // crc placeholder
+    write_u32(brl_chunk, 0u);   // reserved
+    brl_chunk.resize(brl_chunk.size() + 24u, 0u); // fingerprint
+    write_u32(brl_chunk, 1u);   // site 1
+    write_u16(brl_chunk, 2u);   // rank 2
+    brl_chunk.push_back(0u);    // OP_LOWRANK_SILU
+    brl_chunk.push_back(0u);    // resv
+    brl_chunk.resize(brl_chunk.size() + (2u * 2u * 2u * 64u + 4u * 2u), 0u);
+
+    const std::string p_brl_bga = "/tmp/beryl_ggml_lowrank.bga";
+    {
+        std::vector<uint8_t> lb;
+        write_u32(lb, beryl::common::kBgaMagicV3);
+        write_u32(lb, 3u);
+        write_u32(lb, 2u);
+        write_u32(lb, 64u);
+        write_u32(lb, beryl::common::kBgaFlagHasBrl);
+        write_u32(lb, 1u);
+        write_u32(lb, 0u);
+        write_u32(lb, 0u);
+        lb.insert(lb.end(), brl_chunk.begin(), brl_chunk.end());
+        std::ofstream out(p_brl_bga, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(lb.data()), static_cast<std::streamsize>(lb.size()));
+    }
+    require(beryl::common::resolve_bundle_path(p_brl_bga, resolved, err, 2u, 64u),
+            "resolve_bundle_path must unpack lowrank-only .bga");
+    require(!resolved.has_bga && !resolved.has_bop && resolved.has_brl && resolved.brl_bytes == brl_chunk,
+            "lowrank-only .bga must expose embedded BRL1 chunk");
 
     std::remove(p_ok.c_str());
     std::remove(p_super.c_str());
-    std::remove(p_comp.c_str());
-    std::printf("[PASS] C++20 bga_wire stateless rejection + super .bga + companion <bga>.bop overlay\n");
+    std::remove(p_raw_bop.c_str());
+    std::remove(p_probe_bga.c_str());
+    std::remove(p_brl_bga.c_str());
+    std::printf("[PASS] C++20 bga_wire stateless rejection + single-format .bga (BOP1/BRL1) + fail-closed checks\n");
 }
 
 } // namespace

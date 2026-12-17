@@ -26,8 +26,8 @@ int main() {
     std::mt19937 rng(20261211);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // 1. Write a 3-site ATTN-only .bop file and load it
-    const std::string path = "/tmp/test_overthink_probe.bop";
+    // 1. Write a 3-site ATTN-only probe-only `.bga` file (BGA3 n_axes=0 + embedded BOP1) and load it
+    const std::string path = "/tmp/test_overthink_probe.bga";
     std::vector<k::OverthinkProbeSpec> specs = {
         {1, 0, 0.25f, 1.0f / (0.8f * 3.0f)},
         {4, 0, -0.15f, 1.0f / (1.2f * 3.0f)},
@@ -56,6 +56,8 @@ int main() {
     }
     {
         std::ofstream out(path, std::ios::binary);
+        uint32_t bga_hdr[8] = {0x33414742u /* BGA3 */, 3u, (uint32_t) NL, (uint32_t) NE, 0x08u /* HAS_BOP */, 1u, 0u, 0u};
+        out.write(reinterpret_cast<const char*>(bga_hdr), sizeof(bga_hdr));
         uint32_t hdr[8] = {k::kBopMagic, 1u, (uint32_t) NL, (uint32_t) NE, (uint32_t) specs.size(), 1u, 0u, 0u};
         out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
         out.write(reinterpret_cast<const char*>(&cfg), sizeof(cfg));
@@ -65,7 +67,7 @@ int main() {
         }
     }
     std::string err;
-    check(k::overthink_probe_load_file(path, NL, NE, err), "BOP1 file load succeeds");
+    check(k::overthink_probe_load_file(path, NL, NE, err), "probe-only .bga (BOP1) load succeeds");
     check(k::overthink_probe().covers(1, 0) && !k::overthink_probe().covers(1, 1) && !k::overthink_probe().covers(2, 0),
           "covers() matches ATTN-only probe sites");
 

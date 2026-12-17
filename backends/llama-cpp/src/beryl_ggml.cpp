@@ -339,8 +339,14 @@ void RuntimeEngine::init_from_env() {
             std::fprintf(stderr, "[beryl-llama] warning: %s\n", berr.c_str());
             continue;
         }
+        if (bundle.has_brl) {
+            std::fprintf(stderr,
+                         "[beryl-llama] error: %s contains embedded BRL1 low-rank chunk, which is not supported by beryl-llama yet\n",
+                         p.c_str());
+            continue;
+        }
         if (!bundle.has_bga) {
-            std::fprintf(stderr, "[beryl-llama] info: %s is probe-only; no residual BGA axes\n", p.c_str());
+            std::fprintf(stderr, "[beryl-llama] info: %s is probe-only; no directional BGA axes\n", p.c_str());
             continue;
         }
         LoadedEntry e;
