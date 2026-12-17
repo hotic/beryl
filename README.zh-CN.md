@@ -8,11 +8,11 @@
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-**Beryl** 是一套引擎无关、**零权重修改**的运行时行为层协议与工具集（**BGA — Beryl Gated Activation**）。对外只暴露 **`.bga` 一种文件格式**，直接挂载在推理引擎的残差流上；在未触发任何条件门控的良性 token 上，内核以**零内存写入**短路放行，使原版模型输出逐比特（`0-ULP`）一致。
+**Beryl** 是一套引擎无关、**零权重修改**的运行时行为层协议与工具集。与其永久修改模型权重或重新量化几十到数百 GB 的检查点，Beryl 仅凭单个 **50 KB 到 10 MB 的可移植 `.bga` 文件**，即可直接挂载到推理引擎的残差流上（见[支持的引擎与能力矩阵](#支持的引擎与能力矩阵)）；在未触发任何门控或路由的良性 token 上，内核直接跳过、**零内存写入**，使原版模型输出逐比特（`0-ULP`）一致。
 
 ## 一个 `.bga` 文件承担的四项职责
 
-在不改动原模型权重、也不重新量化检查点的前提下，调整大模型的运行时行为通常需要四类能力；Beryl 将它们全部收进同一个 `.bga` 文件：
+调整大模型的运行时行为通常需要四类能力，Beryl 将它们全部收进同一个 **`.bga`（Beryl Gated Activation）** 文件：
 
 | 职责 | 解决什么问题 | 运行时机制（未命中 `0-ULP` 直通） | 典型体积 |
 |---|---|---|---|
@@ -22,70 +22,6 @@
 | **低秩子空间微调** | 风格转向、SQL / 工具协议习惯 | 内置 `BRL1` 低秩块由上游只读探针在提示词边界一次拍板，命中后在下游稀疏站点执行 `LOWRANK_SILU` 或近似保范数 `ORTHO_ROT`，可直接迁至原生 INT4 | 100–660 KB |
 
 你可以只装其中一项，也可以用 `beryl pack` 自由组合进同一个 `.bga`；无论怎么组合，部署永远只有**一个 `.bga` 文件、一个环境变量 `BERYL_BGA_PATH`**。
-
-## 使用方法
-
-安装核心包（仅依赖 Python 3.10+ 与 NumPy）并检查一个 `.bga` 文件：
-
-```sh
-git clone https://github.com/hotic/beryl
-cd beryl
-pip install -e .              # 编解码、参考算子、校准与 beryl 命令行
-beryl inspect model.bga       # 查看文件头、内含能力、激活站点与缓存摘要
-beryl verify model.bga        # 校验结构、范数、无状态共识与 0-ULP 不变量
-```
-
-挂载到推理引擎（以 vLLM 为例，其余引擎见下方列表）：
-
-```sh
-pip install -e . -e backends/triton -e backends/vllm
-BERYL_BGA_PATH=model.bga BERYL_PER_REQUEST=1 BERYL_DEFAULT_GATE=0 vllm serve <model-id>
-```
-
-开启 `BERYL_PER_REQUEST=1` 后，同一批次里的每个请求可以各自携带 `X-Beryl-Gate: 0|1` 请求头或 JSON 字段 `beryl_gate: 0|1` 选择原版或引导版，两者自动按内容摘要隔离前缀缓存。
-
-需要把多项能力（方向轴、只读探针、低秩子空间）打包成一个文件或拆开复用时，全部面向 `.bga` 操作：
-
-```sh
-# 合包：将方向校准、只读探针和/或低秩微调打包成一个 .bga
-beryl pack steer.bga --probe overthink.bga --lowrank sql_skill.bga -o release.bga
-export BERYL_BGA_PATH=/srv/beryl/release.bga
-
-# 拆包：按需导出单一职责的合法 .bga 文件
-beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sql_skill.bga
-```
-
-<details>
-<summary>用 Python API 构建 .bga 文件</summary>
-
-```python
-import numpy as np
-from beryl import AxisMode, BGASidecar, apply_bga_site, load_bga, save_bga
-
-# 2 层、2 个轴：轴 0 线性，轴 1 球面旋转且只在思考阶段生效
-n_layers, n_embd, n_axes = 2, 128, 2
-params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
-dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
-det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
-
-dir_v[0, 1, 0] = 1.0
-det_v[0, 1, 1] = 1.0
-params4[0, 1] = [0.25, 0.0, 0.0, 1.5]  # w, c, floor, thresh
-
-sidecar = BGASidecar(
-    version=3, n_layers=n_layers, n_embd=n_embd,
-    params4=params4, dir_v=dir_v, det_v=det_v,
-    axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL_THINK_ONLY],
-)
-save_bga("example.bga", sidecar)
-
-# 低于阈值的 token 逐比特原样返回
-y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
-y_out, stats = apply_bga_site(y, load_bga("example.bga"), site=0,
-                              token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
-```
-
-</details>
 
 ## 工作原理
 
@@ -114,6 +50,81 @@ flowchart LR
 | 投机解码（MTP、DFlash） | 目标分布永久偏移，草稿接受率下降 | 启用适配器的请求上草稿头分布失配 | 未触发路径保持原版基线接受率 |
 | 制作与更新成本 | 反量化、编辑或训练、重新量化、重传整包 | 需反向传播训练或全量权重差低秩提取 | 方向校准与只读探针在原生量化运行时单次前向分钟级完成；低秩子空间端到端小规模训练 |
 | 只读观测与采样控制 | 无 | 无（只改写线性层输出） | 同一个 `.bga` 内嵌只读探针轻推 `</think>` logit，不修改隐藏状态 |
+
+## 核心数据
+
+- **方向校准**：在 27B–125B 模型上，边界问题回答率由约 60% 提升至 97–100%，未触发的 token 与原版逐比特一致（`0-ULP`）；带护栏的档位会让出部分提升以保留有害请求拒绝率。
+- **只读探针**：48 KB 的纯探针 `.bga` 在 35B-A3B MoE 上将推理 token 压缩 40–55%，端到端提速 1.42–1.66×，准确率不变。
+- **低秩子空间**：342 KB 的 `.bga` 让 Qwen3-4B 在全新 SQL 盲测上的严格通过率由 0/24 升至 22/24，并可 0 字节修改迁至原生 AWQ-INT4（0/12 → 11/12）。
+
+完整表格、护栏取舍与已知失效模式见下方[实测结果](#实测结果)。
+
+## 快速上手
+
+安装核心包（仅依赖 Python 3.10+ 与 NumPy）：
+
+```sh
+git clone https://github.com/hotic/beryl
+cd beryl
+pip install -e .              # 编解码、参考算子、校准与 beryl 命令行
+```
+
+用 Python API 构建一个玩具 `.bga`，从头到尾走通工具链（仓库不附带任何预校准文件）：
+
+```python
+import numpy as np
+from beryl import AxisMode, BGASidecar, apply_bga_site, load_bga, save_bga
+
+# 2 层、2 个轴：轴 0 线性，轴 1 球面旋转且只在思考阶段生效
+n_layers, n_embd, n_axes = 2, 128, 2
+params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
+dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+
+dir_v[0, 1, 0] = 1.0
+det_v[0, 1, 1] = 1.0
+params4[0, 1] = [0.25, 0.0, 0.0, 1.5]  # w, c, floor, thresh
+
+sidecar = BGASidecar(
+    version=3, n_layers=n_layers, n_embd=n_embd,
+    params4=params4, dir_v=dir_v, det_v=det_v,
+    axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL_THINK_ONLY],
+)
+save_bga("example.bga", sidecar)
+
+# 低于阈值的 token 逐比特原样返回
+y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
+y_out, stats = apply_bga_site(y, load_bga("example.bga"), site=0,
+                              token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
+print(stats.n_modified)  # 0
+```
+
+用命令行检查并校验它：
+
+```sh
+beryl inspect example.bga     # 查看文件头、内含能力、激活站点与缓存摘要
+beryl verify example.bga      # 校验结构、范数、无状态共识与 0-ULP 不变量
+```
+
+面向真实模型时，先用[校准工具集](calibration/README.md)产出校准好的 `.bga`，再挂载到推理引擎（以 vLLM 为例，其余引擎见下方列表）：
+
+```sh
+pip install -e . -e backends/triton -e backends/vllm
+BERYL_BGA_PATH=model.bga BERYL_PER_REQUEST=1 BERYL_DEFAULT_GATE=0 vllm serve <model-id>
+```
+
+开启 `BERYL_PER_REQUEST=1` 后，同一批次里的每个请求可以各自携带 `X-Beryl-Gate: 0|1` 请求头或 JSON 字段 `beryl_gate: 0|1` 选择原版或引导版，两者自动按内容摘要隔离前缀缓存。
+
+需要把多项能力（方向轴、只读探针、低秩子空间）打包成一个文件或拆开复用时，全部面向 `.bga` 操作：
+
+```sh
+# 合包：将方向校准、只读探针和/或低秩微调打包成一个 .bga
+beryl pack steer.bga --probe overthink.bga --lowrank sql_skill.bga -o release.bga
+export BERYL_BGA_PATH=/srv/beryl/release.bga
+
+# 拆包：按需导出单一职责的合法 .bga 文件
+beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sql_skill.bga
+```
 
 ## 支持的引擎与能力矩阵
 

@@ -8,11 +8,11 @@
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
-**Beryl** is an engine-agnostic, **zero-weight-mutation** runtime behavior protocol and toolkit (**BGA — Beryl Gated Activation**). It exposes exactly **one file format (`.bga`)** that attaches directly to the residual stream inside inference engines. On benign tokens where no gate or router fires, the kernel short-circuits with **zero memory writes**, leaving stock outputs bit-for-bit (`0-ULP`) identical.
+**Beryl** is an engine-agnostic, **zero-weight-mutation** runtime behavior protocol and toolkit. Instead of permanently editing model weights or re-quantizing multi-hundred-gigabyte checkpoints, Beryl attaches a **single portable `.bga` file (50 KB – 10 MB)** directly to the residual stream inside inference engines (see [Engines & capability matrix](#engines--capability-matrix)). On benign tokens where no gate or router fires, the kernel short-circuits with **zero memory writes**, leaving stock outputs bit-for-bit (`0-ULP`) identical.
 
 ## Four jobs inside one `.bga` file
 
-Adjusting how a deployed LLM behaves without mutating base weights or re-quantizing checkpoints typically requires four capabilities. Beryl packs all four into a single `.bga` file:
+Adjusting a deployed LLM's runtime behavior typically requires four capabilities. Beryl packs all four into a single **`.bga` (Beryl Gated Activation)** file:
 
 | Capability | What it solves | Runtime mechanism (`0-ULP` when bypassed) | Typical size |
 |---|---|---|---|
@@ -22,70 +22,6 @@ Adjusting how a deployed LLM behaves without mutating base weights or re-quantiz
 | **Low-rank subspace adaptation** | Style transfer, strict SQL / tool-protocol habits | Embedded `BRL1` block uses an upstream read-only boundary router (`0-ULP` when unmatched) and sparse downstream `LOWRANK_SILU` or approx. norm-preserving `ORTHO_ROT` ops, transferring directly to native INT4 | 100–660 KB |
 
 Ship any single capability on its own or combine them with `beryl pack` into one `.bga` file; deployment always takes **one file and one environment variable (`BERYL_BGA_PATH`)**.
-
-## Quick start
-
-Install the core package (Python 3.10+ and NumPy only) and inspect a `.bga` file:
-
-```sh
-git clone https://github.com/hotic/beryl
-cd beryl
-pip install -e .              # codec, reference ops, calibration and the beryl CLI
-beryl inspect model.bga       # header, embedded capabilities, active sites and cache digest
-beryl verify model.bga        # wire integrity, norms, stateless consensus and 0-ULP invariants
-```
-
-Attach to an inference engine (vLLM example; see the backend table below for all engines):
-
-```sh
-pip install -e . -e backends/triton -e backends/vllm
-BERYL_BGA_PATH=model.bga BERYL_PER_REQUEST=1 BERYL_DEFAULT_GATE=0 vllm serve <model-id>
-```
-
-With `BERYL_PER_REQUEST=1`, each request chooses stock (`0`) or steered (`1`) via the `X-Beryl-Gate` header or JSON field `beryl_gate` inside the same batch, with automatic prefix-cache isolation.
-
-Combine or split capabilities while staying strictly inside `.bga`:
-
-```sh
-# Pack directional axes, read-only probe, and/or low-rank blocks into one .bga
-beryl pack steer.bga --probe overthink.bga --lowrank sql_skill.bga -o release.bga
-export BERYL_BGA_PATH=/srv/beryl/release.bga
-
-# Unpack single-purpose valid .bga files
-beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sql_skill.bga
-```
-
-<details>
-<summary>Building a .bga file with the Python API</summary>
-
-```python
-import numpy as np
-from beryl import AxisMode, BGASidecar, apply_bga_site, load_bga, save_bga
-
-# 2 layers, 2 axes: axis 0 linear, axis 1 spherical and active only while thinking
-n_layers, n_embd, n_axes = 2, 128, 2
-params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
-dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
-det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
-
-dir_v[0, 1, 0] = 1.0
-det_v[0, 1, 1] = 1.0
-params4[0, 1] = [0.25, 0.0, 0.0, 1.5]  # w, c, floor, thresh
-
-sidecar = BGASidecar(
-    version=3, n_layers=n_layers, n_embd=n_embd,
-    params4=params4, dir_v=dir_v, det_v=det_v,
-    axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL_THINK_ONLY],
-)
-save_bga("example.bga", sidecar)
-
-# Tokens below threshold come back bit-for-bit unchanged
-y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
-y_out, stats = apply_bga_site(y, load_bga("example.bga"), site=0,
-                              token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
-```
-
-</details>
 
 ## How it works
 
@@ -114,6 +50,81 @@ Protocol history (`BGA1` → `BGA3`, `BGX3`, `BOP1`, `BRL1`), the portability FA
 | Speculative decoding (MTP, DFlash) | Target distribution shifts permanently; draft acceptance drops | Draft head distribution mismatches on adapter-routed requests | Stock acceptance preserved on untriggered paths |
 | Build cost | Dequantize, edit or train, re-quantize, re-upload | Backprop training, or low-rank extraction from full BF16 edit | Directional & probe chunks calibrate forward-only in minutes; low-rank chunks train compactly |
 | Read-only probing & sampling control | None | None (mutates linear projections only) | Embedded read-only probe in the same `.bga` nudges `</think>` logits with `0-ULP` activations |
+
+## Highlights
+
+- **Directional steering**: borderline answer rate rises from ~60% to 97–100% on 27B–125B models, while untriggered tokens stay bit-for-bit stock (`0-ULP`); refusal-guarded operating points trade part of this gain for harmful-refusal retention.
+- **Read-only probe**: a 48 KB probe-only `.bga` cuts reasoning tokens by 40–55% and makes end-to-end responses 1.42–1.66× faster on 35B-A3B MoE with unchanged accuracy.
+- **Low-rank subspace**: a 342 KB `.bga` lifts strict unseen SQL on Qwen3-4B from 0/24 to 22/24 and transfers unmodified to native AWQ-INT4 (0/12 → 11/12).
+
+Full tables, guardrail trade-offs, and known failure modes are in [Evaluation](#evaluation).
+
+## Quick start
+
+Install the core package (Python 3.10+ and NumPy only):
+
+```sh
+git clone https://github.com/hotic/beryl
+cd beryl
+pip install -e .              # codec, reference ops, calibration and the beryl CLI
+```
+
+Build a toy `.bga` with the Python API to try the toolchain end to end (the repository ships no pre-calibrated files):
+
+```python
+import numpy as np
+from beryl import AxisMode, BGASidecar, apply_bga_site, load_bga, save_bga
+
+# 2 layers, 2 axes: axis 0 linear, axis 1 spherical and active only while thinking
+n_layers, n_embd, n_axes = 2, 128, 2
+params4 = np.zeros((2 * n_layers, n_axes, 4), dtype=np.float32)
+dir_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+det_v = np.zeros((2 * n_layers, n_axes, n_embd), dtype=np.float32)
+
+dir_v[0, 1, 0] = 1.0
+det_v[0, 1, 1] = 1.0
+params4[0, 1] = [0.25, 0.0, 0.0, 1.5]  # w, c, floor, thresh
+
+sidecar = BGASidecar(
+    version=3, n_layers=n_layers, n_embd=n_embd,
+    params4=params4, dir_v=dir_v, det_v=det_v,
+    axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL_THINK_ONLY],
+)
+save_bga("example.bga", sidecar)
+
+# Tokens below threshold come back bit-for-bit unchanged
+y = np.random.default_rng(0).standard_normal((4, n_embd)).astype(np.float32)
+y_out, stats = apply_bga_site(y, load_bga("example.bga"), site=0,
+                              token_gate=np.array([3, 3, 1, 0], dtype=np.uint8))
+print(stats.n_modified)  # 0
+```
+
+Inspect and verify it with the CLI:
+
+```sh
+beryl inspect example.bga     # header, embedded capabilities, active sites and cache digest
+beryl verify example.bga      # wire integrity, norms, stateless consensus and 0-ULP invariants
+```
+
+For a real model, produce a calibrated `.bga` with the [calibration tools](calibration/README.md), then attach it to an inference engine (vLLM example; see the backend table below for all engines):
+
+```sh
+pip install -e . -e backends/triton -e backends/vllm
+BERYL_BGA_PATH=model.bga BERYL_PER_REQUEST=1 BERYL_DEFAULT_GATE=0 vllm serve <model-id>
+```
+
+With `BERYL_PER_REQUEST=1`, each request chooses stock (`0`) or steered (`1`) via the `X-Beryl-Gate` header or JSON field `beryl_gate` inside the same batch, with automatic prefix-cache isolation.
+
+Combine or split capabilities while staying strictly inside `.bga`:
+
+```sh
+# Pack directional axes, read-only probe, and/or low-rank blocks into one .bga
+beryl pack steer.bga --probe overthink.bga --lowrank sql_skill.bga -o release.bga
+export BERYL_BGA_PATH=/srv/beryl/release.bga
+
+# Unpack single-purpose valid .bga files
+beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sql_skill.bga
+```
 
 ## Engines & capability matrix
 
