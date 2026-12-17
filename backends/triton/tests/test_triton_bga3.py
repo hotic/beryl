@@ -677,6 +677,152 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
                 model(x_t1)
             rt.detach()
 
+    def test_train_lowrank_pipeline_orthorot_and_silu_end_to_end(self) -> None:
+        cal_dir = str(Path(__file__).resolve().parents[3] / "calibration")
+        if cal_dir not in sys.path:
+            sys.path.insert(0, cal_dir)
+
+        from beryl.bundle import save_bundle
+        from beryl.cli import main as cli_main
+        from beryl_triton.lowrank import LowRankRuntime
+        from train_lowrank import build_train_sample, train_lowrank_adapter
+
+        class _MiniAttn(torch.nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.proj = torch.nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.proj(x)
+
+        class _MiniMLP(torch.nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.fc = torch.nn.Linear(d, d, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.tanh(self.fc(x))
+
+        class _MiniLayer(torch.nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.self_attn = _MiniAttn(d)
+                self.mlp = _MiniMLP(d)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = x + self.self_attn(x)
+                x = x + self.mlp(x)
+                return x
+
+        class _MiniCausalLM(torch.nn.Module):
+            def __init__(self, vocab: int = 16, n_layers: int = 4, d: int = 32) -> None:
+                super().__init__()
+                self.config = types.SimpleNamespace(hidden_size=d, use_cache=True)
+                self.embed = torch.nn.Embedding(vocab, d)
+                self.model = types.SimpleNamespace(layers=torch.nn.ModuleList([_MiniLayer(d) for _ in range(n_layers)]))
+                self.lm_head = torch.nn.Linear(d, vocab, bias=False)
+
+            def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None):
+                h = self.embed(input_ids)
+                for layer in self.model.layers:
+                    h = layer(h)
+                logits = self.lm_head(h)
+                loss = None
+                if labels is not None:
+                    loss = torch.nn.functional.cross_entropy(
+                        logits[:, :-1, :].reshape(-1, logits.shape[-1]),
+                        labels[:, 1:].reshape(-1),
+                        ignore_index=-100,
+                    )
+                return types.SimpleNamespace(logits=logits, loss=loss)
+
+        torch.manual_seed(7)
+        model = _MiniCausalLM(vocab=16, n_layers=4, d=32)
+        base_snapshot = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+        # Positive prompts end in token 1..4; negative prompts end in token 11..14 so AutoRoute separates cleanly.
+        pos_prompts = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1], [0, 1, 3], [0, 2, 4]]
+        neg_prompts = [[9, 10, 11], [9, 11, 12], [9, 12, 13], [9, 13, 14], [9, 10, 12], [9, 11, 13]]
+        samples = [build_train_sample(p, [5, 6]) for p in pos_prompts]
+
+        # Causality violation must fail closed.
+        with self.assertRaisesRegex(ValueError, "Causality"):
+            train_lowrank_adapter(
+                model,
+                samples,
+                pos_prompts=pos_prompts,
+                neg_prompts=neg_prompts,
+                write_sites=[5, 7],
+                route_sites=[5],
+                rank=4,
+                op="orthorot",
+                epochs=1,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            for op_name in ("orthorot", "silu"):
+                adapter, summary = train_lowrank_adapter(
+                    model,
+                    samples,
+                    pos_prompts=pos_prompts,
+                    neg_prompts=neg_prompts,
+                    model_id="mini-lm",
+                    write_sites=[5, 7],
+                    route_sites=[0, 2],
+                    rank=4,
+                    op=op_name,
+                    dtype="fp16",
+                    epochs=6,
+                    lr=5e-2,
+                    grad_accum=2,
+                    lambda_delta=0.05,
+                    seed=123,
+                )
+                self.assertLess(summary["ce_end"], summary["ce_start"])
+                assert summary["route_stats"] is not None
+                self.assertEqual(summary["route_stats"]["train_auroc"], 1.0)
+
+                # Base model weights MUST remain bit-for-bit untouched after training!
+                for k, orig_t in base_snapshot.items():
+                    self.assertTrue(torch.equal(model.state_dict()[k], orig_t), f"base weight {k} mutated")
+
+                out_bga = save_bundle(Path(td) / f"trained_{op_name}.bga", lowrank=adapter)
+                self.assertEqual(cli_main(["verify", str(out_bga)]), 0)
+
+                # Reload into LowRankRuntime: negative prompt stays 0-ULP stock, positive routes ON!
+                pos_in = torch.tensor([pos_prompts[0]], dtype=torch.long)
+                neg_in = torch.tensor([neg_prompts[0]], dtype=torch.long)
+                with torch.no_grad():
+                    stock_pos = model(pos_in).logits.clone()
+                    stock_neg = model(neg_in).logits.clone()
+
+                rt = LowRankRuntime.from_bga(out_bga)
+                rt.attach(model, model_id="mini-lm")
+                try:
+                    with torch.no_grad():
+                        with rt.request_scope():
+                            with rt.step_scope("prefill", is_prompt_boundary=True):
+                                out_neg = model(neg_in).logits
+                            self.assertFalse(rt._req_enabled)
+                        self.assertTrue(
+                            torch.equal(out_neg.view(torch.int32), stock_neg.view(torch.int32)),
+                            f"{op_name}: negative prompt violated 0-ULP parity",
+                        )
+
+                        with rt.request_scope():
+                            with rt.step_scope("prefill", is_prompt_boundary=True):
+                                out_pos = model(pos_in).logits
+                            self.assertTrue(rt._req_enabled)
+                        self.assertFalse(rt._req_enabled)  # request_scope clears latch on exit
+                        # Prefix body positions [0..-2] remain strictly 0-ULP; boundary [-1] is adapted!
+                        self.assertTrue(
+                            torch.equal(out_pos[:, :-1, :].view(torch.int32), stock_pos[:, :-1, :].view(torch.int32)),
+                            f"{op_name}: active prefix body [0..-2] violated 0-ULP parity",
+                        )
+                        self.assertFalse(torch.equal(out_pos[:, -1, :], stock_pos[:, -1, :]))
+                finally:
+                    rt.detach()
+
 
 if __name__ == "__main__":
     unittest.main()

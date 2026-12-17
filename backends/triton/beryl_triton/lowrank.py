@@ -508,6 +508,9 @@ class LowRankRuntime(nn.Module):
         self._step_phase: str | None = None
         self._step_is_boundary = False
         self._prefill_buf: dict[int, torch.Tensor] = {}
+        self._train_token_mask: torch.Tensor | None = None
+        self._track_delta_reg: bool = False
+        self._delta_regs: list[torch.Tensor] = []
         self.last_route_score: float | None = None
 
     @classmethod
@@ -532,18 +535,41 @@ class LowRankRuntime(nn.Module):
             raise ValueError(f"No embedded BRL1 low-rank chunk found in {path}")
         return cls.from_adapter(bundle.lowrank)
 
-    def to_adapter(self, *, model_id: str | None = None) -> LowRankAdapter:
+    def set_train_state(
+        self,
+        token_mask: torch.Tensor | None = None,
+        *,
+        track_delta_reg: bool = False,
+    ) -> None:
+        """Configure optional `[B, T]` causal token mask and relative delta regularization for training."""
+        self._train_token_mask = token_mask
+        self._track_delta_reg = bool(track_delta_reg)
+        self._delta_regs.clear()
+
+    def pop_delta_regs(self) -> list[torch.Tensor]:
+        """Return and clear accumulated per-site relative delta L2 regularizers from the last forward."""
+        regs = list(self._delta_regs)
+        self._delta_regs.clear()
+        return regs
+
+    def to_adapter(
+        self,
+        *,
+        model_id: str | None = None,
+        route_probe: LowRankRouteProbe | None = None,
+    ) -> LowRankAdapter:
         fp = (
             make_model_fingerprint(model_id, self.n_layers, self.hidden_size)
             if model_id is not None
             else self.model_fingerprint
         )
+        rp = self.route_probe if route_probe is None else route_probe
         blocks = tuple(self.blocks[str(s)].to_block() for s in self.write_sites)
         adapter = LowRankAdapter(
             n_layers=self.n_layers,
             n_embd=self.hidden_size,
             blocks=blocks,
-            route_probe=self.route_probe,
+            route_probe=rp,
             dtype_code=self.dtype_code,
             model_fingerprint=fp,
         )
@@ -699,7 +725,25 @@ class LowRankRuntime(nn.Module):
                     is_tup = isinstance(out, tuple)
                     h = out[0] if is_tup else out
                     if self.training:
-                        h_new = b_mod(h, req_enabled=True)
+                        h_full = b_mod(h, req_enabled=True)
+                        if self._train_token_mask is not None and h.ndim == 3:
+                            mask = self._train_token_mask.to(device=h.device, dtype=torch.bool)
+                            if self._track_delta_reg:
+                                with torch.amp.autocast(device_type=h.device.type, enabled=False):
+                                    hf = h.to(torch.float32)
+                                    df = h_full.to(torch.float32) - hf
+                                    rel_sq = df.pow(2).sum(dim=-1) / (hf.pow(2).sum(dim=-1) + 1e-6)
+                                    mf = mask.to(torch.float32)
+                                    self._delta_regs.append((rel_sq * mf).sum() / mf.sum().clamp(min=1.0))
+                            h_new = torch.where(mask.unsqueeze(-1), h_full, h)
+                        else:
+                            if self._track_delta_reg:
+                                with torch.amp.autocast(device_type=h.device.type, enabled=False):
+                                    hf = h.to(torch.float32)
+                                    df = h_full.to(torch.float32) - hf
+                                    rel_sq = df.pow(2).sum(dim=-1) / (hf.pow(2).sum(dim=-1) + 1e-6)
+                                    self._delta_regs.append(rel_sq.mean())
+                            h_new = h_full
                         return (h_new,) + out[1:] if is_tup else h_new
 
                     if not self._req_active or self._step_phase is None:
