@@ -1,4 +1,4 @@
-"""Calibrate a read-only ATTN-tap .bop (BOP1) overthinking probe from grouped reasoning traces."""
+"""Calibrate a read-only ATTN-tap overthinking probe (`BOP1` chunk for `.bga`) from grouped reasoning traces."""
 
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ def fit_overthink_probe(
     shrinkage: float = 0.80,
     cfg: OverthinkConfig | None = None,
 ) -> tuple[OverthinkProbe, list[tuple[int, float]]]:
-    """Select top-K attention-only sites (half=0) by grouped OOF AUROC and pack a BOP1 probe."""
+    """Select top-K attention-only sites (half=0) by grouped OOF AUROC and build an OverthinkProbe.
+
+    Save the returned probe as a probe-only `.bga` (or combine with directional axes) via `beryl.save_bundle`.
+    """
     attn_only = {s: v for s, v in attn_site_activations.items() if (s % 2) == 0}
     if not attn_only:
         raise ValueError("No attention-only (even site index) activations supplied")

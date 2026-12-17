@@ -1,13 +1,13 @@
-"""Binary codec and reference controller for Beryl read-only overthinking probes (.bop / BOP1).
+"""Binary codec and reference controller for `.bga` embedded read-only overthinking probes (`BOP1`).
 
-Wire-compatible with `backends/cuda/src/overthink_probe.cu` (BOP1).
+`BOP1` is an optional trailing chunk inside a `.bga` container (marked by `BGA_FLAG_HAS_BOP`),
+wire-compatible with `backends/cuda/src/overthink_probe.cu`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from pathlib import Path
 import struct
 
 import numpy as np
@@ -40,7 +40,7 @@ class OverthinkProbeSpec:
 
 @dataclass
 class OverthinkProbe:
-    """Read-only multi-site ATTN probe (.bop / BOP1)."""
+    """Read-only multi-site ATTN probe (`BOP1` chunk embedded inside `.bga`)."""
 
     n_layers: int
     n_embd: int
@@ -212,29 +212,3 @@ def decode_bop_bytes(
         vecs[idx] = np.frombuffer(raw, dtype="<f4", count=n_embd, offset=pos)
         pos += vec_bytes
     return OverthinkProbe(n_layers=n_layers, n_embd=n_embd, specs=specs, vecs=vecs, cfg=cfg, gen=gen), pos
-
-
-def save_bop(path: str | Path, probe: OverthinkProbe) -> Path:
-    """Write a BOP1 binary file wire-compatible with `overthink_probe.cu`."""
-    out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(encode_bop_bytes(probe))
-    return out_path
-
-
-def load_bop(
-    path: str | Path,
-    *,
-    expected_layers: int | None = None,
-    expected_embd: int | None = None,
-) -> OverthinkProbe:
-    """Load and validate a BOP1 binary file."""
-    in_path = Path(path)
-    probe, _ = decode_bop_bytes(
-        in_path.read_bytes(),
-        0,
-        expected_layers=expected_layers,
-        expected_embd=expected_embd,
-        source_label=str(in_path),
-    )
-    return probe

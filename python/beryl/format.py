@@ -23,7 +23,9 @@ BGA_FLAG_HAS_DET = 1 << 0
 BGA_FLAG_GATE_RELU = 1 << 1
 BGA_FLAG_HAS_EXT = 1 << 2
 BGA_FLAG_HAS_BOP = 1 << 3
+BGA_FLAG_HAS_BRL = 1 << 4
 BGA_PROBE_TAIL_FLAGS = BGA_FLAG_HAS_BOP
+BGA_CONTAINER_TAIL_FLAGS = BGA_FLAG_HAS_BOP | BGA_FLAG_HAS_BRL
 
 BGA_MAX_AXES_V2 = 4
 BGA_MAX_AXES_V3 = 8
@@ -273,12 +275,13 @@ class BGASidecar:
         )
 
     def residual_digest(self, length: int = 12) -> str:
-        """Deterministic content hash over residual-mutating parameters only.
+        """Deterministic content hash over residual-axis parameters only.
 
-        Excludes read-only probe tail flags (`BGA_FLAG_HAS_BOP`) so
-        embedding or tuning `.bop` probes never busts Prefix/Radix KV caches.
+        Excludes container tail flags (`BGA_FLAG_HAS_BOP`, `BGA_FLAG_HAS_BRL`) so
+        `BGASidecar.residual_digest()` stays invariant to embedded read-only probes
+        while `BerylBundle.residual_digest` folds in any embedded `BRL1` low-rank chunk.
         """
-        eff_flags = int(self.flags or 0) & ~BGA_PROBE_TAIL_FLAGS
+        eff_flags = int(self.flags or 0) & ~BGA_CONTAINER_TAIL_FLAGS
         axis_modes_word = pack_axis_modes(self.axis_modes) if self.version >= 3 else 0
         stage_masks_word = pack_stage_masks(self.axis_stage_masks, self.n_axes)
         agg_cfg, _ = compile_agg_cfg(self, require_stateless=False)
@@ -377,7 +380,7 @@ def compile_agg_cfg(
 def encode_bga_bytes(sidecar: BGASidecar, *, extra_flags: int = 0) -> bytes:
     """Serialize a validated BGASidecar into BGA v1 / v2 / v3 wire bytes."""
     sidecar.validate()
-    flags = (int(sidecar.flags or 0) & ~BGA_PROBE_TAIL_FLAGS) | (int(extra_flags) & BGA_PROBE_TAIL_FLAGS)
+    flags = (int(sidecar.flags or 0) & ~BGA_CONTAINER_TAIL_FLAGS) | (int(extra_flags) & BGA_CONTAINER_TAIL_FLAGS)
     if sidecar.det_v is not None:
         flags |= BGA_FLAG_HAS_DET
     if sidecar.has_extension:
@@ -439,14 +442,16 @@ def decode_bga_bytes(
     expected_layers: int | None = None,
     expected_embd: int | None = None,
     allow_probe_only: bool = False,
+    allow_tail_only: bool = False,
     source_label: str = "",
 ) -> tuple[BGASidecar | None, int, int, int, int]:
     """Deserialize BGA core + optional BGX3 extension from raw bytes.
 
     Returns ``(sidecar_or_none, tail_offset, n_layers, n_embd, flags)``.
-    When ``allow_probe_only=True`` and ``version == 3, n_axes == 0`` with probe tail flags
-    set (`BGA_FLAG_HAS_BOP`), returns ``sidecar=None`` with
-    ``tail_offset=32`` so unified bundle loaders can unpack probe-only `.bga` files.
+    When ``allow_tail_only=True`` (or ``allow_probe_only=True``) and ``version == 3, n_axes == 0``
+    with container tail flags set (`BGA_FLAG_HAS_BOP` and/or `BGA_FLAG_HAS_BRL`), returns
+    ``sidecar=None`` with ``tail_offset=32`` so `.bga` container loaders can unpack
+    probe-only or lowrank-only `.bga` files.
     """
     suffix = f" in {source_label}" if source_label else ""
     if len(raw) < 32:
@@ -467,10 +472,10 @@ def decode_bga_bytes(
     if expected_embd is not None and n_embd != expected_embd:
         raise ValueError(f"Hidden dim mismatch: file has {n_embd}, expected {expected_embd}{suffix}")
 
-    if version == 3 and n_axes == 0 and (flags & BGA_PROBE_TAIL_FLAGS) != 0:
-        if not allow_probe_only:
+    if version == 3 and n_axes == 0 and (flags & BGA_CONTAINER_TAIL_FLAGS) != 0:
+        if not (allow_tail_only or allow_probe_only):
             raise ValueError(
-                f"Probe-only BGA container (n_axes=0) requires beryl.load_bundle(){suffix}"
+                f"Tail-only BGA container (n_axes=0) requires beryl.load_bundle(){suffix}"
             )
         return None, 32, n_layers, n_embd, flags
 

@@ -1,45 +1,46 @@
-"""Unified single-entry `.bga` super-container codec and auto-discovery loader.
+"""Single-artifact `.bga` container codec and loader.
 
-A single `BERYL_BGA_PATH` resolves all four deployment forms automatically by file magic:
-1. **Super `.bga` file**: core BGA v1-v3 (+ optional `BGX3`) plus optional tail-appended
-   `BOP1` (overthink) read-only probe chunk, including `n_axes == 0`
-   probe-only mini-`.bga` containers (~50 KB).
-2. **Version-bound companion overlay**: placing `<bga_path>.bop` next
-   to `<bga_path>` automatically overrides an embedded probe without touching the main `.bga`
-   or busting Prefix-Cache salts, and detaches automatically when `<bga_path>` upgrades.
-3. **Standalone `.bop` file**: passing a `.bop` directly to
-   `BERYL_BGA_PATH` runs in pure read-only probe mode (`0-ULP` hidden states).
-4. **Bundle directory**: scans immediate files by magic (`BGA1/2/3`, `BOP1`) and
-   fails closed if more than one artifact of the same family is present.
+Beryl exposes exactly one file format — `.bga` — carrying any non-empty combination of:
+1. Core directional steering axes (`BGA` v1–v3 + optional `BGX3` stage masks & consensus gates).
+2. Optional embedded `BOP1` read-only overthinking probe chunk (`BGA_FLAG_HAS_BOP`).
+3. Optional embedded `BRL1` low-rank residual subspace chunk (`BGA_FLAG_HAS_BRL`).
+
+Compact probe-only (`~50 KB`) and low-rank-only (`~100–660 KB`) `.bga` files use
+`version = 3, n_axes = 0` with zero core tensor payload. Standalone `.bop` files,
+companion `<bga>.bop` overlays, bundle directory scans, and legacy probe env vars
+are intentionally not supported so every engine resolves a single `.bga` file.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import logging
-import os
+import hashlib
 from pathlib import Path
 import struct
 
 from beryl.format import (
+    BGA_CONTAINER_TAIL_FLAGS,
     BGA_FLAG_HAS_BOP,
+    BGA_FLAG_HAS_BRL,
     BGA_MAGIC_V3,
-    BGA_PROBE_TAIL_FLAGS,
     BGA_VALID_MAGICS,
     BGASidecar,
     decode_bga_bytes,
     encode_bga_bytes,
     validate_stateless_agg_gates,
 )
+from beryl.lowrank import (
+    BRL_MAGIC,
+    LowRankAdapter,
+    decode_lowrank_bytes,
+    encode_lowrank_bytes,
+)
 from beryl.probes import (
     BOP_MAGIC,
     OverthinkProbe,
     decode_bop_bytes,
     encode_bop_bytes,
-    load_bop,
 )
-
-logger = logging.getLogger("beryl.bundle")
 
 
 def inspect_artifact_magic(path: str | Path) -> int | None:
@@ -58,55 +59,73 @@ def inspect_artifact_magic(path: str | Path) -> int | None:
 
 
 def probe_artifact_geometry(path: str | Path) -> tuple[int, int] | None:
-    """Cheaply read `(n_layers, n_embd)` from a BGA/BOP file or bundle directory."""
+    """Cheaply read `(n_layers, n_embd)` from a `.bga` file header."""
     p = Path(path).expanduser()
-    if p.is_file():
-        try:
-            with p.open("rb") as fh:
-                hdr = fh.read(32)
-        except OSError:
-            return None
-        if len(hdr) < 32:
-            return None
-        magic, _ver, n_layers, n_embd, *_ = struct.unpack("<8I", hdr)
-        if magic in (*BGA_VALID_MAGICS, BOP_MAGIC) and n_layers > 0 and n_embd > 0:
-            return int(n_layers), int(n_embd)
+    if not p.is_file():
         return None
-    if p.is_dir():
-        for child in sorted(p.iterdir()):
-            if child.name.startswith(".") or not child.is_file():
-                continue
-            dims = probe_artifact_geometry(child)
-            if dims is not None:
-                return dims
+    try:
+        with p.open("rb") as fh:
+            hdr = fh.read(32)
+    except OSError:
+        return None
+    if len(hdr) < 32:
+        return None
+    magic, _ver, n_layers, n_embd, *_ = struct.unpack("<8I", hdr)
+    if magic in BGA_VALID_MAGICS and n_layers > 0 and n_embd > 0:
+        return int(n_layers), int(n_embd)
     return None
 
 
 @dataclass
 class BerylBundle:
-    """Resolved runtime bundle combining optional residual `.bga` and read-only `.bop` probe."""
+    """Decoded `.bga` container holding directional axes, read-only probe, and/or low-rank adapter."""
 
     n_layers: int
     n_embd: int
     primary_path: Path
     sidecar: BGASidecar | None = None
     bop: OverthinkProbe | None = None
+    lowrank: LowRankAdapter | None = None
     bga_source: str | None = None
     bop_source: str | None = None
+    lowrank_source: str | None = None
     watched_paths: tuple[Path, ...] = field(default_factory=tuple)
 
     @property
     def has_residual(self) -> bool:
+        """Return True iff directional BGA axes are present."""
         return self.sidecar is not None
 
     @property
     def has_bop(self) -> bool:
+        """Return True iff an embedded `BOP1` read-only probe chunk is present."""
         return self.bop is not None
 
     @property
+    def has_lowrank(self) -> bool:
+        """Return True iff an embedded `BRL1` low-rank residual chunk is present."""
+        return self.lowrank is not None
+
+    @property
+    def mutates_residual(self) -> bool:
+        """Return True iff any residual-mutating component (axes or low-rank) is present."""
+        return self.sidecar is not None or self.lowrank is not None
+
+    @property
     def residual_digest(self) -> str | None:
-        """Content hash over residual-mutating parameters only (None for probe-only bundles)."""
-        return self.sidecar.residual_digest() if self.sidecar is not None else None
+        """Content hash over residual-mutating components only (`None` for probe-only `.bga`).
+
+        Excludes read-only `BOP1` parameters so tuning overthinking probes never invalidates
+        Prefix / Radix KV caches.
+        """
+        if self.sidecar is not None and self.lowrank is None:
+            return self.sidecar.residual_digest()
+        if self.sidecar is None and self.lowrank is not None:
+            return self.lowrank.residual_digest()
+        if self.sidecar is not None and self.lowrank is not None:
+            combined = f"{self.sidecar.residual_digest()}:{self.lowrank.residual_digest()}"
+            return hashlib.sha256(combined.encode("ascii")).hexdigest()[:12]
+        return None
 
     def summary(self) -> dict[str, object]:
         out: dict[str, object] = {
@@ -115,14 +134,18 @@ class BerylBundle:
             "n_embd": self.n_embd,
             "has_residual": self.has_residual,
             "has_bop": self.has_bop,
+            "has_lowrank": self.has_lowrank,
             "residual_digest": self.residual_digest,
             "bga_source": self.bga_source,
             "bop_source": self.bop_source,
+            "lowrank_source": self.lowrank_source,
         }
         if self.sidecar is not None:
             out["bga"] = self.sidecar.summary()
         if self.bop is not None:
             out["bop"] = self.bop.summary()
+        if self.lowrank is not None:
+            out["lowrank"] = self.lowrank.summary()
         return out
 
 
@@ -131,17 +154,18 @@ def _decode_bga_container_file(
     *,
     expected_layers: int | None = None,
     expected_embd: int | None = None,
-) -> tuple[BGASidecar | None, OverthinkProbe | None, int, int]:
+) -> tuple[BGASidecar | None, OverthinkProbe | None, LowRankAdapter | None, int, int]:
     raw = path.read_bytes()
     sidecar, off, n_layers, n_embd, flags = decode_bga_bytes(
         raw,
         expected_layers=expected_layers,
         expected_embd=expected_embd,
-        allow_probe_only=True,
+        allow_tail_only=True,
         source_label=str(path),
     )
 
     bop: OverthinkProbe | None = None
+    lowrank: LowRankAdapter | None = None
     total_len = len(raw)
 
     while off < total_len:
@@ -158,13 +182,29 @@ def _decode_bga_container_file(
                 expected_embd=n_embd,
                 source_label=f"{path}[BOP1]",
             )
+        elif chunk_magic == BRL_MAGIC:
+            if lowrank is not None:
+                raise ValueError(f"Duplicate embedded BRL1 chunk in {path}")
+            lowrank, off = decode_lowrank_bytes(
+                raw,
+                off,
+                expected_layers=n_layers,
+                expected_embd=n_embd,
+                source_label=f"{path}[BRL1]",
+            )
         else:
             raise ValueError(f"Unknown trailing chunk magic {hex(chunk_magic)} at offset {off} in {path}")
 
     if (flags & BGA_FLAG_HAS_BOP) and bop is None:
         raise ValueError(f"BGA header sets BGA_FLAG_HAS_BOP but no BOP1 chunk was found in {path}")
+    if bop is not None and not (flags & BGA_FLAG_HAS_BOP):
+        raise ValueError(f"Embedded BOP1 chunk present without BGA_FLAG_HAS_BOP header flag in {path}")
+    if (flags & BGA_FLAG_HAS_BRL) and lowrank is None:
+        raise ValueError(f"BGA header sets BGA_FLAG_HAS_BRL but no BRL1 chunk was found in {path}")
+    if lowrank is not None and not (flags & BGA_FLAG_HAS_BRL):
+        raise ValueError(f"Embedded BRL1 chunk present without BGA_FLAG_HAS_BRL header flag in {path}")
 
-    return sidecar, bop, n_layers, n_embd
+    return sidecar, bop, lowrank, n_layers, n_embd
 
 
 def _check_geometry_match(
@@ -186,119 +226,25 @@ def load_bundle(
     *,
     expected_layers: int | None = None,
     expected_embd: int | None = None,
-    allow_env_override: bool = True,
     require_stateless: bool = False,
 ) -> BerylBundle:
-    """Resolve and load a unified Beryl bundle from a file or directory by magic bytes."""
+    """Load and validate a single `.bga` container file (fail-closed on non-`.bga` inputs)."""
     p = Path(path).expanduser()
     if not p.exists():
-        raise FileNotFoundError(f"Beryl artifact path not found: {p}")
+        raise FileNotFoundError(f"Beryl .bga file not found: {p}")
+    if not p.is_file():
+        raise ValueError(f"Beryl expects a single .bga file path, got non-file: {p}")
 
-    sidecar: BGASidecar | None = None
-    bop: OverthinkProbe | None = None
-    bga_source: str | None = None
-    bop_source: str | None = None
-    watched: list[Path] = []
-    n_layers: int | None = expected_layers
-    n_embd: int | None = expected_embd
-
-    if p.is_file():
-        magic = inspect_artifact_magic(p)
-        if magic in BGA_VALID_MAGICS:
-            sidecar, bop, nl, ne = _decode_bga_container_file(
-                p, expected_layers=expected_layers, expected_embd=expected_embd
-            )
-            n_layers, n_embd = nl, ne
-            watched.append(p)
-            if sidecar is not None:
-                bga_source = str(p)
-            if bop is not None:
-                bop_source = f"{p}#BOP1"
-
-            # Version-bound companion overlay: `<bga_path>.bop`.
-            # Automatically overrides an embedded probe and detaches when `<bga_path>` upgrades.
-            comp_bop = Path(f"{p}.bop")
-            if comp_bop.is_file():
-                bop = load_bop(comp_bop, expected_layers=n_layers, expected_embd=n_embd)
-                bop_source = str(comp_bop)
-                watched.append(comp_bop)
-
-        elif magic == BOP_MAGIC:
-            bop = load_bop(p, expected_layers=expected_layers, expected_embd=expected_embd)
-            n_layers, n_embd = bop.n_layers, bop.n_embd
-            bop_source = str(p)
-            watched.append(p)
-        else:
-            raise ValueError(
-                f"Unrecognized Beryl artifact magic {hex(magic) if magic is not None else 'EOF'} in {p}"
-            )
-
-    elif p.is_dir():
-        bga_files: list[Path] = []
-        bop_files: list[Path] = []
-        for child in sorted(p.iterdir()):
-            if child.name.startswith(".") or not child.is_file():
-                continue
-            m = inspect_artifact_magic(child)
-            if m in BGA_VALID_MAGICS:
-                bga_files.append(child)
-            elif m == BOP_MAGIC:
-                bop_files.append(child)
-
-        if len(bga_files) > 1:
-            raise ValueError(f"Ambiguous Beryl bundle directory {p}: found {len(bga_files)} BGA files")
-        if len(bop_files) > 1:
-            raise ValueError(f"Ambiguous Beryl bundle directory {p}: found {len(bop_files)} BOP files")
-        if not (bga_files or bop_files):
-            raise ValueError(f"No Beryl artifacts (.bga/.bop) found in directory {p}")
-
-        if bga_files:
-            bf = bga_files[0]
-            sidecar, bop, nl, ne = _decode_bga_container_file(
-                bf, expected_layers=n_layers, expected_embd=n_embd
-            )
-            n_layers, n_embd = nl, ne
-            watched.append(bf)
-            if sidecar is not None:
-                bga_source = str(bf)
-            if bop is not None:
-                bop_source = f"{bf}#BOP1"
-
-        if bop_files:
-            pf = bop_files[0]
-            bop = load_bop(pf, expected_layers=n_layers, expected_embd=n_embd)
-            if n_layers is None:
-                n_layers, n_embd = bop.n_layers, bop.n_embd
-            else:
-                assert n_embd is not None
-                _check_geometry_match(n_layers, n_embd, bop.n_layers, bop.n_embd, str(pf))
-            bop_source = str(pf)
-            watched.append(pf)
-    else:
-        raise ValueError(f"Unsupported Beryl artifact path type: {p}")
-
-    assert n_layers is not None and n_embd is not None
-
-    # Optional legacy env override (with loud warning so stale overrides never hide silently).
-    if allow_env_override:
-        bop_env_key = next(
-            (k for k in ("BERYL_BOP_PATH", "BERYL_OVERTHINK_PROBE") if os.environ.get(k, "").strip()),
-            None,
+    magic = inspect_artifact_magic(p)
+    if magic not in BGA_VALID_MAGICS:
+        raise ValueError(
+            f"Expected a .bga file (magic BGA1/BGA2/BGA3), got "
+            f"{hex(magic) if magic is not None else 'EOF'} in {p}"
         )
-        if bop_env_key is not None:
-            env_bop_path = Path(os.environ[bop_env_key].strip()).expanduser()
-            prev_src = bop_source
-            bop = load_bop(env_bop_path, expected_layers=n_layers, expected_embd=n_embd)
-            bop_source = f"env:{bop_env_key}={env_bop_path}"
-            watched.append(env_bop_path)
-            if prev_src:
-                logger.warning(
-                    "Legacy %s=%s overriding bundle BOP probe (%s); prefer companion %s.bop or embedded BOP1.",
-                    bop_env_key,
-                    env_bop_path,
-                    prev_src,
-                    p,
-                )
+
+    sidecar, bop, lowrank, n_layers, n_embd = _decode_bga_container_file(
+        p, expected_layers=expected_layers, expected_embd=expected_embd
+    )
 
     if require_stateless and sidecar is not None and sidecar.agg_gates:
         validate_stateless_agg_gates(sidecar.agg_gates)
@@ -309,9 +255,11 @@ def load_bundle(
         primary_path=p,
         sidecar=sidecar,
         bop=bop,
-        bga_source=bga_source,
-        bop_source=bop_source,
-        watched_paths=tuple(dict.fromkeys(watched)),
+        lowrank=lowrank,
+        bga_source=str(p) if sidecar is not None else None,
+        bop_source=f"{p}#BOP1" if bop is not None else None,
+        lowrank_source=f"{p}#BRL1" if lowrank is not None else None,
+        watched_paths=(p,),
     )
 
 
@@ -320,45 +268,46 @@ def save_bundle(
     *,
     sidecar: BGASidecar | None = None,
     bop: OverthinkProbe | None = None,
+    lowrank: LowRankAdapter | None = None,
     gen: int = 1,
 ) -> Path:
-    """Pack a `.bga` sidecar and/or `.bop` read-only probe into one single `.bga` container.
-
-    Supports both full containers (residual `.bga` + tail-appended `BOP1`) and compact
-    probe-only `.bga` containers (`n_axes = 0`, ~50 KB).
-    """
-    if sidecar is None and bop is None:
-        raise ValueError("save_bundle requires at least one of sidecar or bop")
+    """Pack any non-empty combination of directional axes, read-only probe, and low-rank adapter into one `.bga` file."""
+    if sidecar is None and bop is None and lowrank is None:
+        raise ValueError("save_bundle requires at least one of sidecar, bop, or lowrank")
 
     if sidecar is not None:
         n_layers, n_embd = sidecar.n_layers, sidecar.n_embd
-    else:
-        assert bop is not None
+    elif bop is not None:
         n_layers, n_embd = bop.n_layers, bop.n_embd
+    else:
+        assert lowrank is not None
+        n_layers, n_embd = lowrank.n_layers, lowrank.n_embd
 
     if bop is not None:
         _check_geometry_match(n_layers, n_embd, bop.n_layers, bop.n_embd, "bop")
+    if lowrank is not None:
+        _check_geometry_match(n_layers, n_embd, lowrank.n_layers, lowrank.n_embd, "lowrank")
 
     tail_flags = 0
     tail_chunks: list[bytes] = []
     if bop is not None:
         tail_flags |= BGA_FLAG_HAS_BOP
         tail_chunks.append(encode_bop_bytes(bop))
+    if lowrank is not None:
+        tail_flags |= BGA_FLAG_HAS_BRL
+        tail_chunks.append(encode_lowrank_bytes(lowrank))
 
     if sidecar is not None:
-        if tail_flags and sidecar.version < 3:
-            # Tail chunks preserve exact core tensor offsets on v1/v2/v3; keep sidecar version intact.
-            pass
         core_bytes = encode_bga_bytes(sidecar, extra_flags=tail_flags)
     else:
-        # Probe-only BGA3 container: n_axes = 0, zero core tensor payload, ~50 KB total.
+        # Tail-only BGA3 container: n_axes = 0, zero core tensor payload.
         core_bytes = struct.pack(
             "<8I",
             BGA_MAGIC_V3,
             3,
             n_layers,
             n_embd,
-            tail_flags & BGA_PROBE_TAIL_FLAGS,
+            tail_flags & BGA_CONTAINER_TAIL_FLAGS,
             int(gen),
             0,
             0,

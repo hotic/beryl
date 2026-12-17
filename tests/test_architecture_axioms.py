@@ -2,18 +2,21 @@
 
 Enforces MIT Axiomatic Design invariants across the entire repository:
 1. Independence Axiom: 0 cyclic dependencies across all Python AST import graphs and all
-   C++20 / CUDA / Metal `#include` graphs; core leaf modules (`format`, `probes`,
+   C++20 / CUDA / Metal `#include` graphs; core leaf modules (`format`, `probes`, `lowrank`,
    `calibration`, `http_gate`) remain mutually independent (pure diagonal).
 2. Packaging Closure: `beryl-triton` and `beryl-vllm` declare explicit package dependencies
    so standalone wheel installation outside the monorepo never breaks.
 3. Cross-Backend Wire & Semantic Parity:
    - `BGA_FLAG_GATE_RELU` (enabled & disabled) matches across Python Oracle, Triton/Torch, and MLX.
    - Stateless runtime `BGX3` validation rejects `ema_alpha != 1.0` or `k_consec != 1`.
-   - Unified super-`.bga` container, version-bound companion `<bga>.bop` overlay (and automatic
-     detachment on version upgrade), standalone `.bop`, directory bundle ambiguity fail-closed,
-     and invariant `residual_digest` across `.bop` edits.
+   - Single-format `.bga` container supporting directional axes, embedded `BOP1` read-only
+     probes, and embedded `BRL1` low-rank subspace blocks (including tail-only `.bga` containers),
+     fail-closed rejection of non-`.bga` inputs and directories, and `residual_digest` invariance
+     to read-only probe edits.
    - Canonical interleaved `BOP1` wire binary layout compatibility with CUDA C++ loaders.
-   - CLI `pack` / `unpack` / `inspect` / `verify` roundtrip.
+   - Fail-closed `BRL1` validation (finite checks, FP16 overflow guard, `SO(1)` rejection, CRC-32,
+     causality, exact tie-aware AUROC, and 0-ULP disabled bypass).
+   - CLI `pack` / `unpack` / `inspect` / `verify` roundtrip (`.bga` only).
 """
 
 from __future__ import annotations
@@ -46,26 +49,38 @@ from beryl import (  # noqa: E402
     AggGateSpec,
     AxisMode,
     BGA_FLAG_GATE_RELU,
-    BGA_FLAG_HAS_DET,
     BGA_FLAG_HAS_BOP,
+    BGA_FLAG_HAS_BRL,
+    BGA_FLAG_HAS_DET,
     BGASidecar,
     BOP_MAGIC,
+    BRL_DTYPE_FP16,
+    BRL_OP_LOWRANK_SILU,
+    BRL_OP_ORTHO_ROT,
     GateProtocolError,
+    LowRankAdapter,
+    LowRankRouteProbe,
+    LowRankWriteBlock,
     OverthinkConfig,
     OverthinkProbe,
     OverthinkProbeSpec,
     StageMask,
     TokenGate,
     apply_bga_site,
+    apply_lowrank_block,
     compile_agg_cfg,
     compose_cache_salt,
+    compute_auroc_exact,
+    decode_lowrank_bytes,
     encode_bop_bytes,
+    encode_lowrank_bytes,
+    fit_autoroute_probe,
     load_bundle,
     make_cache_salt,
+    make_model_fingerprint,
     parse_cache_salt_gate,
     resolve_http_gate,
     save_bga,
-    save_bop,
     save_bundle,
 )
 from beryl.cli import main as cli_main  # noqa: E402
@@ -160,6 +175,51 @@ def _make_sample_bop(n_layers: int = 2, n_embd: int = 32, *, thresh: float = 1.5
     )
 
 
+def _make_sample_lowrank(n_layers: int = 2, n_embd: int = 32, *, ortho: bool = False) -> LowRankAdapter:
+    rng = np.random.default_rng(123 if not ortho else 456)
+    rank = 4
+    if ortho:
+        q_col, _ = np.linalg.qr(rng.standard_normal((n_embd, rank)))
+        k_raw = rng.standard_normal((rank, rank)) * 0.2
+        skew = 0.5 * (k_raw - k_raw.T)
+        eye = np.eye(rank)
+        r_mat = np.linalg.solve(eye + skew, eye - skew)
+        blk = LowRankWriteBlock(
+            site=3,
+            rank=rank,
+            op_kind=BRL_OP_ORTHO_ROT,
+            Q_T=q_col.T.astype(np.float32),
+            M=(r_mat - eye).astype(np.float32),
+        )
+    else:
+        blk = LowRankWriteBlock(
+            site=3,
+            rank=rank,
+            op_kind=BRL_OP_LOWRANK_SILU,
+            B=(rng.standard_normal((rank, n_embd)) * 0.05).astype(np.float32),
+            b=np.zeros((rank,), dtype=np.float32),
+            U_T=(rng.standard_normal((rank, n_embd)) * 0.05).astype(np.float32),
+        )
+    vec = np.zeros((1, n_embd), dtype=np.float32)
+    vec[0, 0] = 1.0
+    rp = LowRankRouteProbe(
+        sites=(0,),
+        boundary_k=1,
+        thresh=1.5,
+        vecs=vec,
+        mus=np.array([0.0], dtype=np.float32),
+        inv_sds=np.array([1.0], dtype=np.float32),
+    )
+    return LowRankAdapter(
+        n_layers=n_layers,
+        n_embd=n_embd,
+        blocks=(blk,),
+        route_probe=rp,
+        dtype_code=BRL_DTYPE_FP16,
+        model_fingerprint=make_model_fingerprint("test-model", n_layers, n_embd),
+    )
+
+
 class TestArchitectureAxioms(unittest.TestCase):
     def test_python_module_dag_has_zero_cycles_and_diagonal_leaves(self) -> None:
         roots = [
@@ -211,7 +271,7 @@ class TestArchitectureAxioms(unittest.TestCase):
         self.assertEqual(cycles, [], f"Cyclic Python imports detected: {cycles}")
 
         # Independence Axiom: core leaf modules must remain mutually orthogonal (0 cross-deps).
-        leaves = ("beryl.format", "beryl.probes", "beryl.calibration", "beryl.http_gate")
+        leaves = ("beryl.format", "beryl.probes", "beryl.lowrank", "beryl.calibration", "beryl.http_gate")
         for leaf in leaves:
             cross = graph[leaf] & set(leaves)
             self.assertEqual(cross, set(), f"Leaf module {leaf} must not depend on {cross}")
@@ -277,63 +337,134 @@ class TestArchitectureAxioms(unittest.TestCase):
         sp1 = struct.unpack_from("<2i2f", bop_raw, 80 + 64)
         self.assertEqual(sp1[:2], (1, 0))
 
-    def test_super_bga_companion_overlay_version_detachment_and_salt_invariance(self) -> None:
+    def test_single_format_bga_container_combinations_salt_invariance_and_fail_closed(self) -> None:
         sc = _make_sample_sidecar(n_layers=2, n_embd=32)
         bop_v1 = _make_sample_bop(n_layers=2, n_embd=32, thresh=1.5)
         bop_v2 = _make_sample_bop(n_layers=2, n_embd=32, thresh=2.8)
+        lr_silu = _make_sample_lowrank(n_layers=2, n_embd=32, ortho=False)
+        lr_ortho = _make_sample_lowrank(n_layers=2, n_embd=32, ortho=True)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            super_v4 = save_bundle(root / "model-v4.bga", sidecar=sc, bop=bop_v1)
-            raw_hdr = struct.unpack_from("<8I", super_v4.read_bytes(), 0)
+            super_v1 = save_bundle(root / "model-v1.bga", sidecar=sc, bop=bop_v1)
+            raw_hdr = struct.unpack_from("<8I", super_v1.read_bytes(), 0)
             self.assertTrue(raw_hdr[4] & BGA_FLAG_HAS_BOP)
+            self.assertFalse(raw_hdr[4] & BGA_FLAG_HAS_BRL)
 
-            b4 = load_bundle(super_v4, allow_env_override=False, require_stateless=True)
-            self.assertTrue(b4.has_residual and b4.has_bop)
-            assert b4.bop is not None
-            self.assertAlmostEqual(b4.bop.cfg.thresh, 1.5, places=5)
-            digest_embedded = b4.residual_digest
+            b1 = load_bundle(super_v1, require_stateless=True)
+            self.assertTrue(b1.has_residual and b1.has_bop and not b1.has_lowrank)
+            assert b1.bop is not None
+            self.assertAlmostEqual(b1.bop.cfg.thresh, 1.5, places=5)
+            digest_axes = b1.residual_digest
 
-            # Plain residual-only .bga produces the EXACT same residual_digest as super .bga!
-            plain_v4 = save_bga(root / "plain.bga", sc)
-            b_plain = load_bundle(plain_v4, allow_env_override=False)
-            self.assertEqual(b_plain.residual_digest, digest_embedded)
+            # Plain directional-only .bga and probe-edited .bga share the EXACT same residual_digest!
+            plain = save_bga(root / "plain.bga", sc)
+            self.assertEqual(load_bundle(plain).residual_digest, digest_axes)
+            super_v2 = save_bundle(root / "model-v2.bga", sidecar=sc, bop=bop_v2)
+            self.assertEqual(load_bundle(super_v2).residual_digest, digest_axes)
 
-            # Version-bound companion `<bga>.bop` auto-overrides embedded BOP without changing residual_digest!
-            save_bop(Path(f"{super_v4}.bop"), bop_v2)
-            b4_ov = load_bundle(super_v4, allow_env_override=False)
-            assert b4_ov.bop is not None
-            self.assertAlmostEqual(b4_ov.bop.cfg.thresh, 2.8, places=5)
-            self.assertEqual(b4_ov.residual_digest, digest_embedded)
-
-            # Upgrading to `model-v5.bga` AUTOMATICALLY detaches `model-v4.bga.bop` (zero stale ghost)!
-            super_v5 = save_bundle(root / "model-v5.bga", sidecar=sc, bop=bop_v1)
-            b5 = load_bundle(super_v5, allow_env_override=False)
-            assert b5.bop is not None
-            self.assertAlmostEqual(b5.bop.cfg.thresh, 1.5, places=5)
-
-            # Probe-only mini-`.bga` (`n_axes=0`, ~50KB) & standalone `.bop` via single entry!
+            # Probe-only mini-`.bga` (`n_axes=0`, ~50 KB) leaves hidden states 0-ULP -> digest is None.
             probe_only = save_bundle(root / "think_only.bga", bop=bop_v1)
-            b_po = load_bundle(probe_only, allow_env_override=False)
+            b_po = load_bundle(probe_only)
             self.assertFalse(b_po.has_residual)
             self.assertTrue(b_po.has_bop)
+            self.assertFalse(b_po.has_lowrank)
             self.assertIsNone(b_po.residual_digest)
 
-            standalone_bop = save_bop(root / "standalone.bop", bop_v2)
-            b_sb = load_bundle(standalone_bop, allow_env_override=False)
-            self.assertFalse(b_sb.has_residual)
-            self.assertTrue(b_sb.has_bop)
+            # Low-rank-only `.bga` (`n_axes=0`, `BGA_FLAG_HAS_BRL`) has a deterministic residual_digest.
+            lr_only = save_bundle(root / "lowrank_only.bga", lowrank=lr_ortho)
+            lr_hdr = struct.unpack_from("<8I", lr_only.read_bytes(), 0)
+            self.assertTrue(lr_hdr[4] & BGA_FLAG_HAS_BRL)
+            b_lr = load_bundle(lr_only)
+            self.assertFalse(b_lr.has_residual)
+            self.assertFalse(b_lr.has_bop)
+            self.assertTrue(b_lr.has_lowrank)
+            self.assertEqual(b_lr.residual_digest, lr_ortho.residual_digest())
 
-            # Directory bundle auto-discovery & ambiguity fail-closed!
-            bdir = root / "bundle_dir"
-            bdir.mkdir()
-            save_bga(bdir / "main.bga", sc)
-            save_bop(bdir / "think.bop", bop_v2)
-            b_dir = load_bundle(bdir, allow_env_override=False)
-            self.assertTrue(b_dir.has_residual and b_dir.has_bop)
-            save_bop(bdir / "second.bop", bop_v1)
+            # Full 3-in-1 `.bga` (axes + probe + lowrank): digest incorporates lowrank, ignores probe tuning.
+            full_v1 = save_bundle(root / "full_v1.bga", sidecar=sc, bop=bop_v1, lowrank=lr_silu)
+            full_v2 = save_bundle(root / "full_v2.bga", sidecar=sc, bop=bop_v2, lowrank=lr_silu)
+            full_ortho = save_bundle(root / "full_ortho.bga", sidecar=sc, bop=bop_v1, lowrank=lr_ortho)
+            bf1 = load_bundle(full_v1)
+            self.assertTrue(bf1.has_residual and bf1.has_bop and bf1.has_lowrank)
+            self.assertEqual(bf1.residual_digest, load_bundle(full_v2).residual_digest)
+            self.assertNotEqual(bf1.residual_digest, digest_axes)
+            self.assertNotEqual(bf1.residual_digest, load_bundle(full_ortho).residual_digest)
+
+            # Fail-closed single-format contract: standalone BOP1/BRL1 files and directories MUST be rejected!
+            raw_bop_file = root / "legacy.bop"
+            raw_bop_file.write_bytes(encode_bop_bytes(bop_v2))
             with self.assertRaises(ValueError):
-                load_bundle(bdir, allow_env_override=False)
+                load_bundle(raw_bop_file)
+
+            raw_brl_file = root / "legacy.brl"
+            raw_brl_file.write_bytes(encode_lowrank_bytes(lr_silu))
+            with self.assertRaises(ValueError):
+                load_bundle(raw_brl_file)
+
+            with self.assertRaises(ValueError):
+                load_bundle(root)
+
+    def test_lowrank_chunk_fail_closed_invariants_and_0ulp(self) -> None:
+        lr = _make_sample_lowrank(n_layers=2, n_embd=32, ortho=True)
+        raw = encode_lowrank_bytes(lr)
+        dec, next_off = decode_lowrank_bytes(raw)
+        self.assertEqual(next_off, len(raw))
+        self.assertEqual(len(dec.blocks), 1)
+
+        # 1. Corrupting header/payload triggers whole-chunk CRC-32 failure.
+        corrupted = bytearray(raw)
+        corrupted[45] ^= 0x01
+        with self.assertRaisesRegex(ValueError, "CRC32"):
+            decode_lowrank_bytes(bytes(corrupted))
+
+        # 2. NaN in Q_T and FP32 -> FP16 Inf overflow MUST fail closed.
+        bad_q = lr.blocks[0].Q_T.copy()  # type: ignore[union-attr]
+        bad_q[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            encode_lowrank_bytes(
+                LowRankAdapter(
+                    n_layers=2, n_embd=32,
+                    blocks=(LowRankWriteBlock(site=3, rank=4, op_kind=BRL_OP_ORTHO_ROT, Q_T=bad_q, M=lr.blocks[0].M),),
+                )
+            )
+        overflow_b = np.full((2, 32), 70000.0, dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "FP16"):
+            encode_lowrank_bytes(
+                LowRankAdapter(
+                    n_layers=2, n_embd=32, dtype_code=BRL_DTYPE_FP16,
+                    blocks=(LowRankWriteBlock(site=3, rank=2, op_kind=BRL_OP_LOWRANK_SILU, B=overflow_b, b=np.zeros(2, dtype=np.float32), U_T=np.zeros((2, 32), dtype=np.float32)),),
+                )
+            )
+
+        # 3. Trivial SO(1) rank=1 MUST fail closed.
+        with self.assertRaisesRegex(ValueError, "rank >= 2"):
+            encode_lowrank_bytes(
+                LowRankAdapter(
+                    n_layers=2, n_embd=32,
+                    blocks=(LowRankWriteBlock(site=3, rank=1, op_kind=BRL_OP_ORTHO_ROT, Q_T=np.eye(1, 32, dtype=np.float32), M=np.zeros((1, 1), dtype=np.float32)),),
+                )
+            )
+
+        # 4. Tie-aware AUROC returns 0.5 on identical scores; route probe requires 1D [N] vector.
+        self.assertEqual(compute_auroc_exact(np.ones(5), np.ones(5)), 0.5)
+        assert lr.route_probe is not None
+        with self.assertRaises(ValueError):
+            lr.route_probe.score({0: np.zeros((3, 32), dtype=np.float32)})
+
+        # 5. Pure-NumPy AutoRoute fitter + 0-ULP disabled identity.
+        rng = np.random.default_rng(77)
+        pos = {0: rng.normal(2.0, 0.2, size=(12, 32)).astype(np.float32)}
+        neg = {0: rng.normal(-2.0, 0.2, size=(12, 32)).astype(np.float32)}
+        probe, stats = fit_autoroute_probe([0], pos, neg)
+        self.assertEqual(stats["train_auroc"], 1.0)
+        self.assertEqual(probe.boundary_k, 1)
+
+        y = rng.standard_normal((4, 32)).astype(np.float32)
+        y[0, 0] = -0.0
+        out_off = apply_lowrank_block(y, lr.blocks[0], req_enabled=False)
+        self.assertIs(out_off, y)
+        self.assertEqual(int(out_off[0, 0].view(np.uint32)), 0x80000000)
 
     def test_stateless_bgx3_runtime_rejection(self) -> None:
         sc = _make_sample_sidecar(n_layers=2, n_embd=32)
@@ -423,13 +554,18 @@ class TestArchitectureAxioms(unittest.TestCase):
     def test_cli_pack_inspect_verify_unpack_roundtrip(self) -> None:
         sc = _make_sample_sidecar(n_layers=2, n_embd=32)
         bop = _make_sample_bop(n_layers=2, n_embd=32)
+        lr = _make_sample_lowrank(n_layers=2, n_embd=32, ortho=True)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            p_bga = save_bga(root / "base.bga", sc)
-            p_bop = save_bop(root / "think.bop", bop)
+            p_axes = save_bga(root / "axes.bga", sc)
+            p_probe = save_bundle(root / "probe.bga", bop=bop)
+            p_lr = save_bundle(root / "lowrank.bga", lowrank=lr)
             p_super = root / "release.bga"
 
-            self.assertEqual(cli_main(["pack", str(p_bga), "--bop", str(p_bop), "-o", str(p_super)]), 0)
+            self.assertEqual(
+                cli_main(["pack", str(p_axes), "--probe", str(p_probe), "--lowrank", str(p_lr), "-o", str(p_super)]),
+                0,
+            )
             self.assertEqual(cli_main(["verify", str(p_super)]), 0)
 
             buf = io.StringIO()
@@ -438,15 +574,26 @@ class TestArchitectureAxioms(unittest.TestCase):
             info = json.loads(buf.getvalue())
             self.assertTrue(info["has_residual"])
             self.assertTrue(info["has_bop"])
-            self.assertEqual(info["residual_digest"], sc.residual_digest())
+            self.assertTrue(info["has_lowrank"])
 
-            out_bga = root / "out_only.bga"
-            out_bop = root / "out_only.bop"
+            out_res = root / "out_residual.bga"
+            out_probe = root / "out_probe.bga"
+            out_lr = root / "out_lowrank.bga"
             self.assertEqual(
-                cli_main(["unpack", str(p_super), "--bga", str(out_bga), "--bop", str(out_bop)]),
+                cli_main([
+                    "unpack", str(p_super),
+                    "--residual", str(out_res),
+                    "--probe", str(out_probe),
+                    "--lowrank", str(out_lr),
+                ]),
                 0,
             )
-            self.assertTrue(out_bga.is_file() and out_bop.is_file())
+            self.assertEqual(cli_main(["verify", str(out_res)]), 0)
+            self.assertEqual(cli_main(["verify", str(out_probe)]), 0)
+            self.assertEqual(cli_main(["verify", str(out_lr)]), 0)
+            self.assertEqual(load_bundle(out_res).residual_digest, sc.residual_digest())
+            self.assertIsNone(load_bundle(out_probe).residual_digest)
+            self.assertEqual(load_bundle(out_lr).residual_digest, lr.residual_digest())
 
 
 if __name__ == "__main__":

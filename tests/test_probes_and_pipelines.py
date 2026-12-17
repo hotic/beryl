@@ -1,4 +1,4 @@
-"""Tests for .bop read-only probe codecs, calibration pipelines, and benchmark suites."""
+"""Tests for embedded read-only probes, calibration pipelines, and benchmark suites."""
 
 from __future__ import annotations
 
@@ -25,19 +25,20 @@ for _p in (
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from beryl.bundle import load_bundle, save_bundle  # noqa: E402
 from beryl.probes import (  # noqa: E402
     OverthinkConfig,
     OverthinkProbe,
     OverthinkProbeSpec,
     OverthinkTracker,
-    load_bop,
-    save_bop,
+    decode_bop_bytes,
+    encode_bop_bytes,
 )
 from pareto_search import search_ema_gate_pareto  # noqa: E402
 
 
 class TestProbesAndPipelines(unittest.TestCase):
-    def test_bop_roundtrip(self) -> None:
+    def test_probe_only_bga_and_bop_chunk_roundtrip(self) -> None:
         rng = np.random.default_rng(301)
         bop = OverthinkProbe(
             n_layers=40,
@@ -49,12 +50,20 @@ class TestProbesAndPipelines(unittest.TestCase):
             vecs=rng.standard_normal((2, 64)).astype(np.float32),
             cfg=OverthinkConfig(ema_alpha=0.10, thresh=2.20, k_consec=16, min_think_toks=64),
         )
+        raw = encode_bop_bytes(bop)
+        dec, end_off = decode_bop_bytes(raw)
+        self.assertEqual(end_off, len(raw))
+        np.testing.assert_array_equal(dec.vecs, bop.vecs)
+
         with tempfile.TemporaryDirectory() as td:
-            p_bop = save_bop(Path(td) / "demo.bop", bop)
-            lbop = load_bop(p_bop)
-            self.assertEqual(len(lbop.specs), 2)
-            self.assertAlmostEqual(lbop.cfg.thresh, 2.20, places=5)
-            np.testing.assert_array_equal(lbop.vecs, bop.vecs)
+            p_bga = save_bundle(Path(td) / "demo_probe.bga", bop=bop)
+            bundle = load_bundle(p_bga)
+            self.assertFalse(bundle.has_residual)
+            self.assertTrue(bundle.has_bop)
+            assert bundle.bop is not None
+            self.assertEqual(len(bundle.bop.specs), 2)
+            self.assertAlmostEqual(bundle.bop.cfg.thresh, 2.20, places=5)
+            np.testing.assert_array_equal(bundle.bop.vecs, bop.vecs)
 
     def test_overthink_tracker_nan_immune_and_ramp(self) -> None:
         cfg = OverthinkConfig(

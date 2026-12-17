@@ -1,4 +1,4 @@
-"""Command-line utilities for packing, unpacking, inspecting, and verifying Beryl artifacts."""
+"""Command-line utilities for inspecting, verifying, packing, and unpacking `.bga` files."""
 
 from __future__ import annotations
 
@@ -12,40 +12,37 @@ import numpy as np
 
 from beryl.bundle import load_bundle, save_bundle
 from beryl.format import save_bga
+from beryl.lowrank import apply_lowrank_block, validate_lowrank_adapter
 from beryl.ops import apply_bga_site
-from beryl.probes import load_bop, save_bop
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
     path = Path(args.path)
-    bundle = load_bundle(path, allow_env_override=False)
+    bundle = load_bundle(path)
+    raw = path.read_bytes()
     info: dict[str, object] = {
         "path": str(path),
         **bundle.summary(),
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
     }
-    if path.is_file():
-        raw = path.read_bytes()
-        info["bytes"] = len(raw)
-        info["sha256"] = hashlib.sha256(raw).hexdigest()
     print(json.dumps(info, indent=2))
     return 0
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     path = Path(args.path)
-    bundle = load_bundle(path, allow_env_override=False)
+    bundle = load_bundle(path)
     issues: list[str] = []
 
     sidecar = bundle.sidecar
     if sidecar is not None:
-        # Check stateless runtime compatibility unless explicitly waived for offline EMA research.
         if not args.allow_stateful and not sidecar.is_stateless_runtime_compatible:
             issues.append(
                 "BGX3 AggGateSpec uses stateful cross-token EMA (ema_alpha != 1.0 or k_consec != 1), "
                 "which is rejected by serving runtimes (pass --allow-stateful for offline artifacts)"
             )
 
-        # Check unit-norm invariant on active direction vectors.
         for s in range(sidecar.n_sites):
             for a in range(sidecar.n_axes):
                 w = float(sidecar.params4[s, a, 0])
@@ -55,7 +52,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 if abs(norm - 1.0) > 1e-3:
                     issues.append(f"site={s} axis={a}: ||dir_v||={norm:.6f} (expected ~1.0)")
 
-        # Check strict 0-ULP bypass when token_gate == 0.
         rng = np.random.default_rng(42)
         sample = rng.standard_normal((8, sidecar.n_embd)).astype(np.float32)
         zero_gate = np.zeros(8, dtype=np.uint8)
@@ -71,7 +67,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
         for i in range(len(bundle.bop.specs)):
             norm = float(np.linalg.norm(bundle.bop.vecs[i]))
             if not np.isfinite(norm) or norm <= 0.0:
-                issues.append(f"bop probe[{i}]: invalid vector norm {norm}")
+                issues.append(f"probe[{i}]: invalid vector norm {norm}")
+
+    if bundle.lowrank is not None:
+        try:
+            validate_lowrank_adapter(bundle.lowrank, check_orthogonality=True)
+        except ValueError as exc:
+            issues.append(f"lowrank: {exc}")
+        else:
+            rng = np.random.default_rng(43)
+            sample = rng.standard_normal((4, bundle.lowrank.n_embd)).astype(np.float32)
+            out = apply_lowrank_block(sample, bundle.lowrank.blocks[0], req_enabled=False)
+            if out is not sample or not np.array_equal(out.view(np.uint32), sample.view(np.uint32)):
+                issues.append("lowrank: 0-ULP bypass violated when req_enabled=False")
 
     if issues:
         for item in issues:
@@ -81,13 +89,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     parts: list[str] = []
     if sidecar is not None:
         parts.append(
-            f"BGA v{sidecar.version} A={sidecar.n_axes} "
-            f"active={sum(sidecar.active_sites)}/{sidecar.n_sites}"
+            f"axes=v{sidecar.version}(A={sidecar.n_axes}, active={sum(sidecar.active_sites)}/{sidecar.n_sites})"
         )
-    else:
-        parts.append("probe-only")
     if bundle.bop is not None:
-        parts.append(f"BOP1({len(bundle.bop.specs)} probes)")
+        parts.append(f"probe=BOP1({len(bundle.bop.specs)} sites)")
+    if bundle.lowrank is not None:
+        parts.append(f"lowrank=BRL1({len(bundle.lowrank.blocks)} sites)")
     print(f"OK: {path.name} ({', '.join(parts)}, L={bundle.n_layers}, N={bundle.n_embd})")
     return 0
 
@@ -95,48 +102,72 @@ def cmd_verify(args: argparse.Namespace) -> int:
 def cmd_pack(args: argparse.Namespace) -> int:
     sidecar = None
     bop = None
+    lowrank = None
 
     if args.base:
-        base_bundle = load_bundle(args.base, allow_env_override=False)
+        base_bundle = load_bundle(args.base)
         sidecar = base_bundle.sidecar
         bop = base_bundle.bop
+        lowrank = base_bundle.lowrank
 
-    if args.strip_bop:
+    if args.strip_residual:
+        sidecar = None
+    if args.strip_probe:
         bop = None
-    if args.bop:
-        bop = load_bop(args.bop)
+    if args.strip_lowrank:
+        lowrank = None
 
-    if sidecar is None and bop is None:
-        print("FAIL: pack requires at least one of base .bga or --bop", file=sys.stderr)
+    if args.probe:
+        probe_bundle = load_bundle(args.probe)
+        if probe_bundle.bop is None:
+            print(f"FAIL: --probe file has no embedded read-only probe: {args.probe}", file=sys.stderr)
+            return 1
+        bop = probe_bundle.bop
+
+    if args.lowrank:
+        lr_bundle = load_bundle(args.lowrank)
+        if lr_bundle.lowrank is None:
+            print(f"FAIL: --lowrank file has no embedded low-rank adapter: {args.lowrank}", file=sys.stderr)
+            return 1
+        lowrank = lr_bundle.lowrank
+
+    if sidecar is None and bop is None and lowrank is None:
+        print("FAIL: pack requires at least one component (base .bga, --probe, or --lowrank)", file=sys.stderr)
         return 1
 
-    out = save_bundle(args.output, sidecar=sidecar, bop=bop, gen=args.gen)
-    reloaded = load_bundle(out, allow_env_override=False)
+    out = save_bundle(args.output, sidecar=sidecar, bop=bop, lowrank=lowrank, gen=args.gen)
+    reloaded = load_bundle(out)
     print(
         f"PACKED: {out} ({out.stat().st_size} bytes, "
-        f"residual={reloaded.has_residual}, bop={reloaded.has_bop}, "
+        f"residual={reloaded.has_residual}, probe={reloaded.has_bop}, lowrank={reloaded.has_lowrank}, "
         f"digest={reloaded.residual_digest or 'none'})"
     )
     return 0
 
 
 def cmd_unpack(args: argparse.Namespace) -> int:
-    bundle = load_bundle(args.path, allow_env_override=False)
+    bundle = load_bundle(args.path)
     written: list[str] = []
-    if args.bga:
+    if args.residual:
         if bundle.sidecar is None:
-            print("FAIL: container has no residual BGA payload", file=sys.stderr)
+            print("FAIL: container has no directional axis payload", file=sys.stderr)
             return 1
-        save_bga(args.bga, bundle.sidecar)
-        written.append(f"bga->{args.bga}")
-    if args.bop:
+        save_bga(args.residual, bundle.sidecar)
+        written.append(f"residual->{args.residual}")
+    if args.probe:
         if bundle.bop is None:
-            print("FAIL: container has no BOP1 probe payload", file=sys.stderr)
+            print("FAIL: container has no read-only probe payload", file=sys.stderr)
             return 1
-        save_bop(args.bop, bundle.bop)
-        written.append(f"bop->{args.bop}")
+        save_bundle(args.probe, bop=bundle.bop, gen=bundle.bop.gen)
+        written.append(f"probe->{args.probe}")
+    if args.lowrank:
+        if bundle.lowrank is None:
+            print("FAIL: container has no low-rank payload", file=sys.stderr)
+            return 1
+        save_bundle(args.lowrank, lowrank=bundle.lowrank)
+        written.append(f"lowrank->{args.lowrank}")
     if not written:
-        print("FAIL: specify at least one output flag (--bga, --bop)", file=sys.stderr)
+        print("FAIL: specify at least one output flag (--residual, --probe, --lowrank)", file=sys.stderr)
         return 1
     print(f"UNPACKED: {', '.join(written)}")
     return 0
@@ -145,22 +176,22 @@ def cmd_unpack(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beryl",
-        description="Beryl single-artifact (.bga / .bop) CLI.",
+        description="Beryl single-format (.bga) CLI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ins = sub.add_parser(
         "inspect",
-        help="Print structured metadata and digests for a .bga, .bop, or bundle directory.",
+        help="Print structured metadata and digests for a .bga file.",
     )
-    p_ins.add_argument("path", help="Path to a .bga/.bop file or bundle directory.")
+    p_ins.add_argument("path", help="Path to a .bga file.")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_ver = sub.add_parser(
         "verify",
-        help="Validate wire integrity, norms, stateless consensus, and 0-ULP bypass invariants.",
+        help="Validate wire integrity, norms, orthogonality, stateless consensus, and 0-ULP invariants.",
     )
-    p_ver.add_argument("path", help="Path to a .bga/.bop file or bundle directory.")
+    p_ver.add_argument("path", help="Path to a .bga file.")
     p_ver.add_argument(
         "--allow-stateful",
         action="store_true",
@@ -170,22 +201,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pack = sub.add_parser(
         "pack",
-        help="Combine a .bga sidecar and/or .bop probe into one single self-contained .bga file.",
+        help="Combine directional axes, read-only probe, and/or low-rank blocks into one .bga file.",
     )
-    p_pack.add_argument("base", nargs="?", default=None, help="Optional base .bga file or bundle directory.")
-    p_pack.add_argument("--bop", default=None, help="Embed or replace BOP1 overthinking probe (.bop).")
-    p_pack.add_argument("--strip-bop", action="store_true", help="Remove any embedded BOP1 probe.")
-    p_pack.add_argument("--gen", type=int, default=1, help="Generation counter for probe-only containers.")
+    p_pack.add_argument("base", nargs="?", default=None, help="Optional base .bga file.")
+    p_pack.add_argument("--probe", default=None, help="Embed or replace read-only probe from a .bga file.")
+    p_pack.add_argument("--lowrank", default=None, help="Embed or replace low-rank block from a .bga file.")
+    p_pack.add_argument("--strip-residual", action="store_true", help="Remove directional axes.")
+    p_pack.add_argument("--strip-probe", action="store_true", help="Remove embedded read-only probe.")
+    p_pack.add_argument("--strip-lowrank", action="store_true", help="Remove embedded low-rank block.")
+    p_pack.add_argument("--gen", type=int, default=1, help="Generation counter for tail-only .bga containers.")
     p_pack.add_argument("-o", "--output", required=True, help="Output unified .bga file path.")
     p_pack.set_defaults(func=cmd_pack)
 
     p_unp = sub.add_parser(
         "unpack",
-        help="Extract standalone .bga and/or .bop components from a unified .bga container.",
+        help="Extract single-purpose .bga files from a combined .bga container.",
     )
-    p_unp.add_argument("path", help="Input unified .bga file or bundle directory.")
-    p_unp.add_argument("--bga", default=None, help="Output path for residual-only .bga.")
-    p_unp.add_argument("--bop", default=None, help="Output path for extracted .bop.")
+    p_unp.add_argument("path", help="Input .bga file.")
+    p_unp.add_argument("--residual", default=None, help="Output path for directional-axes-only .bga.")
+    p_unp.add_argument("--probe", default=None, help="Output path for probe-only .bga.")
+    p_unp.add_argument("--lowrank", default=None, help="Output path for low-rank-only .bga.")
     p_unp.set_defaults(func=cmd_unpack)
 
     return parser

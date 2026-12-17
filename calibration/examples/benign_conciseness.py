@@ -5,8 +5,8 @@ Demonstrates the complete Beryl calibration pipeline without requiring model wei
 1. Runs grouped 5-fold OOF CT scan across sublayer sites.
 2. Fits two orthogonal BGA3 steering axes (conciseness + anti-sycophancy) with
    zero-FPR thresholds and norm-preserving spherical rotation.
-3. Fits a companion read-only .bop (BOP1) overthinking probe.
-4. Serializes and verifies both artifacts via Beryl's wire validator.
+3. Fits a read-only overthinking probe (`BOP1` chunk) and embeds both into one `.bga` file.
+4. Serializes and verifies the unified `.bga` file via Beryl's wire validator.
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ for _p in (_ROOT / "python", _ROOT / "calibration"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from beryl.bundle import load_bundle, save_bundle  # noqa: E402
 from beryl.calibration import calibrate_zero_fpr_threshold, orthogonalize_axes  # noqa: E402
-from beryl.format import AxisMode, BGASidecar, load_bga, save_bga  # noqa: E402
+from beryl.format import AxisMode, BGASidecar  # noqa: E402
 from beryl.ops import apply_bga_site  # noqa: E402
-from beryl.probes import load_bop, save_bop  # noqa: E402
 from calibrate_bop import fit_overthink_probe  # noqa: E402
 from ct_scan import run_grouped_ct_scan  # noqa: E402
 
@@ -91,23 +91,24 @@ def run_demo(seed: int = 2026) -> dict[str, object]:
     )
 
     with tempfile.TemporaryDirectory() as td:
-        bga_path = save_bga(Path(td) / "benign_demo_v3.bga", sc)
-        bop_path = save_bop(Path(td) / "benign_overthink.bop", bop)
-        loaded_bga = load_bga(bga_path)
-        loaded_bop = load_bop(bop_path)
+        bga_path = save_bundle(Path(td) / "benign_demo_v3.bga", sidecar=sc, bop=bop)
+        probe_only_path = save_bundle(Path(td) / "benign_overthink_only.bga", bop=bop)
+        loaded = load_bundle(bga_path, require_stateless=True)
+        loaded_probe = load_bundle(probe_only_path)
+        assert loaded.sidecar is not None and loaded.bop is not None and loaded_probe.bop is not None
 
         # Verify 0-ULP on benign negative pool at top site.
         s0 = top_sites[0]
         benign_both = acts[s0][(labels_axis0 == 0) & (labels_axis1 == 0)]
-        out_b, st_b = apply_bga_site(benign_both, loaded_bga, site=s0)
+        out_b, st_b = apply_bga_site(benign_both, loaded.sidecar, site=s0)
         exact_0ulp = bool(np.array_equal(out_b.view(np.uint32), benign_both.view(np.uint32)))
 
         return {
             "top_sites_axis0": [(r.site, round(r.oof_auroc, 4)) for r in ct0[:3]],
             "bga_bytes": bga_path.stat().st_size,
-            "bop_bytes": bop_path.stat().st_size,
-            "bop_probes": [(s, round(auc, 4)) for s, auc in bop_summary],
-            "bop_loaded_probes": len(loaded_bop.specs),
+            "probe_only_bga_bytes": probe_only_path.stat().st_size,
+            "probe_sites": [(s, round(auc, 4)) for s, auc in bop_summary],
+            "probe_loaded_count": len(loaded_probe.bop.specs),
             "benign_0ulp_exact": exact_0ulp,
             "benign_modified_tokens": st_b.n_modified,
         }
