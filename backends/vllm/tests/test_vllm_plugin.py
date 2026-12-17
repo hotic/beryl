@@ -77,7 +77,8 @@ class TestVLLMPlugin(unittest.TestCase):
         # Req B: 4 prompt tokens, chunk 2 (2..3) -> pos 2 PREFILL, pos 3 ANSWER;
         # Req C: decode step (pos 10 >= prompt 10) -> ANSWER;
         # Req D: gate=0 disabled -> all 0.
-        gates = build_vllm_token_gates(
+        # Default K=0 (unconfirmed provenance): all prompt tokens < num_prompt stay PREFILL; decode >= num_prompt is ANSWER.
+        gates_k0 = build_vllm_token_gates(
             req_ids=["rA", "rB", "rC", "rD"],
             num_scheduled_tokens={"rA": 3, "rB": 2, "rC": 1, "rD": 2},
             num_prompt_tokens=[5, 4, 10, 4],
@@ -86,7 +87,18 @@ class TestVLLMPlugin(unittest.TestCase):
         )
         pre = int(TokenGate.ENABLE | TokenGate.IN_PREFILL)
         ans = int(TokenGate.ENABLE | TokenGate.IN_ANSWER)
-        self.assertEqual(gates, [pre, pre, pre, pre, ans, ans, 0, 0])
+        self.assertEqual(gates_k0, [pre, pre, pre, pre, pre, ans, 0, 0])
+
+        # Explicit frozen prefill_tail_tokens=1: Req B's final prompt token (pos 3 of 4) becomes ANSWER.
+        gates_k1 = build_vllm_token_gates(
+            req_ids=["rA", "rB", "rC", "rD"],
+            num_scheduled_tokens={"rA": 3, "rB": 2, "rC": 1, "rD": 2},
+            num_prompt_tokens=[5, 4, 10, 4],
+            num_computed_tokens=[0, 2, 10, 0],
+            req_gates={"rA": 1, "rB": 1, "rC": 1, "rD": 0},
+            prefill_tail_tokens=1,
+        )
+        self.assertEqual(gates_k1, [pre, pre, pre, pre, ans, ans, 0, 0])
 
     def test_attach_hooks_bgx3_consensus_stage_and_zero_ulp(self) -> None:
         n_layers, n_embd = 2, 16

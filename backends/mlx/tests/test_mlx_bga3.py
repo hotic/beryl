@@ -541,6 +541,28 @@ class TestMLXBga3(unittest.TestCase):
             mx.eval(ym)
             np.testing.assert_allclose(np.array(ym), ref_np, atol=1e-5)
 
+    def test_honest_prefill_tail_default_and_explicit_override(self) -> None:
+        from beryl_mlx import reset_request_prefill_tail_tokens, set_request_prefill_tail_tokens
+
+        sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
+        msc = MLXBgaSidecar(sc)
+        pre = int(TokenGate.ENABLE | TokenGate.IN_PREFILL)
+        ans = int(TokenGate.ENABLE | TokenGate.IN_ANSWER)
+
+        # Without caller-supplied prompt boundary, MLX must NOT guess template tail from tensor shape.
+        tg_default = msc._build_default_token_gate((1, 20, 32))
+        mx.eval(tg_default)
+        self.assertEqual(tg_default.tolist(), [pre] * 20)
+
+        # When caller explicitly freezes K=9 for an unchunked full-prompt forward, tail 9 become IN_ANSWER.
+        tok = set_request_prefill_tail_tokens(9)
+        try:
+            tg_k9 = msc._build_default_token_gate((1, 20, 32))
+            mx.eval(tg_k9)
+            self.assertEqual(tg_k9.tolist(), ([pre] * 11) + ([ans] * 9))
+        finally:
+            reset_request_prefill_tail_tokens(tok)
+
 
 if __name__ == "__main__":
     unittest.main()

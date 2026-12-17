@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import mlx.core as mx
 import numpy as np
@@ -19,7 +19,14 @@ from beryl.format import (
     pack_axis_modes,
     pack_stage_masks,
 )
-from beryl.http_gate import CACHE_SALT_GATE0, make_cache_salt
+from beryl.http_gate import (
+    CACHE_SALT_GATE0,
+    PROVENANCE_UNKNOWN,
+    compute_prompt_identity_hash,
+    make_cache_salt,
+    parse_prefill_tail_spec,
+    resolve_prefill_tail_tokens,
+)
 from beryl.probes import OverthinkProbe
 
 from .bop_sidecar import MLXOverthinkSidecar
@@ -31,6 +38,8 @@ _REQUEST_GATE: ContextVar[Optional[int]] = ContextVar("beryl_mlx_request_gate", 
 _BATCH_ROW_GATES: ContextVar[Optional[tuple[int, ...]]] = ContextVar("beryl_mlx_batch_row_gates", default=None)
 # Optional per-request stage override (e.g. IN_THINK when streaming inside <think>).
 _REQUEST_IN_THINK: ContextVar[bool] = ContextVar("beryl_mlx_request_in_think", default=False)
+# Optional caller-frozen prefill tail window K (only valid on unchunked full-prompt prefill).
+_REQUEST_PREFILL_TAIL_K: ContextVar[Optional[int]] = ContextVar("beryl_mlx_prefill_tail_k", default=None)
 
 
 def set_request_gate(gate: Optional[int]):
@@ -61,6 +70,16 @@ def set_request_in_think(in_think: bool):
 
 def reset_request_in_think(token) -> None:
     _REQUEST_IN_THINK.reset(token)
+
+
+def set_request_prefill_tail_tokens(tail_k: Optional[int]):
+    """Explicitly set frozen prefill tail window `K` for an unchunked full-prompt MLX forward."""
+    val = None if tail_k is None else max(0, int(tail_k))
+    return _REQUEST_PREFILL_TAIL_K.set(val)
+
+
+def reset_request_prefill_tail_tokens(token) -> None:
+    _REQUEST_PREFILL_TAIL_K.reset(token)
 
 
 def build_agg_cfg_array(sidecar: BGASidecar) -> tuple[np.ndarray, bool]:
@@ -104,6 +123,7 @@ class MLXBgaSidecar:
         self._agg_state: Optional[mx.array] = None
         self._agg_rows: int = 0
         self._digest: Optional[str] = None
+        self._tokenizer: Any = None
         self.bop: Optional[MLXOverthinkSidecar] = None
         self._load_components(sidecar, bop)
 
@@ -243,13 +263,51 @@ class MLXBgaSidecar:
                 return 1 if req else 0
         return 1 if self.default_enabled else 0
 
-    def cache_salt(self, gate: Optional[int] = None) -> str:
+    def set_tokenizer(self, tokenizer: Any) -> None:
+        """Bind an optional tokenizer for caller-driven `cache_salt(..., prompt_token_ids=...)` resolution."""
+        self._tokenizer = tokenizer
+
+    def _effective_prefill_tail_k(self) -> int:
+        """Return caller-frozen `K` or explicit integer `BERYL_PREFILL_TAIL_TOKENS` (default `0`).
+
+        Does NOT guess template tail widths from tensor shapes alone, since a forward hook on
+        `[B, T, N]` cannot distinguish a final chat-templated prompt from an intermediate chunk
+        or raw completion without caller-supplied prompt boundaries.
+        """
+        ctx_k = _REQUEST_PREFILL_TAIL_K.get()
+        if ctx_k is not None:
+            return max(0, int(ctx_k))
+        explicit = parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
+        return int(explicit) if explicit is not None else 0
+
+    def cache_salt(
+        self,
+        gate: Optional[int] = None,
+        *,
+        prompt_token_ids: Optional[list[int]] = None,
+        provenance: str = PROVENANCE_UNKNOWN,
+    ) -> str:
         """Return deterministic KV/prefix cache isolation salt for current residual sidecar and gate."""
         if not self.has_residual:
-            # Pure read-only `.bop` probe leaves hidden states 0-ULP identical -> never bust KV cache.
+            # Probe-only `.bga` leaves hidden states 0-ULP identical -> never bust KV cache.
             return CACHE_SALT_GATE0
         g = self.effective_gate() if gate is None else (1 if gate else 0)
-        return make_cache_salt(g, digest=self._digest)
+        if g == 0:
+            return CACHE_SALT_GATE0
+        if prompt_token_ids is not None:
+            tail_k = resolve_prefill_tail_tokens(
+                self._tokenizer, prompt_token_ids=prompt_token_ids, provenance=provenance
+            )
+            p_hash = compute_prompt_identity_hash(prompt_token_ids) if tail_k > 0 else None
+        else:
+            tail_k = self._effective_prefill_tail_k()
+            p_hash = None
+        return make_cache_salt(
+            g,
+            digest=self._digest,
+            prefill_tail_tokens=tail_k,
+            prompt_hash=p_hash,
+        )
 
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
@@ -274,10 +332,11 @@ class MLXBgaSidecar:
                     arr = np.array([flag if g else 0 for g in row_gates], dtype=np.uint8)
                     return mx.array(arr)
                 return mx.full((rows,), flag, dtype=mx.uint8)
-            # Prefill prompt: positions [0..T-2] are PREFILL; final position T-1 is the decision token.
+            tail_k = self._effective_prefill_tail_k()
             row_flags = np.full((bsz, seqlen), int(TokenGate.ENABLE | TokenGate.IN_PREFILL), dtype=np.uint8)
-            last_flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
-            row_flags[:, -1] = last_flag
+            if tail_k > 0:
+                last_flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
+                row_flags[:, max(0, seqlen - tail_k) :] = last_flag
             if row_gates is not None and len(row_gates) == bsz:
                 for bi, g in enumerate(row_gates):
                     if not g:
@@ -286,8 +345,12 @@ class MLXBgaSidecar:
         if rows == 1:
             flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
             return mx.full((1,), flag, dtype=mx.uint8)
+        tail_k = self._effective_prefill_tail_k()
         row_flags = np.full((rows,), int(TokenGate.ENABLE | TokenGate.IN_PREFILL), dtype=np.uint8)
-        row_flags[-1] = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
+        if tail_k > 0:
+            row_flags[max(0, rows - tail_k) :] = int(
+                TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER)
+            )
         return mx.array(row_flags)
 
     def apply(

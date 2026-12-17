@@ -35,15 +35,21 @@ try:
     from beryl.bundle import load_bundle
     from beryl.format import TokenGate
     from beryl.http_gate import (
-        CACHE_SALT_GATE0,
-        CACHE_SALT_GATE1,
+        CACHE_SALT_GATE0 as CACHE_SALT_GATE0,
+        CACHE_SALT_GATE1 as CACHE_SALT_GATE1,
         DEFAULT_GATE_FIELD,
         DEFAULT_GATE_HEADER,
+        PROVENANCE_CHAT_TEMPLATE,
+        PROVENANCE_UNKNOWN,
         GateProtocolError,
         compose_cache_salt,
-        make_cache_salt,
+        compute_prompt_identity_hash,
+        make_cache_salt as make_cache_salt,
         parse_cache_salt_gate,
+        parse_cache_salt_tail_tokens,
+        parse_prefill_tail_spec,
         resolve_http_gate,
+        resolve_prefill_tail_tokens,
     )
     from beryl_triton.bop_sidecar import resolve_think_token_ids
     from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
@@ -58,15 +64,21 @@ except ImportError:
     from beryl.bundle import load_bundle
     from beryl.format import TokenGate
     from beryl.http_gate import (
-        CACHE_SALT_GATE0,
-        CACHE_SALT_GATE1,
+        CACHE_SALT_GATE0 as CACHE_SALT_GATE0,
+        CACHE_SALT_GATE1 as CACHE_SALT_GATE1,
         DEFAULT_GATE_FIELD,
         DEFAULT_GATE_HEADER,
+        PROVENANCE_CHAT_TEMPLATE,
+        PROVENANCE_UNKNOWN,
         GateProtocolError,
         compose_cache_salt,
-        make_cache_salt,
+        compute_prompt_identity_hash,
+        make_cache_salt as make_cache_salt,
         parse_cache_salt_gate,
+        parse_cache_salt_tail_tokens,
+        parse_prefill_tail_spec,
         resolve_http_gate,
+        resolve_prefill_tail_tokens,
     )
     from beryl_triton.bop_sidecar import resolve_think_token_ids
     from beryl_triton.sidecar import BGARuntimeSidecar, _canonical_device
@@ -81,6 +93,9 @@ _MLP_ATTRS = ("mlp", "feed_forward", "block_sparse_moe", "ffn")
 _CURRENT_REQ_GATE: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "beryl_vllm_req_gate", default=None
 )
+_CURRENT_REQ_PROVENANCE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "beryl_vllm_req_provenance", default=PROVENANCE_UNKNOWN
+)
 
 _STATE: dict[str, Any] = {
     "registered": False,
@@ -89,6 +104,7 @@ _STATE: dict[str, Any] = {
     "digest_by_path": {},    # path_str -> residual_digest | None
     "telemetry_started": False,
     "req_gate_by_id": {},    # req_id -> 0 | 1
+    "req_tail_k_by_id": {},  # req_id -> int
     "patched_runner": False,
     "patched_processor": False,
     "patched_api_server": False,
@@ -421,7 +437,18 @@ def _resolve_vllm_in_think_flags(
 
     flags: list[bool] = []
     for idx, rid in enumerate(req_ids):
-        out_ids: Sequence[int] | None = None
+        out_ids: list[int] | None = None
+        prompt_tail: list[int] = []
+        if tok_cpu is not None and n_prompt_arr is not None:
+            r_idx = idx_map[rid] if isinstance(idx_map, Mapping) and rid in idx_map else idx
+            try:
+                p_len = int(n_prompt_arr[r_idx])
+                if p_len > 0:
+                    p_row = tok_cpu[r_idx, max(0, p_len - 16) : p_len]
+                    prompt_tail = p_row.tolist() if hasattr(p_row, "tolist") else [int(t) for t in p_row]
+            except Exception:
+                prompt_tail = []
+
         if isinstance(req_out_map, Mapping) and rid in req_out_map:
             cand = req_out_map[rid]
             if isinstance(cand, (list, tuple)):
@@ -439,14 +466,14 @@ def _resolve_vllm_in_think_flags(
                     row = tok_cpu[r_idx, p_len:t_len]
                     out_ids = row.tolist() if hasattr(row, "tolist") else [int(t) for t in row]
                 elif t_len == p_len:
-                    out_ids = ()
+                    out_ids = []
             except Exception:
                 out_ids = None
 
         if out_ids is None:
             flags.append(False)
         else:
-            flags.append(_infer_in_think_from_ids(out_ids, think_start_id, think_end_id))
+            flags.append(_infer_in_think_from_ids(prompt_tail + out_ids, think_start_id, think_end_id))
     return flags
 
 
@@ -503,18 +530,24 @@ def build_vllm_token_gates(
     *,
     req_gates: Mapping[str, int] | None = None,
     default_gate: int = 1,
+    prefill_tail_tokens: int | Sequence[int] | Mapping[str, int] | None = None,
 ) -> list[int]:
     """Build per-token ``TokenGate`` bitmasks for a vLLM v1 continuous-batching step.
 
     Stage rules (matching SGLang & Basalt BGX3 semantics):
       - Request disabled (``gate == 0``): ``0`` (strict 0-ULP bypass).
-      - Prompt context token (``pos < num_prompt - 1``): ``ENABLE | IN_PREFILL``.
-      - Final prompt decision token (``pos == num_prompt - 1``): ``ENABLE | IN_ANSWER``.
+      - Prompt context token (``pos < num_prompt - tail_k``): ``ENABLE | IN_PREFILL``.
+      - Trailing semantic boundary tokens (``num_prompt - tail_k <= pos < num_prompt``): ``ENABLE | IN_ANSWER``.
       - Decode / verification token (``pos >= num_prompt``): ``ENABLE | IN_ANSWER``.
     """
     tok_gates: list[int] = []
     pre_flag = int(TokenGate.ENABLE | TokenGate.IN_PREFILL)
     ans_flag = int(TokenGate.ENABLE | TokenGate.IN_ANSWER)
+    default_tail_k = (
+        int(prefill_tail_tokens)
+        if isinstance(prefill_tail_tokens, int)
+        else resolve_prefill_tail_tokens(None)
+    )
 
     for idx, rid in enumerate(req_ids):
         n_sched = (
@@ -527,11 +560,20 @@ def build_vllm_token_gates(
             tok_gates.extend([0] * n_sched)
             continue
 
+        if isinstance(prefill_tail_tokens, Mapping):
+            tail_k = int(prefill_tail_tokens.get(rid, default_tail_k))
+        elif isinstance(prefill_tail_tokens, Sequence) and not isinstance(prefill_tail_tokens, (str, bytes)):
+            tail_k = int(prefill_tail_tokens[idx])
+        else:
+            tail_k = default_tail_k
+        tail_k = max(0, tail_k)
+
         n_prompt = int(num_prompt_tokens[idx])
         n_comp = int(num_computed_tokens[idx])
+        boundary = max(0, n_prompt - tail_k)
         for j in range(n_sched):
             pos = n_comp + j
-            if pos < n_prompt - 1:
+            if pos < n_prompt and (tail_k == 0 or pos < boundary):
                 tok_gates.append(pre_flag)
             else:
                 tok_gates.append(ans_flag)
@@ -609,10 +651,13 @@ class BerylVLLMAsgiMiddleware:
                 return {"type": "http.request", "body": out_body, "more_body": False}
             return {"type": "http.disconnect"}
 
+        prov = PROVENANCE_CHAT_TEMPLATE if path.endswith("/chat/completions") else PROVENANCE_UNKNOWN
         tok = _CURRENT_REQ_GATE.set(gate)
+        tok_prov = _CURRENT_REQ_PROVENANCE.set(prov)
         try:
             return await self.app(scope, _replay_receive, send)
         finally:
+            _CURRENT_REQ_PROVENANCE.reset(tok_prov)
             _CURRENT_REQ_GATE.reset(tok)
 
 
@@ -649,12 +694,19 @@ def _patch_gpu_model_runner() -> bool:
             sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
             if sc is not None:
                 def_gate = env_default_gate()
+                explicit_env_k = parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
+                fallback_tk = int(explicit_env_k) if explicit_env_k is not None else 0
                 for req_data in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
                     rid = getattr(req_data, "req_id", None)
                     if rid is not None:
                         _STATE["req_gate_by_id"][rid] = _parse_gate_from_request_data(req_data, def_gate)
+                        frozen_k = parse_cache_salt_tail_tokens(getattr(req_data, "cache_salt", None))
+                        _STATE["req_tail_k_by_id"][rid] = (
+                            int(frozen_k) if frozen_k is not None else fallback_tk
+                        )
                 for rid in getattr(scheduler_output, "finished_req_ids", []) or []:
                     _STATE["req_gate_by_id"].pop(rid, None)
+                    _STATE["req_tail_k_by_id"].pop(rid, None)
                     if sc.bop is not None:
                         sc.bop.finish_request(str(rid))
 
@@ -670,6 +722,9 @@ def _patch_gpu_model_runner() -> bool:
                             idx_map = getattr(ib, "req_id_to_index", {})
                             p_list = [int(n_prompt_arr[idx_map[r]]) for r in active_ids]
                             c_list = [int(n_comp_arr[idx_map[r]]) for r in active_ids]
+                            tk_list = [
+                                int(_STATE["req_tail_k_by_id"].get(r, fallback_tk)) for r in active_ids
+                            ]
                             tok_gates = build_vllm_token_gates(
                                 active_ids,
                                 num_sched_map,
@@ -677,6 +732,7 @@ def _patch_gpu_model_runner() -> bool:
                                 c_list,
                                 req_gates=_STATE["req_gate_by_id"],
                                 default_gate=def_gate,
+                                prefill_tail_tokens=tk_list,
                             )
                             total_tok = int(getattr(scheduler_output, "total_num_scheduled_tokens", len(tok_gates)))
                             pad_to = max(total_tok, len(tok_gates))
@@ -714,8 +770,8 @@ def _patch_gpu_model_runner() -> bool:
 
 
 def _patch_prefix_cache_salt() -> bool:
-    """Stamp content-hashed `cache_salt` for per-request KV isolation when BERYL_PER_REQUEST=1."""
-    if _STATE["patched_processor"] or not env_per_request():
+    """Stamp content-hashed `cache_salt` for per-request and prompt-tail KV isolation."""
+    if _STATE["patched_processor"] or not (env_per_request() or bool(current_residual_digest())):
         return False
     try:
         from vllm.v1.engine.input_processor import InputProcessor
@@ -729,18 +785,43 @@ def _patch_prefix_cache_salt() -> bool:
     def _wrapped_process_inputs(self, request_id, prompt, params, *args, **kwargs):
         extra = getattr(params, "extra_args", None)
         ctx_gate = _CURRENT_REQ_GATE.get()
+        prov = _CURRENT_REQ_PROVENANCE.get()
         gate = env_default_gate() if ctx_gate is None else ctx_gate
         if isinstance(extra, dict) and "beryl_gate" in extra:
             gate = 1 if int(extra["beryl_gate"]) != 0 else 0
         digest = current_residual_digest()
-        if isinstance(prompt, dict):
-            prompt = dict(prompt)
-            prompt["cache_salt"] = compose_cache_salt(
+        existing_salt = (
+            prompt.get("cache_salt")
+            if isinstance(prompt, dict) and isinstance(prompt.get("cache_salt"), str)
+            else None
+        )
+        res = orig_process(self, request_id, prompt, params, *args, **kwargs)
+        p_ids = getattr(res, "prompt_token_ids", None)
+        if p_ids is None and isinstance(prompt, dict):
+            p_ids = prompt.get("prompt_token_ids")
+        tok_obj = getattr(self, "tokenizer", None)
+        if hasattr(tok_obj, "get_lora_tokenizer") and not hasattr(tok_obj, "apply_chat_template"):
+            try:
+                tok_obj = tok_obj.get_lora_tokenizer(None)
+            except Exception:
+                pass
+        if int(gate) == 0 or not digest:
+            salt = compose_cache_salt(gate, digest=None, existing_salt=existing_salt)
+        else:
+            tail_k = resolve_prefill_tail_tokens(
+                tok_obj, prompt_token_ids=p_ids, provenance=prov
+            )
+            p_hash = compute_prompt_identity_hash(p_ids) if (tail_k > 0 and p_ids is not None) else None
+            salt = compose_cache_salt(
                 gate,
                 digest=digest,
-                existing_salt=prompt.get("cache_salt") if isinstance(prompt.get("cache_salt"), str) else None,
+                existing_salt=existing_salt,
+                prefill_tail_tokens=tail_k,
+                prompt_hash=p_hash,
             )
-        return orig_process(self, request_id, prompt, params, *args, **kwargs)
+        if hasattr(res, "cache_salt"):
+            res.cache_salt = salt
+        return res
 
     InputProcessor.process_inputs = _wrapped_process_inputs
     _STATE["patched_processor"] = True
@@ -777,6 +858,7 @@ def register() -> None:
         return
     if not env_bga_path():
         return
+    parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
     _STATE["registered"] = True
     _ensure_custom_op_registered()
     _patch_gpu_model_runner()

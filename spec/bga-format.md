@@ -114,7 +114,11 @@ Every token $t$ in a batch carries a `uint8` gate mask `token_gate[t]` (default 
 | `2` | `LINEAR_THINK_ONLY` | Linear projection removal | Requires `GATE_ENABLE \| GATE_IN_THINK` |
 | `3` | `SPHERICAL_THINK_ONLY` | Norm-preserving spherical geodesic rotation | Requires `GATE_ENABLE \| GATE_IN_THINK` |
 
-When `BGA_FLAG_HAS_EXT` supplies explicit `axis_stage_mask[a]`, backends check stage bits against `axis_stage_mask[a]` in addition to `GATE_ENABLE`.
+When `BGA_FLAG_HAS_EXT` supplies explicit `axis_stage_mask[a]`, backends check stage bits against `axis_stage_mask[a]` in addition to `GATE_ENABLE`:
+
+- **Semantic Template Boundary Window (`BERYL_PREFILL_TAIL_TOKENS`)**: Under `StageMask.DECODE` (`THINK | ANSWER`), prompt body tokens (`pos < n_prompt - K`) receive `GATE_IN_PREFILL`, trailing semantic boundary tokens (`n_prompt - K <= pos < n_prompt`) receive `GATE_IN_ANSWER`, and any already-generated positions (`pos >= n_prompt`, e.g., KV-preemption recomputation) unconditionally receive `GATE_IN_ANSWER`.
+  - **Provenance & `K = 0` unconfirmed fallback**: Under `BERYL_PREFILL_TAIL_TOKENS=auto` (default), `K` is resolved **once** after tokenization and returns `len(sfx)` ONLY when the request has confirmed chat-template provenance (e.g., `/v1/chat/completions`) AND `prompt_token_ids` matches a detected template suffix `sfx` (e.g., `K = 9` no-think / `K = 7` think on Qwen3/3.8). For raw completions (`/v1/completions`), unknown provenance, unmatched templates, or backends without full-prompt offset metadata (such as tensor-only MLX forward hooks unless explicitly provided via `set_request_prefill_tail_tokens` or integer `BERYL_PREFILL_TAIL_TOKENS`), `auto` resolves to `K = 0` so unconfirmed prompt tokens are never treated as generation-stage boundary tokens.
+  - **Prefix-cache isolation invariant (`:tk<K>:ph<hash>`)**: Whenever residual steering is active (`gate == 1`, `digest` present) and `K > 0`, the stage mask of positions `[n_prompt - K .. n_prompt - 1]` depends on where the original prompt ends. Backends freeze `K` once per request and embed both `:tk<K>` and `:ph<sha256(prompt_token_ids)[:12]>` into the request's `cache_salt` so `P` and `P + suffix` never cross-contaminate KV/SSM cache entries across mutated tail positions. Probe-only `.bga` containers (`digest` absent) omit `:tk` and `:ph` and retain full cross-prompt prefix-cache sharing.
 
 ---
 

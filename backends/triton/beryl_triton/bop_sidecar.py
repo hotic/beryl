@@ -88,6 +88,13 @@ class OverthinkRuntimeSidecar:
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
 
+    def validate_capacity(self, n_rows: int) -> None:
+        """Fail closed if a batch exceeds the fixed-address GPU probe buffer capacity."""
+        if int(n_rows) > self.max_tokens:
+            raise RuntimeError(
+                f"Beryl BOP1 batch rows ({n_rows}) exceed fixed probe capacity max_tokens={self.max_tokens}"
+            )
+
     @torch.no_grad()
     def observe_site(self, y: torch.Tensor, site: int) -> None:
         """Read-only probe evaluation at `site`; guarantees `y` is 0-ULP untouched."""
@@ -100,7 +107,8 @@ class OverthinkRuntimeSidecar:
         rows = int(y2d.shape[0])
         if rows <= 0:
             return
-        take = min(rows, self.max_tokens)
+        self.validate_capacity(rows)
+        take = rows
         vec, mu, inv_sd = entry
         if vec.device != y2d.device:
             vec = vec.to(y2d.device)

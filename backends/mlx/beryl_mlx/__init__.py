@@ -21,8 +21,10 @@ from .sidecar import (
     get_request_gate,
     reset_request_gate,
     reset_request_in_think,
+    reset_request_prefill_tail_tokens,
     set_request_gate,
     set_request_in_think,
+    set_request_prefill_tail_tokens,
 )
 
 __all__ = [
@@ -43,7 +45,9 @@ __all__ = [
     "parse_bga_map",
     "reset_request_gate",
     "reset_request_in_think",
+    "reset_request_prefill_tail_tokens",
     "resolve_sidecar_for_model",
     "set_request_gate",
     "set_request_in_think",
+    "set_request_prefill_tail_tokens",
 ]

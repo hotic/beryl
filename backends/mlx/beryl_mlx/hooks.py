@@ -330,16 +330,26 @@ def resolve_sidecar_for_model(
     return None
 
 
-def auto_attach_loaded_model(model: Any, model_name: Optional[str] = None) -> Optional[MLXBgaSidecar]:
+def auto_attach_loaded_model(
+    model: Any,
+    model_name: Optional[str] = None,
+    *,
+    tokenizer: Any = None,
+) -> Optional[MLXBgaSidecar]:
     """Resolve sidecar from environment and attach to `model` if geometry matches."""
     if getattr(model, "_beryl_sidecar", None) is not None:
-        return getattr(model, "_beryl_sidecar")
+        sc = getattr(model, "_beryl_sidecar")
+        if tokenizer is not None and hasattr(sc, "set_tokenizer"):
+            sc.set_tokenizer(tokenizer)
+        return sc
     path = resolve_sidecar_for_model(model, model_name=model_name)
     if path is None:
         return None
     per_req = env_bool("BERYL_PER_REQUEST", False)
     default_on = env_bool("BERYL_DEFAULT_GATE", not per_req)
     sidecar = MLXBgaSidecar.from_file(path, default_enabled=default_on, per_request=per_req)
+    if tokenizer is not None:
+        sidecar.set_tokenizer(tokenizer)
     attach_mlx_model(model, sidecar, model_name=model_name, strict_shape=False)
     return sidecar
 
@@ -364,9 +374,14 @@ def _wrap_loader_fn(fn: Callable) -> Callable:
         res = fn(*args, **kwargs)
         model_ref = args[0] if args else kwargs.get("path_or_hf_repo") or kwargs.get("model_path")
         model = res[0] if isinstance(res, tuple) and len(res) > 0 else res
+        tok = res[1] if isinstance(res, tuple) and len(res) > 1 else None
         if model is not None:
             try:
-                auto_attach_loaded_model(model, model_name=str(model_ref) if model_ref else None)
+                auto_attach_loaded_model(
+                    model,
+                    model_name=str(model_ref) if model_ref else None,
+                    tokenizer=tok,
+                )
             except Exception as exc:
                 logger.warning("beryl-mlx: failed to auto-attach on loader %s: %s", fn.__name__, exc)
         return res

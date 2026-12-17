@@ -213,8 +213,19 @@ class TestSglangHookContract(unittest.TestCase):
         b_ext = types.SimpleNamespace(reqs=reqs, forward_mode=FakeMode("EXTEND"), extend_lens=[2, 3, 1, 2])
         rg, tg = self.hook_mod.build_token_gates_for_batch(b_ext)
         self.assertEqual(rg, [0, 1, 0, 1])
-        # Req 1 (final chunk, len=3): [PREFILL, PREFILL, ANSWER]; Req 3 (middle chunk, len=2): [PREFILL, PREFILL].
-        self.assertEqual(tg, [0, 0, g_pre, g_pre, g_dec, 0, g_pre, g_pre])
+        # Unconfirmed provenance without frozen :tk<K> defaults to K=0 (zero prompt tokens marked IN_ANSWER).
+        self.assertEqual(tg, [0, 0, g_pre, g_pre, g_pre, 0, g_pre, g_pre])
+
+        # With frozen :tk1 in cache_salt, Req 1's final prompt token becomes IN_ANSWER while middle chunk stays IN_PREFILL.
+        reqs_tk1 = [
+            reqs[0],
+            types.SimpleNamespace(cache_salt="__beryl_gate:1:deadbeef0123:tk1:ph0123456789ab__"),
+            reqs[2],
+            types.SimpleNamespace(cache_salt="__beryl_gate:1:deadbeef0123:tk1:ph0123456789ab__", is_chunked=1),
+        ]
+        b_ext_tk1 = types.SimpleNamespace(reqs=reqs_tk1, forward_mode=FakeMode("EXTEND"), extend_lens=[2, 3, 1, 2])
+        _, tg_tk1 = self.hook_mod.build_token_gates_for_batch(b_ext_tk1)
+        self.assertEqual(tg_tk1, [0, 0, g_pre, g_pre, g_dec, 0, g_pre, g_pre])
 
         b_dec = types.SimpleNamespace(reqs=reqs[:2], forward_mode=FakeMode("DECODE"))
         rg_d, tg_d = self.hook_mod.build_token_gates_for_batch(b_dec)
