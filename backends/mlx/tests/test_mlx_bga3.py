@@ -4,16 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+import types
 import unittest
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 
-from beryl.format import (
+_MLX_DIR = Path(__file__).resolve().parents[1]
+_REPO_ROOT = _MLX_DIR.parents[1]
+for _p in (str(_MLX_DIR), str(_REPO_ROOT / "python")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+try:
+    import mlx.core as mx
+    import mlx.nn as nn
+except ImportError:
+    mx = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+
+from beryl.format import (  # noqa: E402
     AggGateSpec,
     AxisMode,
     BGA_FLAG_GATE_RELU,
@@ -24,20 +38,23 @@ from beryl.format import (
     TokenGate,
     save_bga,
 )
-from beryl.ops import apply_bga_site
-from beryl_mlx import (
-    BerylOMLXMiddleware,
-    MLXBgaSidecar,
-    attach_mlx_model,
-    detach_mlx_model,
-    parse_bga_map,
-    reset_request_gate,
-    reset_request_in_think,
-    resolve_sidecar_for_model,
-    set_request_gate,
-    set_request_in_think,
-)
-from beryl_mlx.omlx_integration import _wrap_compute_block_hash
+from beryl.ops import apply_bga_site  # noqa: E402
+
+if mx is not None:
+    from beryl_mlx import (
+        BerylOMLXMiddleware,
+        MLXBgaSidecar,
+        attach_mlx_model,
+        detach_mlx_model,
+        parse_bga_map,
+        reset_request_gate,
+        reset_request_in_think,
+        resolve_sidecar_for_model,
+        set_request_gate,
+        set_request_in_think,
+    )
+    from beryl_mlx.hooks import get_sidecar_for_cache, patch_mlx_lm_generate, wrap_mlx_lm_api_handler
+    from beryl_mlx.omlx_integration import _patch_omlx_scheduler, _wrap_compute_block_hash
 
 
 def _make_bgx3_sidecar(n_layers: int = 2, hidden: int = 64) -> BGASidecar:
@@ -85,7 +102,10 @@ def _make_bgx3_sidecar(n_layers: int = 2, hidden: int = 64) -> BGASidecar:
     )
 
 
-class _DummyAttn(nn.Module):
+_BaseModule = nn.Module if nn is not None else object
+
+
+class _DummyAttn(_BaseModule):  # type: ignore[misc,valid-type]
     def __init__(self, hidden: int):
         super().__init__()
         self.o_proj = nn.Linear(hidden, hidden, bias=False)
@@ -94,7 +114,7 @@ class _DummyAttn(nn.Module):
         return self.o_proj(x)
 
 
-class _DummyMLP(nn.Module):
+class _DummyMLP(_BaseModule):  # type: ignore[misc,valid-type]
     def __init__(self, hidden: int):
         super().__init__()
         self.down_proj = nn.Linear(hidden, hidden, bias=False)
@@ -103,7 +123,7 @@ class _DummyMLP(nn.Module):
         return self.down_proj(x)
 
 
-class _DummyBlock(nn.Module):
+class _DummyBlock(_BaseModule):  # type: ignore[misc,valid-type]
     def __init__(self, hidden: int):
         super().__init__()
         self.self_attn = _DummyAttn(hidden)
@@ -114,13 +134,13 @@ class _DummyBlock(nn.Module):
         return h + self.mlp(h)
 
 
-class _DummyInner(nn.Module):
+class _DummyInner(_BaseModule):  # type: ignore[misc,valid-type]
     def __init__(self, n_layers: int, hidden: int):
         super().__init__()
         self.layers = [_DummyBlock(hidden) for _ in range(n_layers)]
 
 
-class _DummyModel(nn.Module):
+class _DummyModel(_BaseModule):  # type: ignore[misc,valid-type]
     def __init__(self, n_layers: int, hidden: int):
         super().__init__()
         self.args = type("Args", (), {"hidden_size": hidden, "num_hidden_layers": n_layers})()
@@ -132,6 +152,7 @@ class _DummyModel(nn.Module):
         return x
 
 
+@unittest.skipIf(mx is None, "MLX is not installed")
 class TestMLXBga3(unittest.TestCase):
     def test_metal_and_pure_parity_against_golden_oracle_f32(self) -> None:
         sc = _make_bgx3_sidecar(n_layers=2, hidden=64)
@@ -562,6 +583,291 @@ class TestMLXBga3(unittest.TestCase):
             self.assertEqual(tg_k9.tolist(), ([pre] * 11) + ([ans] * 9))
         finally:
             reset_request_prefill_tail_tokens(tok)
+
+    def test_multiaxis_same_site_bf16_continuous_fp32_zero_midloop_quantization(self) -> None:
+        hidden = 256
+        n_layers, n_axes = 1, 2
+        rng = np.random.default_rng(20261218)
+        v0 = rng.standard_normal(hidden).astype(np.float64)
+        v0 /= np.linalg.norm(v0)
+        v1 = rng.standard_normal(hidden).astype(np.float64)
+        v1 -= np.dot(v1, v0) * v0
+        v1 /= np.linalg.norm(v1)
+
+        p4 = np.zeros((2, n_axes, 4), dtype=np.float32)
+        dv = np.zeros((2, n_axes, hidden), dtype=np.float32)
+        dt = np.zeros((2, n_axes, hidden), dtype=np.float32)
+        dv[0, 0] = dt[0, 0] = v0.astype(np.float32)
+        dv[0, 1] = dt[0, 1] = v1.astype(np.float32)
+        p4[0, 0] = [0.65, 0.0, 0.0, -1.0]
+        p4[0, 1] = [0.40, 0.0, 0.0, -1.0]
+        sc = BGASidecar(
+            version=3,
+            n_layers=n_layers,
+            n_embd=hidden,
+            params4=p4,
+            dir_v=dv,
+            det_v=dt,
+            flags=BGA_FLAG_HAS_DET | BGA_FLAG_GATE_RELU | BGA_FLAG_HAS_EXT,
+            axis_modes=[AxisMode.LINEAR, AxisMode.SPHERICAL],
+        )
+
+        x_bf16 = mx.array(rng.standard_normal((2, hidden)).astype(np.float32) + 1.5 * dv[0, 0] + 1.5 * dv[0, 1], dtype=mx.bfloat16)
+        x_f32_from_bf16 = x_bf16.astype(mx.float32)
+        mx.eval(x_bf16, x_f32_from_bf16)
+        ref_f32, _ = apply_bga_site(np.array(x_f32_from_bf16), sc, site=0)
+        ref_bf16 = mx.array(ref_f32, dtype=mx.bfloat16)
+        mx.eval(ref_bf16)
+
+        for force_pure in (False, True):
+            msc = MLXBgaSidecar(sc, force_pure=force_pure)
+            out_bf16 = msc.apply(x_bf16, 0)
+            mx.eval(out_bf16)
+            diff_ulp = np.abs(
+                np.array(out_bf16.view(mx.uint16), dtype=np.int32)
+                - np.array(ref_bf16.view(mx.uint16), dtype=np.int32)
+            )
+            self.assertLessEqual(int(diff_ulp.max()), 1)
+
+    def test_omlx_scheduler_chunked_prefill_isolation_and_multimodel_cache_lookup(self) -> None:
+        from beryl_mlx.sidecar import _BATCH_ROW_GATES
+
+        sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
+        mlx_sc = MLXBgaSidecar(sc, per_request=True, default_enabled=False)
+        model = _DummyModel(n_layers=2, hidden=32)
+        attach_mlx_model(model, mlx_sc, model_name="omlx-attached")
+        try:
+            # Unmatched named stock model in multi-model oMLX MUST NOT receive _LAST_SIDECAR!
+            self.assertIs(get_sidecar_for_cache("omlx-attached"), mlx_sc)
+            self.assertIsNone(get_sidecar_for_cache("omlx-unattached-stock"))
+
+            observed: dict[str, object] = {}
+
+            class FakeScheduler:
+                def __init__(self) -> None:
+                    self.model = model
+                    self._prefill_states = {
+                        "p0": types.SimpleNamespace(request=types.SimpleNamespace(_beryl_gate=0))
+                    }
+                    self.running = [
+                        types.SimpleNamespace(_beryl_gate=1),
+                        types.SimpleNamespace(_beryl_gate=1),
+                    ]
+
+                def step(self):
+                    observed["eff_gate"] = mlx_sc.effective_gate()
+                    observed["row_gates"] = _BATCH_ROW_GATES.get()
+                    return "ok"
+
+            fake_mod = types.SimpleNamespace(Scheduler=FakeScheduler)
+            _patch_omlx_scheduler(fake_mod)
+            sched = FakeScheduler()
+            self.assertEqual(sched.step(), "ok")
+            # Chunked prefill runs alone (bsz=1, gate=0); running decode gate=1 MUST NOT leak in!
+            self.assertEqual(observed["eff_gate"], 0)
+            self.assertIsNone(observed["row_gates"])
+        finally:
+            detach_mlx_model(model)
+
+    def test_mlx_lm_api_handler_body_gate_and_generate_step_bop_hook(self) -> None:
+        from beryl_mlx import get_request_gate, sidecar as sc_mod
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+
+        # 1. APIHandler.do_POST unified Header-OR-Body + HTTP 400 conflict.
+        captured_post: dict[str, object] = {}
+
+        class FakeHandler:
+            def __init__(self, headers: dict[str, str], body: bytes) -> None:
+                self.headers = headers
+                self.rfile = io.BytesIO(body)
+                self.wfile = io.BytesIO()
+                self.status = 200
+
+            def send_response(self, code: int) -> None:
+                self.status = code
+
+            def send_header(self, _k: str, _v: str) -> None:
+                pass
+
+            def end_headers(self) -> None:
+                pass
+
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                captured_post["gate"] = get_request_gate()
+                captured_post["body"] = json.loads(self.rfile.read(n).decode("utf-8"))
+                return "handled"
+
+        self.assertTrue(wrap_mlx_lm_api_handler(FakeHandler))
+        raw_ok = json.dumps({"model": "qwen", "beryl_gate": 1}).encode("utf-8")
+        h_ok = FakeHandler({"Content-Length": str(len(raw_ok))}, raw_ok)
+        self.assertEqual(h_ok.do_POST(), "handled")
+        self.assertEqual(captured_post["gate"], 1)
+        self.assertNotIn("beryl_gate", captured_post["body"])  # type: ignore[arg-type]
+
+        raw_bad = json.dumps({"model": "qwen", "beryl_gate": 1}).encode("utf-8")
+        h_bad = FakeHandler({"Content-Length": str(len(raw_bad)), "X-Beryl-Gate": "0"}, raw_bad)
+        self.assertIsNone(h_bad.do_POST())
+        self.assertEqual(h_bad.status, 400)
+
+        # 2. generate_step `<think>` stage tracking + BOP1 logits_processors injection.
+        vecs = np.zeros((1, 32), dtype=np.float32)
+        vecs[0, 0] = 1.0
+        bop = OverthinkProbe(
+            n_layers=2,
+            n_embd=32,
+            specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+            vecs=vecs,
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                bias_init=3.5, bias_step=0.5, max_bias=6.0, decay_rate=1.0,
+            ),
+        )
+        mlx_bop = MLXBgaSidecar(None, bop=bop)
+
+        class FakeTok:
+            unk_token_id = 0
+            def convert_tokens_to_ids(self, t: str) -> int:
+                return {"<think>": 90, "</think>": 91}.get(t, 0)
+
+        mlx_bop.set_tokenizer(FakeTok())
+        model = _DummyModel(n_layers=2, hidden=32)
+        eye = mx.eye(32, dtype=mx.float32)
+        for blk in model.model.layers:
+            blk.self_attn.o_proj.weight = eye
+            blk.mlp.down_proj.weight = eye
+        attach_mlx_model(model, mlx_bop)
+        try:
+            in_think_trace: list[bool] = []
+            nudged_vals: list[float] = []
+
+            def fake_generate_step(prompt, m, **kwargs):
+                procs = kwargs.get("logits_processors") or []
+                seq = list(prompt)
+                for out_tok in (90, 5, 91, 6):
+                    in_think_trace.append(sc_mod._REQUEST_IN_THINK.get())
+                    x = mx.zeros((1, 1, 32), dtype=mx.float32)
+                    x = mx.concatenate([mx.array([[[2.5]]]), x[:, :, 1:]], axis=-1)
+                    _ = m(x)
+                    logits = mx.zeros((1, 100), dtype=mx.float32)
+                    for p in procs:
+                        logits = p(seq, logits)
+                    mx.eval(logits)
+                    nudged_vals.append(float(logits[0, 91].item()))
+                    seq.append(out_tok)
+                    yield out_tok, logits
+
+            gen_mod = types.SimpleNamespace(__name__="fake_mlx_gen", generate_step=fake_generate_step)
+            patch_mlx_lm_generate(gen_mod)
+            toks = [t for t, _ in gen_mod.generate_step([1, 2], model)]
+            self.assertEqual(toks, [90, 5, 91, 6])
+            # Step 0 (before 90): False; Step 1 (after 90): True; Step 2 (still in <think>): True; Step 3 (after 91): False!
+            self.assertEqual(in_think_trace, [False, True, True, False])
+            self.assertEqual(nudged_vals[0], 0.0)
+            self.assertAlmostEqual(nudged_vals[1], 3.5, places=5)
+            self.assertEqual(nudged_vals[3], 0.0)
+        finally:
+            detach_mlx_model(model)
+
+    def test_omlx_mixed_prefill_and_decode_single_step_plus_cache_think_tracking(self) -> None:
+        from beryl_mlx import sidecar as sc_mod
+
+        sc = _make_bgx3_sidecar(n_layers=2, hidden=32)
+        mlx_sc = MLXBgaSidecar(sc, per_request=True, default_enabled=False)
+
+        class FakeTok:
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, t: str) -> int:
+                return {"<think>": 90, "</think>": 91}.get(t, 0)
+
+        mlx_sc.set_tokenizer(FakeTok())
+
+        class _TokModel(_BaseModule):  # type: ignore[misc,valid-type]
+            def __init__(self) -> None:
+                super().__init__()
+                self.args = type("Args", (), {"hidden_size": 32, "num_hidden_layers": 2})()
+                self.model = _DummyInner(2, 32)
+                self.trace: list[tuple[int, object, bool, object]] = []
+
+            def __call__(self, inputs, cache=None):
+                self.trace.append(
+                    (
+                        mlx_sc.effective_gate(),
+                        sc_mod._BATCH_ROW_GATES.get(),
+                        bool(sc_mod._REQUEST_IN_THINK.get()),
+                        sc_mod._BATCH_ROW_IN_THINK.get(),
+                    )
+                )
+                bsz, seqlen = int(inputs.shape[0]), int(inputs.shape[1])
+                x = mx.zeros((bsz, seqlen, 32), dtype=mx.float32)
+                for layer in self.model.layers:
+                    x = layer(x)
+                if cache is not None and len(cache) > 0 and hasattr(cache[0], "offset"):
+                    cache[0].offset += seqlen
+                return x
+
+        tok_model = _TokModel()
+        eye = mx.eye(32, dtype=mx.float32)
+        for blk in tok_model.model.layers:
+            blk.self_attn.o_proj.weight = eye
+            blk.mlp.down_proj.weight = eye
+        attach_mlx_model(tok_model, mlx_sc, model_name="omlx-mixed-step")
+        try:
+            # 1. Single oMLX Scheduler.step() running BOTH chunked prefill (B=1, T=4, gate=1)
+            # AND batch_generator decode (B=2, T=1, gates=(0, 1), in_think=(False, True))!
+            class FakeBatchGen:
+                def __init__(self, m: object) -> None:
+                    self._m = m
+
+                def next(self):
+                    return self._m(mx.array([[5], [6]], dtype=mx.int32))
+
+            class MixedStepScheduler:
+                def __init__(self) -> None:
+                    self.model = tok_model
+                    self.batch_generator = FakeBatchGen(tok_model)
+                    self._prefill_states = {
+                        "pre0": types.SimpleNamespace(
+                            request=types.SimpleNamespace(_beryl_gate=1, prompt_token_ids=[1, 2, 3, 4])
+                        )
+                    }
+                    self.running = [
+                        types.SimpleNamespace(_beryl_gate=0, prompt_token_ids=[1], output_token_ids=[7]),
+                        types.SimpleNamespace(_beryl_gate=1, prompt_token_ids=[1, 90], output_token_ids=[8]),
+                    ]
+
+                def step(self):
+                    _ = self.model(mx.array([[1, 2, 3, 4]], dtype=mx.int32))
+                    _ = self.batch_generator.next()
+                    return "done"
+
+            mod = types.SimpleNamespace(Scheduler=MixedStepScheduler)
+            _patch_omlx_scheduler(mod)
+            sched = MixedStepScheduler()
+            self.assertEqual(sched.step(), "done")
+            self.assertEqual(len(tok_model.trace), 2)
+            # Forward 0 (prefill): eff_gate=1, row_gates=None, in_think=False
+            self.assertEqual(tok_model.trace[0], (1, None, False, None))
+            # Forward 1 (decode): eff_gate=1, row_gates=(0, 1), row_in_think=(False, True)!
+            self.assertEqual(tok_model.trace[1], (1, (0, 1), True, (False, True)))
+
+            # 2. Direct model(inputs, cache=...) causal `<think>` tracking (zero lookahead lag + PromptCache reuse)!
+            tok_model.trace.clear()
+            fake_cache = [types.SimpleNamespace(offset=0), types.SimpleNamespace(offset=0)]
+            tg = set_request_gate(1)
+            try:
+                # Prefill prompt ending with `<think>` (token 90) -> warms cache at offset=3 in THINK state!
+                _ = tok_model(mx.array([[10, 20, 90]], dtype=mx.int32), cache=fake_cache)
+                # Next suffix call reusing `fake_cache` (`offset == 3`) without `90` in `inputs` MUST stay in THINK!
+                _ = tok_model(mx.array([[42]], dtype=mx.int32), cache=fake_cache)
+                # Lookahead step feeding `</think>` (token 91) MUST immediately exit THINK on that exact forward!
+                _ = tok_model(mx.array([[91]], dtype=mx.int32), cache=fake_cache)
+            finally:
+                reset_request_gate(tg)
+            self.assertEqual([t[2] for t in tok_model.trace], [True, True, False])
+        finally:
+            detach_mlx_model(tok_model)
 
 
 if __name__ == "__main__":

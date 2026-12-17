@@ -38,6 +38,26 @@ inline float beryl_reduce_sum(float v, threadgroup float *scratch, uint lane, ui
   return total;
 }
 
+inline void beryl_reduce_sum2(float v0, float v1, threadgroup float *scratch, uint lane, uint sg,
+                              thread float &out0, thread float &out1) {
+  const float s0 = simd_sum(v0);
+  const float s1 = simd_sum(v1);
+  if (lane == 0u) {
+    scratch[sg] = s0;
+    scratch[kBgaSimdgroups + sg] = s1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float t0 = 0.0f;
+  float t1 = 0.0f;
+  for (uint g = 0u; g < kBgaSimdgroups; ++g) {
+    t0 += scratch[g];
+    t1 += scratch[kBgaSimdgroups + g];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  out0 = t0;
+  out1 = t1;
+}
+
 inline bool beryl_spherical_coeffs(float tot_r, float tot_y2, float raw_theta,
                                    thread float &out_alpha, thread float &out_gamma) {
   if (!(fabs(raw_theta) > 1e-8f) || !(tot_y2 > 1e-24f)) return false;
@@ -111,11 +131,13 @@ _KERNEL_SOURCE = r"""
   const ulong row_off = ulong(row) * ulong(hidden);
   const ulong agg_row_off = ulong(row) * ulong(n_axes);
 
-  // Preserve incoming aggregator state by default.
-  if (tid < n_axes) {
-    agg_out[agg_row_off + tid] = agg_in[agg_row_off + tid];
+  // Preserve incoming aggregator state when BGX3 consensus is active.
+  if (use_agg) {
+    if (tid < n_axes) {
+      agg_out[agg_row_off + tid] = agg_in[agg_row_off + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
   }
-  threadgroup_barrier(mem_flags::mem_device);
 
   const uint tg = uint(token_gate[row]);
   if ((tg & kGateEnable) == 0u) {
@@ -125,13 +147,16 @@ _KERNEL_SOURCE = r"""
     return;
   }
 
-  threadgroup float scratch[kBgaSimdgroups];
+  threadgroup float scratch[2u * kBgaSimdgroups];
+  threadgroup float app_alpha[8];
+  threadgroup float app_beta[8];
+  threadgroup uint app_idx[8];
   threadgroup uint tg_fire;
 
   const bool has_det = (flags & kFlagHasDet) != 0u;
   const bool gate_relu = (flags & kFlagGateRelu) != 0u;
 
-  bool wrote_out = false;
+  uint n_applied = 0u;
 
   for (uint a = 0u; a < n_axes; ++a) {
     const uint mode = (axis_modes >> (2u * a)) & 3u;
@@ -153,7 +178,13 @@ _KERNEL_SOURCE = r"""
       const ulong d_off = ulong(a) * ulong(hidden);
       float dot_d = 0.0f;
       for (uint c = tid; c < hidden; c += kBgaThreads) {
-        const float val = wrote_out ? float(out[row_off + c]) : float(x[row_off + c]);
+        float val = float(x[row_off + c]);
+        for (uint k = 0u; k < n_applied; ++k) {
+          const uint raw_k = app_idx[k];
+          const float rk = dir_v[ulong(raw_k & 0x7Fu) * ulong(hidden) + c];
+          val = ((raw_k & 0x80u) != 0u) ? fma(app_alpha[k], val, app_beta[k] * rk)
+                                        : fma(app_beta[k], rk, val);
+        }
         dot_d += val * det_v[d_off + c];
       }
       tot_d = beryl_reduce_sum(dot_d, scratch, lane, sg);
@@ -190,46 +221,68 @@ _KERNEL_SOURCE = r"""
     const ulong r_off = ulong(a) * ulong(hidden);
     float dot_r = 0.0f;
     float dot_y2 = 0.0f;
+    const bool is_sph = (mode & 1u) != 0u;
     for (uint c = tid; c < hidden; c += kBgaThreads) {
-      const float val = wrote_out ? float(out[row_off + c]) : float(x[row_off + c]);
+      float val = float(x[row_off + c]);
+      for (uint k = 0u; k < n_applied; ++k) {
+        const uint raw_k = app_idx[k];
+        const float rk = dir_v[ulong(raw_k & 0x7Fu) * ulong(hidden) + c];
+        val = ((raw_k & 0x80u) != 0u) ? fma(app_alpha[k], val, app_beta[k] * rk)
+                                      : fma(app_beta[k], rk, val);
+      }
       dot_r += val * dir_v[r_off + c];
-      if ((mode & 1u) != 0u) dot_y2 += val * val;
+      if (is_sph) dot_y2 += val * val;
     }
-    const float tot_r = beryl_reduce_sum(dot_r, scratch, lane, sg);
 
-    if ((mode & 1u) != 0u) {
-      const float tot_y2 = beryl_reduce_sum(dot_y2, scratch, lane, sg);
+    if (is_sph) {
+      float tot_r = 0.0f;
+      float tot_y2 = 0.0f;
+      beryl_reduce_sum2(dot_r, dot_y2, scratch, lane, sg, tot_r, tot_y2);
       const float sig = has_det ? tot_d : tot_r;
       const float excess = gate_relu ? max(sig - c_off, flr) : (sig - c_off);
       const float raw_theta = w * excess;
       float alpha = 1.0f;
       float gamma = 0.0f;
       if (beryl_spherical_coeffs(tot_r, tot_y2, raw_theta, alpha, gamma)) {
-        for (uint c = tid; c < hidden; c += kBgaThreads) {
-          const float val = wrote_out ? float(out[row_off + c]) : float(x[row_off + c]);
-          out[row_off + c] = T(fma(alpha, val, gamma * dir_v[r_off + c]));
+        if (tid == 0u) {
+          app_alpha[n_applied] = alpha;
+          app_beta[n_applied] = gamma;
+          app_idx[n_applied] = a | 0x80u;
         }
-        threadgroup_barrier(mem_flags::mem_device);
-        wrote_out = true;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++n_applied;
       }
     } else {
+      const float tot_r = beryl_reduce_sum(dot_r, scratch, lane, sg);
       const float excess = gate_relu ? max(tot_r - c_off, flr) : (tot_r - c_off);
       const float coeff = w * excess;
       if (coeff != 0.0f) {
-        for (uint c = tid; c < hidden; c += kBgaThreads) {
-          const float val = wrote_out ? float(out[row_off + c]) : float(x[row_off + c]);
-          out[row_off + c] = T(fma(-coeff, dir_v[r_off + c], val));
+        if (tid == 0u) {
+          app_alpha[n_applied] = 1.0f;
+          app_beta[n_applied] = -coeff;
+          app_idx[n_applied] = a;
         }
-        threadgroup_barrier(mem_flags::mem_device);
-        wrote_out = true;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ++n_applied;
       }
     }
   }
 
-  // Strict 0-ULP bitwise copy when no axis modified this token row.
-  if (!wrote_out) {
+  // Strict 0-ULP bitwise copy when no axis modified this token row; otherwise single final cast.
+  if (n_applied == 0u) {
     for (uint c = tid; c < hidden; c += kBgaThreads) {
       out[row_off + c] = x[row_off + c];
+    }
+  } else {
+    for (uint c = tid; c < hidden; c += kBgaThreads) {
+      float val = float(x[row_off + c]);
+      for (uint k = 0u; k < n_applied; ++k) {
+        const uint raw_k = app_idx[k];
+        const float rk = dir_v[ulong(raw_k & 0x7Fu) * ulong(hidden) + c];
+        val = ((raw_k & 0x80u) != 0u) ? fma(app_alpha[k], val, app_beta[k] * rk)
+                                      : fma(app_beta[k], rk, val);
+      }
+      out[row_off + c] = T(val);
     }
   }
 """
@@ -310,7 +363,8 @@ def apply_site_pure_mlx(
     in_prefill = (tg & 4) != 0
     in_answer = ((tg & 8) != 0) | (~in_prefill & ~in_think)
 
-    y = x_2d
+    y_f = x_2d.astype(mx.float32)
+    any_modified = mx.zeros((rows,), dtype=mx.bool_)
     agg_cols = [agg_in[:, a] for a in range(n_axes)]
 
     p4_list = params4_site.tolist()
@@ -340,7 +394,6 @@ def apply_site_pure_mlx(
         if w == 0.0 and not is_tap:
             continue
 
-        y_f = y.astype(mx.float32)
         tot_d = None
         if has_det or is_tap:
             tot_d = mx.sum(y_f * det_site[a][None, :], axis=-1)
@@ -396,15 +449,18 @@ def apply_site_pure_mlx(
             sn = mx.sin(theta)
             alpha = cs - (tot_r / safe_s) * sn
             gamma = (tot_y2 / safe_s) * sn
-            steered = (alpha[:, None] * y_f + gamma[:, None] * r_vec[None, :]).astype(orig_dtype)
-            y = mx.where(valid[:, None], steered, y)
+            steered_f = alpha[:, None] * y_f + gamma[:, None] * r_vec[None, :]
+            y_f = mx.where(valid[:, None], steered_f, y_f)
+            any_modified = any_modified | valid
         else:
             excess = mx.maximum(tot_r - c_off, flr) if gate_relu else (tot_r - c_off)
             coeff = w * excess
             valid = fire & (coeff != 0.0)
-            steered = (y_f - coeff[:, None] * r_vec[None, :]).astype(orig_dtype)
-            y = mx.where(valid[:, None], steered, y)
+            steered_f = y_f - coeff[:, None] * r_vec[None, :]
+            y_f = mx.where(valid[:, None], steered_f, y_f)
+            any_modified = any_modified | valid
 
+    y = mx.where(any_modified[:, None], y_f.astype(orig_dtype), x_2d)
     agg_out = mx.stack(agg_cols, axis=-1)
     return y, agg_out
 

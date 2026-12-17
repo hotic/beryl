@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
+import uuid
 import weakref
 
 import mlx.core as mx
 
 from beryl.bundle import probe_artifact_geometry
+from beryl.http_gate import GateProtocolError, resolve_http_gate
+from .bop_sidecar import infer_mlx_in_think
 from .sidecar import (
     MLXBgaSidecar,
     env_bool,
+    get_batch_row_in_think,
+    get_forward_context_resolver,
+    get_request_gate,
+    reset_batch_row_gates,
+    reset_batch_row_in_think,
     reset_request_gate,
+    reset_request_in_think,
+    set_batch_row_gates,
+    set_batch_row_in_think,
     set_request_gate,
+    set_request_in_think,
 )
 
 logger = logging.getLogger("beryl.mlx")
@@ -32,6 +45,11 @@ _SUBCLASS_CACHE: dict[tuple[type, str], type] = {}
 
 _ATTN_ATTRS = ("self_attn", "linear_attn", "attn", "attention", "mixer", "ssm")
 _FFN_ATTRS = ("mlp", "block_sparse_moe", "moe", "feed_forward", "ffn")
+_INT_DTYPES = frozenset(
+    {mx.int8, mx.uint8, mx.int16, mx.uint16, mx.int32, mx.uint32, mx.int64, mx.uint64}
+)
+# Bounded fallback map for slotted cache objects that forbid `setattr`.
+_SLOT_CACHE_HIST: dict[int, list[list[tuple[int, bool]]]] = {}
 
 
 def _infer_model_dims(model: Any) -> tuple[Optional[int], Optional[int]]:
@@ -150,6 +168,153 @@ def _site_call(self, *args, **kwargs):
     return out
 
 
+def _extract_row_offsets(cache0: Any, bsz: int) -> list[int]:
+    raw_off = getattr(cache0, "offset", 0)
+    if isinstance(raw_off, int):
+        return [max(0, raw_off)] * bsz
+    if hasattr(raw_off, "tolist"):
+        vals = raw_off.tolist()
+        if isinstance(vals, list):
+            if len(vals) == bsz:
+                return [max(0, int(v)) for v in vals]
+            if vals:
+                return [max(0, int(vals[0]))] * bsz
+        elif isinstance(vals, (int, float)):
+            return [max(0, int(vals))] * bsz
+    if isinstance(raw_off, (list, tuple)) and len(raw_off) == bsz:
+        return [max(0, int(v)) for v in raw_off]
+    return [0] * bsz
+
+
+def _get_cache_row_hists(cache0: Any, bsz: int) -> list[list[tuple[int, bool]]]:
+    hists = getattr(cache0, "_beryl_think_row_hists", None)
+    if hists is None:
+        hists = _SLOT_CACHE_HIST.get(id(cache0))
+    if not isinstance(hists, list) or len(hists) != bsz:
+        return [[] for _ in range(bsz)]
+    return [list(row_h) for row_h in hists]
+
+
+def _set_cache_row_hists(cache0: Any, hists: list[list[tuple[int, bool]]]) -> None:
+    try:
+        setattr(cache0, "_beryl_think_row_hists", hists)
+    except Exception:
+        if len(_SLOT_CACHE_HIST) >= 256 and id(cache0) not in _SLOT_CACHE_HIST:
+            _SLOT_CACHE_HIST.pop(next(iter(_SLOT_CACHE_HIST)), None)
+        _SLOT_CACHE_HIST[id(cache0)] = hists
+
+
+def _update_cache_and_resolve_in_think(
+    sidecar: MLXBgaSidecar,
+    inputs: mx.array,
+    cache: Any,
+) -> tuple[Optional[bool], Optional[tuple[bool, ...]], bool]:
+    """Resolve exact causal `<think>` flags at `model(inputs, cache=...)` entry (zero lookahead lag)."""
+    t_start, t_end = sidecar.think_token_ids
+    if t_end is None:
+        return None, None, False
+
+    raw_list = inputs.tolist()
+    if inputs.ndim == 1:
+        rows: list[list[int]] = [[int(v) for v in raw_list]]
+    else:
+        rows = [[int(v) for v in r] for r in raw_list]
+    bsz = len(rows)
+    if bsz == 0:
+        return None, None, False
+
+    cache0 = cache[0] if (isinstance(cache, (list, tuple)) and len(cache) > 0 and cache[0] is not None) else None
+    if cache0 is not None:
+        offsets = _extract_row_offsets(cache0, bsz)
+        hists = _get_cache_row_hists(cache0, bsz)
+        row_out: list[bool] = []
+        base0 = False
+        for bi in range(bsz):
+            off_b = offsets[bi]
+            # Truncate history strictly before `off_b` so `offset == 0` resets and `trim_prompt_cache` work!
+            hist_b = [(pos, st) for (pos, st) in hists[bi] if pos < off_b]
+            cur_th = hist_b[-1][1] if hist_b else False
+            if bi == 0:
+                base0 = cur_th
+            for j, tok in enumerate(rows[bi]):
+                if tok == t_end:
+                    cur_th = False
+                    hist_b.append((off_b + j, False))
+                elif t_start is not None and tok == t_start:
+                    cur_th = True
+                    hist_b.append((off_b + j, True))
+            hists[bi] = hist_b
+            row_out.append(cur_th)
+        _set_cache_row_hists(cache0, hists)
+        return (row_out[0] if bsz == 1 else any(row_out)), (None if bsz == 1 else tuple(row_out)), base0
+
+    prev_rows = get_batch_row_in_think()
+    prev_single = bool(sidecar and False)
+    from .sidecar import _REQUEST_IN_THINK
+
+    prev_single = bool(_REQUEST_IN_THINK.get())
+    row_out = []
+    for bi in range(bsz):
+        seq_b = rows[bi]
+        if prev_rows is not None and len(prev_rows) == bsz:
+            cur_th = bool(prev_rows[bi])
+        elif len(seq_b) == 1:
+            cur_th = prev_single
+        else:
+            cur_th = False
+        for tok in seq_b:
+            if tok == t_end:
+                cur_th = False
+            elif t_start is not None and tok == t_start:
+                cur_th = True
+        row_out.append(cur_th)
+    return (row_out[0] if bsz == 1 else any(row_out)), (None if bsz == 1 else tuple(row_out)), prev_single
+
+
+def _model_root_call(self, *args, **kwargs):
+    sidecar: Optional[MLXBgaSidecar] = getattr(self, "_beryl_sidecar", None)
+    inp = args[0] if args else kwargs.get("inputs")
+    resolver = get_forward_context_resolver()
+    if resolver is not None:
+        resolved = resolver(inp)
+        if resolved is not None:
+            req_g, row_gs, req_th, row_ths = resolved
+            tg = set_request_gate(req_g)
+            tbg = set_batch_row_gates(row_gs)
+            tth = set_request_in_think(req_th)
+            tbth = set_batch_row_in_think(row_ths)
+            try:
+                return super(type(self), self).__call__(*args, **kwargs)
+            finally:
+                reset_batch_row_in_think(tbth)
+                reset_request_in_think(tth)
+                reset_batch_row_gates(tbg)
+                reset_request_gate(tg)
+
+    if (
+        sidecar is not None
+        and sidecar.is_stage_sensitive
+        and isinstance(inp, mx.array)
+        and inp.dtype in _INT_DTYPES
+        and inp.ndim in (1, 2)
+    ):
+        cache = kwargs.get("cache")
+        if cache is None and len(args) >= 2 and isinstance(args[1], (list, tuple)):
+            cache = args[1]
+        req_th, row_ths, base_th0 = _update_cache_and_resolve_in_think(sidecar, inp, cache)
+        if req_th is not None:
+            setattr(self, "_beryl_cache_base_in_think", base_th0)
+            tth = set_request_in_think(req_th)
+            tbth = set_batch_row_in_think(row_ths)
+            try:
+                return super(type(self), self).__call__(*args, **kwargs)
+            finally:
+                reset_batch_row_in_think(tbth)
+                reset_request_in_think(tth)
+
+    return super(type(self), self).__call__(*args, **kwargs)
+
+
 def _layer0_call(self, *args, **kwargs):
     sidecar: Optional[MLXBgaSidecar] = getattr(self, "_beryl_l0_sidecar", None)
     if sidecar is not None:
@@ -196,6 +361,10 @@ def attach_mlx_model(
     do_hot_reload = env_bool("BERYL_BGA_HOT_RELOAD", False) if hot_reload is None else bool(hot_reload)
     hooked_mods: list[Any] = []
 
+    # Wrap root model `__call__` for per-forward oMLX context resolution and exact causal `<think>` tracking.
+    _wrap_instance_class(model, "model_root", _model_root_call)
+    hooked_mods.append(model)
+
     # Wrap layer 0 to reset cross-layer BGX3 consensus state at the start of every forward pass.
     l0 = layers[0]
     setattr(l0, "_beryl_l0_sidecar", sidecar)
@@ -207,9 +376,13 @@ def attach_mlx_model(
     for layer_idx, layer in enumerate(layers):
         attn_mod, ffn_mod = _pick_sublayer_targets(layer)
         for sub_idx, mod in ((0, attn_mod), (1, ffn_mod)):
-            if mod is None:
-                continue
             site = 2 * layer_idx + sub_idx
+            if mod is None:
+                if strict_shape and sidecar.site_active(site):
+                    raise ValueError(
+                        f"Could not locate sublayer target for active site {site} on {type(layer).__name__}"
+                    )
+                continue
             # Hook every site when hot_reload is active so newly activated sites take effect immediately.
             if not do_hot_reload and not sidecar.site_active(site):
                 continue
@@ -247,19 +420,32 @@ def attach_mlx_model(
 
 def detach_mlx_model(model: Any) -> None:
     """Restore original MLX module classes and remove attached Beryl sidecar state."""
+    global _LAST_SIDECAR
+    detached_sc = getattr(model, "_beryl_sidecar", None)
     hooked = getattr(model, "_beryl_hooked_modules", None)
     if hooked:
         for mod in hooked:
             orig_cls = getattr(type(mod), "_beryl_orig_cls", None)
             if orig_cls is not None:
                 mod.__class__ = orig_cls
-            for attr in ("_beryl_sidecar", "_beryl_site", "_beryl_l0_sidecar", "_beryl_hot_reload"):
+            for attr in (
+                "_beryl_sidecar",
+                "_beryl_site",
+                "_beryl_l0_sidecar",
+                "_beryl_hot_reload",
+                "_beryl_cache_base_in_think",
+            ):
                 if hasattr(mod, attr):
                     delattr(mod, attr)
         delattr(model, "_beryl_hooked_modules")
     if hasattr(model, "_beryl_sidecar"):
         delattr(model, "_beryl_sidecar")
     _ATTACHED_SIDECARS.pop(id(model), None)
+    if detached_sc is not None and detached_sc not in _ATTACHED_SIDECARS.values():
+        for k in [k for k, v in _SIDECARS_BY_NAME.items() if v is detached_sc]:
+            _SIDECARS_BY_NAME.pop(k, None)
+        if _LAST_SIDECAR is detached_sc:
+            _LAST_SIDECAR = next(reversed(list(_ATTACHED_SIDECARS.values())), None)
 
 
 def parse_bga_map(raw: Optional[str]) -> dict[str, str]:
@@ -355,7 +541,7 @@ def auto_attach_loaded_model(
 
 
 def get_sidecar_for_cache(model_name: Optional[str] = None) -> Optional[MLXBgaSidecar]:
-    """Lookup attached sidecar by model name (used for KV / prefix cache salting)."""
+    """Lookup attached sidecar by model name (multi-model safe: never pollutes unmatched named models)."""
     if model_name:
         sc = _SIDECARS_BY_NAME.get(str(model_name))
         if sc is not None:
@@ -363,6 +549,8 @@ def get_sidecar_for_cache(model_name: Optional[str] = None) -> Optional[MLXBgaSi
         sc = _SIDECARS_BY_NAME.get(Path(str(model_name)).name)
         if sc is not None:
             return sc
+        if _SIDECARS_BY_NAME:
+            return None
     return _LAST_SIDECAR
 
 
@@ -391,8 +579,207 @@ def _wrap_loader_fn(fn: Callable) -> Callable:
     return _wrapped
 
 
+def wrap_mlx_lm_api_handler(handler_cls: Any) -> bool:
+    """Wrap `mlx_lm.server.APIHandler.do_POST` with unified fail-closed Header-OR-Body gating."""
+    if handler_cls is None or getattr(handler_cls, "_beryl_post_wrapped", False):
+        return False
+    orig_do_post = handler_cls.do_POST
+
+    def _beryl_do_post(self, *args, **kwargs):
+        hdrs_obj = getattr(self, "headers", None)
+        raw_hdrs: list[tuple[bytes, bytes]] = []
+        content_len = 0
+        if hdrs_obj is not None:
+            items = hdrs_obj.items() if hasattr(hdrs_obj, "items") else ()
+            for k, v in items:
+                raw_hdrs.append((str(k).encode("latin-1", "ignore"), str(v).encode("latin-1", "ignore")))
+                if str(k).lower() == "content-length":
+                    try:
+                        content_len = max(0, int(str(v).strip()))
+                    except ValueError:
+                        content_len = 0
+
+        raw_body = b""
+        payload: Optional[dict[str, Any]] = None
+        rfile = getattr(self, "rfile", None)
+        if rfile is not None and content_len > 0:
+            raw_body = rfile.read(content_len)
+            try:
+                dec = json.loads(raw_body.decode("utf-8"))
+                if isinstance(dec, dict):
+                    payload = dec
+            except Exception:
+                payload = None
+
+        try:
+            gate, mutated = resolve_http_gate(
+                raw_hdrs,
+                payload,
+                strip_control_fields=True,
+            )
+        except GateProtocolError as exc:
+            err_bytes = json.dumps(
+                {"error": {"message": str(exc), "type": "invalid_request_error"}}
+            ).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_bytes)))
+            self.end_headers()
+            self.wfile.write(err_bytes)
+            return None
+
+        if rfile is not None and content_len > 0:
+            out_bytes = (
+                json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                if (mutated and payload is not None)
+                else raw_body
+            )
+            self.rfile = io.BytesIO(out_bytes)
+            if mutated and hdrs_obj is not None and hasattr(hdrs_obj, "replace_header"):
+                try:
+                    hdrs_obj.replace_header("Content-Length", str(len(out_bytes)))
+                except Exception:
+                    pass
+            elif mutated and isinstance(hdrs_obj, dict):
+                for hk in list(hdrs_obj.keys()):
+                    if str(hk).lower() == "content-length":
+                        hdrs_obj[hk] = str(len(out_bytes))
+
+        tok = set_request_gate(gate)
+        try:
+            return orig_do_post(self, *args, **kwargs)
+        finally:
+            reset_request_gate(tok)
+
+    handler_cls.do_POST = _beryl_do_post
+    handler_cls._beryl_post_wrapped = True
+    return True
+
+
+def wrap_mlx_lm_response_generator(rg_cls: Any) -> bool:
+    """Propagate per-request gates across `mlx_lm.server.ResponseGenerator`'s queue to `_generation_thread`."""
+    if rg_cls is None or getattr(rg_cls, "_beryl_rg_wrapped", False):
+        return False
+    orig_gen = getattr(rg_cls, "generate", None)
+    if not callable(orig_gen):
+        return False
+
+    def _beryl_rg_generate(self, request, generation_args, progress_callback=None):
+        try:
+            setattr(request, "_beryl_gate", get_request_gate())
+        except Exception:
+            pass
+        return orig_gen(self, request, generation_args, progress_callback)
+
+    orig_next = getattr(rg_cls, "_next_request", None)
+    if callable(orig_next):
+        def _beryl_next_request(self, timeout=None):
+            item = orig_next(self, timeout)
+            if item is not None and isinstance(item, tuple) and len(item) >= 2:
+                req = item[1]
+                set_request_gate(getattr(req, "_beryl_gate", None))
+            return item
+
+        rg_cls._next_request = _beryl_next_request
+
+    orig_is_batchable = getattr(rg_cls, "_is_batchable", None)
+    if callable(orig_is_batchable):
+        def _beryl_is_batchable(self, *b_args, **b_kwargs):
+            if env_bool("BERYL_PER_REQUEST", False):
+                return False
+            if any(sc.per_request or sc.has_bop for sc in _ATTACHED_SIDECARS.values()):
+                return False
+            return orig_is_batchable(self, *b_args, **b_kwargs)
+
+        rg_cls._is_batchable = _beryl_is_batchable
+
+    rg_cls.generate = _beryl_rg_generate
+    rg_cls._beryl_rg_wrapped = True
+    return True
+
+
+def patch_mlx_lm_generate(mod: Any) -> list[str]:
+    """Wrap `mlx_lm.generate.generate_step` (and guard `BatchGenerator` on `BOP1`) for `<think>` & `BOP1`."""
+    patched: list[str] = []
+    batch_gen_cls = getattr(mod, "BatchGenerator", None)
+    if batch_gen_cls is not None and not getattr(batch_gen_cls, "_beryl_bg_wrapped", False):
+        orig_bg_init = getattr(batch_gen_cls, "__init__", None)
+        if callable(orig_bg_init):
+            def _beryl_bg_init(self, model, *b_args, **b_kwargs):
+                sc: Optional[MLXBgaSidecar] = getattr(model, "_beryl_sidecar", None)
+                if sc is not None and sc.has_bop and sc.effective_gate() != 0:
+                    raise RuntimeError(
+                        "beryl-mlx stateful BOP1 probes require single-stream generate_step or oMLX; "
+                        "mlx_lm.generate.BatchGenerator does not expose per-uid BOP1 logits_processors."
+                    )
+                return orig_bg_init(self, model, *b_args, **b_kwargs)
+
+            batch_gen_cls.__init__ = _beryl_bg_init
+            batch_gen_cls._beryl_bg_wrapped = True
+            patched.append(f"{getattr(mod, '__name__', 'mlx_lm.generate')}.BatchGenerator")
+
+    orig_gen_step = getattr(mod, "generate_step", None)
+    if not callable(orig_gen_step) or getattr(orig_gen_step, "_beryl_wrapped", False):
+        return patched
+
+    def _beryl_generate_step(prompt, model, *args, **kwargs):
+        sidecar: Optional[MLXBgaSidecar] = getattr(model, "_beryl_sidecar", None)
+        if sidecar is None or sidecar.effective_gate() == 0:
+            yield from orig_gen_step(prompt, model, *args, **kwargs)
+            return
+
+        setattr(model, "_beryl_cache_base_in_think", False)
+        t_start, t_end = sidecar.think_token_ids
+        req_id = f"mlx_{uuid.uuid4().hex[:12]}"
+        if sidecar.bop is not None and t_end is not None:
+            procs = list(kwargs.get("logits_processors") or ())
+            procs.append(
+                sidecar.bop.make_logits_processor(
+                    t_end,
+                    req_id=req_id,
+                    think_start_id=t_start,
+                    assume_in_think=lambda: bool(getattr(model, "_beryl_cache_base_in_think", False)),
+                )
+            )
+            kwargs = dict(kwargs)
+            kwargs["logits_processors"] = procs
+
+        prompt_list = prompt.tolist() if hasattr(prompt, "tolist") else list(prompt)
+        if prompt_list and isinstance(prompt_list[0], list):
+            prompt_list = prompt_list[0]
+        cur_in_think = infer_mlx_in_think(prompt_list, t_start, t_end, assume_in_think=False)
+
+        gen_iter = orig_gen_step(prompt, model, *args, **kwargs)
+        try:
+            while True:
+                tok_th = set_request_in_think(cur_in_think)
+                try:
+                    item = next(gen_iter)
+                except StopIteration:
+                    break
+                finally:
+                    reset_request_in_think(tok_th)
+
+                tok_val = item[0] if isinstance(item, tuple) else item
+                tid = int(tok_val.item()) if hasattr(tok_val, "item") else int(tok_val)
+                if t_end is not None and tid == t_end:
+                    cur_in_think = False
+                elif t_start is not None and tid == t_start:
+                    cur_in_think = True
+                yield item
+        finally:
+            if sidecar.bop is not None:
+                sidecar.bop.finish_request(req_id)
+
+    _beryl_generate_step._beryl_wrapped = True
+    _beryl_generate_step._beryl_orig = orig_gen_step
+    mod.generate_step = _beryl_generate_step
+    patched.append(f"{getattr(mod, '__name__', 'mlx_lm.generate')}.generate_step")
+    return patched
+
+
 def install_mlx_hooks() -> list[str]:
-    """Install zero-fork load hooks into `mlx_lm` and `mlx_vlm` if installed."""
+    """Install zero-fork load, generation, and HTTP server hooks into `mlx_lm` and `mlx_vlm`."""
     installed: list[str] = []
 
     for mod_name, attrs in (
@@ -411,32 +798,22 @@ def install_mlx_hooks() -> list[str]:
                 setattr(mod, attr, _wrap_loader_fn(fn))
                 installed.append(f"{mod_name}.{attr}")
 
-    # Optional per-request gate hook on mlx_lm.server.APIHandler.do_POST.
-    if env_bool("BERYL_PER_REQUEST", False):
+    for gen_mod_name in ("mlx_lm.generate",):
         try:
-            import mlx_lm.server as mlx_srv
-
-            handler_cls = getattr(mlx_srv, "APIHandler", None)
-            if handler_cls is not None and not getattr(handler_cls, "_beryl_post_wrapped", False):
-                orig_do_post = handler_cls.do_POST
-
-                def _beryl_do_post(self, *args, **kwargs):
-                    hdr = self.headers.get("X-Beryl-Gate") if getattr(self, "headers", None) else None
-                    gate: Optional[int] = None
-                    if hdr is not None:
-                        v = hdr.strip()
-                        if v in ("0", "1"):
-                            gate = int(v)
-                    tok = set_request_gate(gate)
-                    try:
-                        return orig_do_post(self, *args, **kwargs)
-                    finally:
-                        reset_request_gate(tok)
-
-                handler_cls.do_POST = _beryl_do_post
-                handler_cls._beryl_post_wrapped = True
-                installed.append("mlx_lm.server.APIHandler.do_POST")
+            gen_mod = __import__(gen_mod_name, fromlist=["*"])
+            installed.extend(patch_mlx_lm_generate(gen_mod))
         except Exception:
             pass
+
+    try:
+        import mlx_lm.server as mlx_srv
+
+        if env_bool("BERYL_PER_REQUEST", False):
+            if wrap_mlx_lm_api_handler(getattr(mlx_srv, "APIHandler", None)):
+                installed.append("mlx_lm.server.APIHandler.do_POST")
+        if wrap_mlx_lm_response_generator(getattr(mlx_srv, "ResponseGenerator", None)):
+            installed.append("mlx_lm.server.ResponseGenerator")
+    except Exception:
+        pass
 
     return installed

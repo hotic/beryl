@@ -2,12 +2,85 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
 
 from beryl.probes import OverthinkProbe, OverthinkTracker
+
+
+def resolve_mlx_think_token_ids(tokenizer: Any) -> tuple[Optional[int], Optional[int]]:
+    """Resolve `(think_start_id, think_end_id)` from an MLX / HuggingFace tokenizer or env overrides."""
+    import os
+
+    raw_s = os.environ.get("BERYL_THINK_START_ID", "").strip()
+    raw_e = os.environ.get("BERYL_THINK_END_ID", "").strip()
+    env_s = int(raw_s) if raw_s else None
+    env_e = int(raw_e) if raw_e else None
+    if env_e is not None:
+        return env_s, env_e
+    if tokenizer is None:
+        return env_s, None
+
+    inner = getattr(tokenizer, "_tokenizer", tokenizer)
+
+    def _single(tag: str) -> Optional[int]:
+        for obj in (tokenizer, inner):
+            conv = getattr(obj, "convert_tokens_to_ids", None)
+            if callable(conv):
+                try:
+                    tid = conv(tag)
+                    unk = getattr(obj, "unk_token_id", None)
+                    if isinstance(tid, int) and tid >= 0 and tid != unk:
+                        return tid
+                except Exception:
+                    pass
+            enc = getattr(obj, "encode", None)
+            if callable(enc):
+                try:
+                    ids = enc(tag, add_special_tokens=False)
+                except TypeError:
+                    try:
+                        ids = enc(tag)
+                    except Exception:
+                        ids = None
+                except Exception:
+                    ids = None
+                if isinstance(ids, (list, tuple)) and len(ids) == 1 and isinstance(ids[0], int):
+                    return int(ids[0])
+        return None
+
+    return (env_s if env_s is not None else _single("<think>")), _single("</think>")
+
+
+def infer_mlx_in_think(
+    tokens: Any,
+    think_start_id: Optional[int],
+    think_end_id: Optional[int],
+    *,
+    assume_in_think: bool = False,
+) -> bool:
+    """Infer in O(tail) whether `tokens` is inside an unclosed `<think>` block."""
+    if think_end_id is None:
+        return False
+    if tokens is None:
+        return assume_in_think
+    ids = tokens.tolist() if hasattr(tokens, "tolist") else list(tokens)
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    if think_start_id is not None:
+        for idx in range(len(ids) - 1, -1, -1):
+            tok = int(ids[idx])
+            if tok == think_end_id:
+                return False
+            if tok == think_start_id:
+                return True
+        return assume_in_think
+    for idx in range(len(ids) - 1, -1, -1):
+        if int(ids[idx]) == think_end_id:
+            return False
+    return assume_in_think
 
 
 class MLXOverthinkSidecar:
@@ -111,23 +184,17 @@ class MLXOverthinkSidecar:
         *,
         req_id: str = "default",
         think_start_id: Optional[int] = None,
-        assume_in_think: bool = False,
+        assume_in_think: bool | Callable[[], bool] = False,
     ):
         """Return an `mlx_lm.generate`-compatible `(tokens, logits) -> logits` processor."""
         def _processor(tokens: Any, logits: mx.array) -> mx.array:
-            in_think = assume_in_think
-            if think_start_id is not None and tokens is not None:
-                ids = tokens.tolist() if hasattr(tokens, "tolist") else list(tokens)
-                if ids and isinstance(ids[0], list):
-                    ids = ids[0]
-                ls, le = -1, -1
-                for pos, tok in enumerate(ids):
-                    if tok == think_start_id:
-                        ls = pos
-                    elif tok == think_end_id:
-                        le = pos
-                in_think = ls > le
-
+            base_assume = bool(assume_in_think()) if callable(assume_in_think) else bool(assume_in_think)
+            in_think = infer_mlx_in_think(
+                tokens,
+                think_start_id,
+                think_end_id,
+                assume_in_think=base_assume,
+            )
             if not in_think:
                 return logits
             scores = self.last_scores()

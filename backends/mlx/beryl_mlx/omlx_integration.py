@@ -11,19 +11,30 @@ import sys
 from typing import Any, Callable, Optional, Tuple
 
 from beryl.http_gate import GateProtocolError, resolve_http_gate
+from .bop_sidecar import infer_mlx_in_think
 from .hooks import (
     _wrap_loader_fn,
     get_sidecar_for_cache,
     install_mlx_hooks,
+    patch_mlx_lm_generate,
+    wrap_mlx_lm_api_handler,
+    wrap_mlx_lm_response_generator,
 )
 from .sidecar import (
+    ForwardContextTuple,
     MLXBgaSidecar,
     env_bool,
     get_request_gate,
     reset_batch_row_gates,
+    reset_batch_row_in_think,
+    reset_forward_context_resolver,
     reset_request_gate,
+    reset_request_in_think,
     set_batch_row_gates,
+    set_batch_row_in_think,
+    set_forward_context_resolver,
     set_request_gate,
+    set_request_in_think,
 )
 
 logger = logging.getLogger("beryl.omlx")
@@ -203,6 +214,7 @@ _WATCHED_MODULES = frozenset(
     {
         "mlx_lm",
         "mlx_lm.utils",
+        "mlx_lm.generate",
         "mlx_lm.server",
         "mlx_vlm",
         "mlx_vlm.utils",
@@ -219,54 +231,11 @@ _WATCHED_MODULES = frozenset(
 
 def _patch_mlx_lm_server(module: Any) -> list[str]:
     patched: list[str] = []
-    if not env_bool("BERYL_PER_REQUEST", False):
-        return patched
+    if env_bool("BERYL_PER_REQUEST", False):
+        if wrap_mlx_lm_api_handler(getattr(module, "APIHandler", None)):
+            patched.append("mlx_lm.server.APIHandler.do_POST")
 
-    handler_cls = getattr(module, "APIHandler", None)
-    if handler_cls is not None and not getattr(handler_cls, "_beryl_post_wrapped", False):
-        orig_do_post = handler_cls.do_POST
-
-        def _beryl_do_post(self, *args, **kwargs):
-            hdr = self.headers.get("X-Beryl-Gate") if getattr(self, "headers", None) else None
-            gate: Optional[int] = None
-            if hdr is not None and hdr.strip() in ("0", "1"):
-                gate = int(hdr.strip())
-            tok = set_request_gate(gate)
-            try:
-                return orig_do_post(self, *args, **kwargs)
-            finally:
-                reset_request_gate(tok)
-
-        handler_cls.do_POST = _beryl_do_post
-        handler_cls._beryl_post_wrapped = True
-        patched.append("mlx_lm.server.APIHandler.do_POST")
-
-    # Propagate per-request gate from HTTP thread -> ResponseGenerator's background _generation_thread.
-    rg_cls = getattr(module, "ResponseGenerator", None)
-    if rg_cls is not None and not getattr(rg_cls, "_beryl_rg_wrapped", False):
-        orig_gen = rg_cls.generate
-
-        def _beryl_rg_generate(self, request, generation_args, progress_callback=None):
-            setattr(request, "_beryl_gate", get_request_gate())
-            return orig_gen(self, request, generation_args, progress_callback)
-
-        orig_next = getattr(rg_cls, "_next_request", None)
-        if callable(orig_next):
-            def _beryl_next_request(self, timeout=None):
-                item = orig_next(self, timeout)
-                if item is not None and isinstance(item, tuple) and len(item) >= 2:
-                    req = item[1]
-                    set_request_gate(getattr(req, "_beryl_gate", None))
-                return item
-
-            rg_cls._next_request = _beryl_next_request
-
-        # Prevent cross-request batch mixing and prompt-cache bleed when per-request gating is active.
-        if hasattr(rg_cls, "_is_batchable"):
-            rg_cls._is_batchable = lambda self, args: False
-
-        rg_cls.generate = _beryl_rg_generate
-        rg_cls._beryl_rg_wrapped = True
+    if wrap_mlx_lm_response_generator(getattr(module, "ResponseGenerator", None)):
         patched.append("mlx_lm.server.ResponseGenerator")
     return patched
 
@@ -327,45 +296,149 @@ def _patch_omlx_scheduler(module: Any) -> list[str]:
         g = getattr(req, "_beryl_gate", None)
         return default_gate if g is None else (1 if g else 0)
 
-    def _beryl_step(self, *args, **kwargs):
-        sidecar = getattr(getattr(self, "model", None), "_beryl_sidecar", None) or get_sidecar_for_cache()
-        if sidecar is None or not sidecar.per_request:
-            return orig_step(self, *args, **kwargs)
+    def _infer_omlx_req_in_think(req: Any, sidecar: MLXBgaSidecar) -> bool:
+        t_start, t_end = sidecar.think_token_ids
+        if t_end is None:
+            return False
+        p_toks = getattr(req, "prompt_token_ids", None) or getattr(req, "tokens", None) or ()
+        o_toks = getattr(req, "output_token_ids", None) or getattr(req, "generated_tokens", None) or ()
+        combined = list(p_toks) + list(o_toks)
+        return infer_mlx_in_think(combined, t_start, t_end, assume_in_think=False)
 
-        default_g = 1 if sidecar.default_enabled else 0
-        active_reqs: list[Any] = []
-        # Prefill states take precedence during chunked prefill; running holds active decode batch.
-        prefill_states = getattr(self, "_prefill_states", None)
+    def _extract_prefill_reqs(sched: Any) -> list[Any]:
+        reqs: list[Any] = []
+        prefill_states = getattr(sched, "_prefill_states", None)
         if isinstance(prefill_states, dict) and prefill_states:
             for st in prefill_states.values():
                 req = getattr(st, "request", None)
                 if req is not None:
-                    active_reqs.append(req)
-        running = getattr(self, "running", None)
+                    reqs.append(req)
+        return reqs
+
+    def _extract_decode_reqs(sched: Any) -> list[Any]:
+        reqs: list[Any] = []
+        running = getattr(sched, "running", None)
         if running:
             if isinstance(running, dict):
-                active_reqs.extend(running.values())
+                reqs.extend(running.values())
             else:
-                active_reqs.extend(running)
-        if not active_reqs:
-            waiting = getattr(self, "waiting", None)
-            if waiting:
-                active_reqs.extend(list(waiting)[:1])
+                reqs.extend(running)
+        return reqs
 
-        gates = [_resolve_req_gate(r, default_g) for r in active_reqs]
-        if not gates:
+    def _build_phase_context(
+        reqs: list[Any], sidecar: MLXBgaSidecar, default_g: int
+    ) -> Optional[ForwardContextTuple]:
+        if not reqs:
+            return None
+        thinks = tuple(_infer_omlx_req_in_think(r, sidecar) for r in reqs)
+        req_th = thinks[0] if len(thinks) == 1 else any(thinks)
+        row_ths = None if len(thinks) == 1 else thinks
+        if not sidecar.per_request:
+            return (1 if sidecar.default_enabled else 0), None, req_th, row_ths
+        gates = tuple(_resolve_req_gate(r, default_g) for r in reqs)
+        if len(set(gates)) == 1:
+            return gates[0], None, req_th, row_ths
+        return 1, gates, req_th, row_ths
+
+    def _maybe_wrap_batch_generator(bg: Any, phase_box: list[Optional[str]]) -> None:
+        if bg is None or getattr(bg, "_beryl_omlx_bg_wrapped", False):
+            return
+        for m_name in ("next", "next_generated", "_next"):
+            orig_m = getattr(bg, m_name, None)
+            if callable(orig_m):
+                def _wrapped_m(*m_args, _orig=orig_m, **m_kwargs):
+                    prev = phase_box[0]
+                    phase_box[0] = "decode"
+                    try:
+                        return _orig(*m_args, **m_kwargs)
+                    finally:
+                        phase_box[0] = prev
+
+                setattr(bg, m_name, _wrapped_m)
+        setattr(bg, "_beryl_omlx_bg_wrapped", True)
+
+    def _beryl_step(self, *args, **kwargs):
+        sidecar = getattr(getattr(self, "model", None), "_beryl_sidecar", None) or get_sidecar_for_cache(
+            getattr(self, "model_name", None)
+        )
+        if sidecar is None:
             return orig_step(self, *args, **kwargs)
 
-        unique_gates = set(gates)
-        if len(unique_gates) == 1:
-            t_g = set_request_gate(gates[0])
-            t_b = set_batch_row_gates(None)
-        else:
-            t_g = set_request_gate(1)
-            t_b = set_batch_row_gates(tuple(gates))
+        default_g = 1 if sidecar.default_enabled else 0
+        prefill_reqs = _extract_prefill_reqs(self)
+        decode_reqs = _extract_decode_reqs(self)
+        waiting = getattr(self, "waiting", None)
+        waiting_reqs = list(waiting)[:1] if (not prefill_reqs and not decode_reqs and waiting) else []
+
+        # Set baseline ContextVars for the first active phase in `step()` while ALSO installing
+        # a per-forward `resolver` so a single `Scheduler.step()` executing BOTH chunked prefill
+        # AND `batch_generator` decode resolves each `model(inputs, ...)` forward independently!
+        initial_reqs = prefill_reqs or decode_reqs or waiting_reqs
+        init_ctx = _build_phase_context(initial_reqs, sidecar, default_g)
+
+        phase_box: list[Optional[str]] = [None]
+        forward_counter = [0]
+        _maybe_wrap_batch_generator(getattr(self, "batch_generator", None), phase_box)
+
+        def _resolve_for_forward(inp: Any) -> Optional[ForwardContextTuple]:
+            _maybe_wrap_batch_generator(getattr(self, "batch_generator", None), phase_box)
+            cur_pre = _extract_prefill_reqs(self)
+            cur_dec = _extract_decode_reqs(self)
+            cur_wait = list(getattr(self, "waiting", None) or ())[:1]
+            bsz = 1
+            seqlen = 1
+            shape = getattr(inp, "shape", None)
+            if isinstance(shape, (tuple, list)):
+                if len(shape) >= 2:
+                    bsz = int(shape[0])
+                    seqlen = int(shape[1])
+                elif len(shape) == 1:
+                    bsz = 1
+                    seqlen = int(shape[0])
+
+            fwd_idx = forward_counter[0]
+            forward_counter[0] = fwd_idx + 1
+
+            if phase_box[0] == "decode" and cur_dec:
+                chosen = cur_dec
+            elif phase_box[0] == "prefill" and cur_pre:
+                chosen = cur_pre
+            elif cur_pre and cur_dec:
+                if seqlen > 1 and len(cur_pre) == bsz:
+                    chosen = cur_pre
+                elif seqlen == 1 and len(cur_dec) == bsz and len(cur_pre) != bsz:
+                    chosen = cur_dec
+                elif seqlen == 1 and len(cur_pre) == bsz and len(cur_dec) != bsz:
+                    chosen = cur_pre
+                else:
+                    # In oMLX Scheduler.step(), chunked prefill runs before batch_generator decode.
+                    chosen = cur_pre if fwd_idx == 0 else cur_dec
+            elif cur_pre:
+                chosen = cur_pre
+            elif cur_dec:
+                chosen = cur_dec
+            else:
+                chosen = cur_wait
+            return _build_phase_context(chosen, sidecar, default_g)
+
+        t_res = set_forward_context_resolver(_resolve_for_forward)
+        if init_ctx is None:
+            try:
+                return orig_step(self, *args, **kwargs)
+            finally:
+                reset_forward_context_resolver(t_res)
+
+        req_g, row_gs, req_th, row_ths = init_ctx
+        t_g = set_request_gate(req_g)
+        t_b = set_batch_row_gates(row_gs)
+        t_th = set_request_in_think(req_th)
+        t_bth = set_batch_row_in_think(row_ths)
         try:
             return orig_step(self, *args, **kwargs)
         finally:
+            reset_forward_context_resolver(t_res)
+            reset_batch_row_in_think(t_bth)
+            reset_request_in_think(t_th)
             reset_batch_row_gates(t_b)
             reset_request_gate(t_g)
 
@@ -388,6 +461,8 @@ def _patch_loaded_module(fullname: str, module: Any) -> list[str]:
             if callable(fn) and not getattr(fn, "_beryl_wrapped", False):
                 setattr(module, attr, _wrap_loader_fn(fn))
                 patched.append(f"{fullname}.{attr}")
+    elif fullname == "mlx_lm.generate":
+        patched.extend(patch_mlx_lm_generate(module))
     elif fullname == "mlx_lm.server":
         patched.extend(_patch_mlx_lm_server(module))
     elif fullname == "omlx.utils.model_loading":

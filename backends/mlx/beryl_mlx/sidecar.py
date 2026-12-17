@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import mlx.core as mx
 import numpy as np
@@ -29,7 +29,7 @@ from beryl.http_gate import (
 )
 from beryl.probes import OverthinkProbe
 
-from .bop_sidecar import MLXOverthinkSidecar
+from .bop_sidecar import MLXOverthinkSidecar, resolve_mlx_think_token_ids
 from .kernel import apply_site
 
 # Per-request gate override (None = use sidecar default; 0 = 0-ULP bypass; 1 = enable).
@@ -38,8 +38,22 @@ _REQUEST_GATE: ContextVar[Optional[int]] = ContextVar("beryl_mlx_request_gate", 
 _BATCH_ROW_GATES: ContextVar[Optional[tuple[int, ...]]] = ContextVar("beryl_mlx_batch_row_gates", default=None)
 # Optional per-request stage override (e.g. IN_THINK when streaming inside <think>).
 _REQUEST_IN_THINK: ContextVar[bool] = ContextVar("beryl_mlx_request_in_think", default=False)
+# Optional per-batch-row <think> flags for continuous batching (length B, entries bool).
+_BATCH_ROW_IN_THINK: ContextVar[Optional[tuple[bool, ...]]] = ContextVar(
+    "beryl_mlx_batch_row_in_think", default=None
+)
 # Optional caller-frozen prefill tail window K (only valid on unchunked full-prompt prefill).
 _REQUEST_PREFILL_TAIL_K: ContextVar[Optional[int]] = ContextVar("beryl_mlx_prefill_tail_k", default=None)
+# Optional per-forward dynamic context resolver used by multi-phase schedulers (e.g. oMLX step()).
+ForwardContextTuple = tuple[
+    Optional[int],
+    Optional[tuple[int, ...]],
+    bool,
+    Optional[tuple[bool, ...]],
+]
+_FORWARD_CONTEXT_RESOLVER: ContextVar[Optional[Callable[[Any], Optional[ForwardContextTuple]]]] = (
+    ContextVar("beryl_mlx_forward_context_resolver", default=None)
+)
 
 
 def set_request_gate(gate: Optional[int]):
@@ -70,6 +84,34 @@ def set_request_in_think(in_think: bool):
 
 def reset_request_in_think(token) -> None:
     _REQUEST_IN_THINK.reset(token)
+
+
+def set_batch_row_in_think(flags: Optional[tuple[bool, ...]]):
+    """Set per-batch-row `<think>` flags for continuous batching (length B)."""
+    norm = None if flags is None else tuple(bool(v) for v in flags)
+    return _BATCH_ROW_IN_THINK.set(norm)
+
+
+def reset_batch_row_in_think(token) -> None:
+    _BATCH_ROW_IN_THINK.reset(token)
+
+
+def get_batch_row_in_think() -> Optional[tuple[bool, ...]]:
+    return _BATCH_ROW_IN_THINK.get()
+
+
+def set_forward_context_resolver(
+    resolver: Optional[Callable[[Any], Optional[ForwardContextTuple]]]
+):
+    return _FORWARD_CONTEXT_RESOLVER.set(resolver)
+
+
+def reset_forward_context_resolver(token) -> None:
+    _FORWARD_CONTEXT_RESOLVER.reset(token)
+
+
+def get_forward_context_resolver() -> Optional[Callable[[Any], Optional[ForwardContextTuple]]]:
+    return _FORWARD_CONTEXT_RESOLVER.get()
 
 
 def set_request_prefill_tail_tokens(tail_k: Optional[int]):
@@ -124,6 +166,7 @@ class MLXBgaSidecar:
         self._agg_rows: int = 0
         self._digest: Optional[str] = None
         self._tokenizer: Any = None
+        self._think_ids: tuple[Optional[int], Optional[int]] = (None, None)
         self.bop: Optional[MLXOverthinkSidecar] = None
         self._load_components(sidecar, bop)
 
@@ -230,6 +273,10 @@ class MLXBgaSidecar:
         return self.bop is not None
 
     @property
+    def is_stage_sensitive(self) -> bool:
+        return bool((self.sidecar is not None and self.sidecar.is_stage_sensitive) or self.bop is not None)
+
+    @property
     def digest(self) -> str:
         return self._digest or ""
 
@@ -264,8 +311,15 @@ class MLXBgaSidecar:
         return 1 if self.default_enabled else 0
 
     def set_tokenizer(self, tokenizer: Any) -> None:
-        """Bind an optional tokenizer for caller-driven `cache_salt(..., prompt_token_ids=...)` resolution."""
+        """Bind an optional tokenizer for `cache_salt` and `<think>` / `</think>` token resolution."""
         self._tokenizer = tokenizer
+        self._think_ids = resolve_mlx_think_token_ids(tokenizer)
+
+    @property
+    def think_token_ids(self) -> tuple[Optional[int], Optional[int]]:
+        if self._think_ids[1] is not None:
+            return self._think_ids
+        return resolve_mlx_think_token_ids(self._tokenizer)
 
     def _effective_prefill_tail_k(self) -> int:
         """Return caller-frozen `K` or explicit integer `BERYL_PREFILL_TAIL_TOKENS` (default `0`).
@@ -294,7 +348,10 @@ class MLXBgaSidecar:
         g = self.effective_gate() if gate is None else (1 if gate else 0)
         if g == 0:
             return CACHE_SALT_GATE0
-        if prompt_token_ids is not None:
+        if self.sidecar is not None and not self.sidecar.is_stage_sensitive:
+            tail_k = 0
+            p_hash = None
+        elif prompt_token_ids is not None:
             tail_k = resolve_prefill_tail_tokens(
                 self._tokenizer, prompt_token_ids=prompt_token_ids, provenance=provenance
             )
@@ -323,21 +380,42 @@ class MLXBgaSidecar:
         """Build [rows] uint8 TokenGate for standard [B, T, N] or [T, N] MLX activations."""
         rows = int(np.prod(shape[:-1]))
         in_think = _REQUEST_IN_THINK.get()
+        row_in_think = _BATCH_ROW_IN_THINK.get()
         row_gates = _BATCH_ROW_GATES.get() if self.per_request else None
         if len(shape) == 3:
             bsz, seqlen, _ = shape
+            if row_gates is not None and len(row_gates) != bsz:
+                # Fail closed on scheduler/batch row mismatch rather than bleeding active gates onto gate=0 rows.
+                return mx.zeros((rows,), dtype=mx.uint8)
+
+            def _row_th(bi: int) -> bool:
+                if row_in_think is not None and len(row_in_think) == bsz:
+                    return bool(row_in_think[bi])
+                return bool(in_think)
+
             if seqlen == 1:
-                flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
-                if row_gates is not None and len(row_gates) == bsz:
-                    arr = np.array([flag if g else 0 for g in row_gates], dtype=np.uint8)
+                if row_gates is not None or (row_in_think is not None and len(row_in_think) == bsz):
+                    arr = np.array(
+                        [
+                            int(TokenGate.ENABLE | (TokenGate.IN_THINK if _row_th(bi) else TokenGate.IN_ANSWER))
+                            if (row_gates is None or row_gates[bi])
+                            else 0
+                            for bi in range(bsz)
+                        ],
+                        dtype=np.uint8,
+                    )
                     return mx.array(arr)
+                flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
                 return mx.full((rows,), flag, dtype=mx.uint8)
             tail_k = self._effective_prefill_tail_k()
             row_flags = np.full((bsz, seqlen), int(TokenGate.ENABLE | TokenGate.IN_PREFILL), dtype=np.uint8)
             if tail_k > 0:
-                last_flag = int(TokenGate.ENABLE | (TokenGate.IN_THINK if in_think else TokenGate.IN_ANSWER))
-                row_flags[:, max(0, seqlen - tail_k) :] = last_flag
-            if row_gates is not None and len(row_gates) == bsz:
+                start_col = max(0, seqlen - tail_k)
+                for bi in range(bsz):
+                    row_flags[bi, start_col:] = int(
+                        TokenGate.ENABLE | (TokenGate.IN_THINK if _row_th(bi) else TokenGate.IN_ANSWER)
+                    )
+            if row_gates is not None:
                 for bi, g in enumerate(row_gates):
                     if not g:
                         row_flags[bi, :] = 0
