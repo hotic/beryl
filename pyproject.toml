@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "beryl"
-version = "0.1.0"
+version = "0.1.1"
 description = "Portable 0-ULP runtime behavior layer for large language models (.bga)."
 readme = "README.md"
 license = { file = "LICENSE" }

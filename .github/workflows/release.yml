@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-python-and-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
           print(f"Verified all package versions match {tag} ({expected})")
           PY
 
-      - name: Install and run release test gate
+      - name: Install and run Linux release test gate
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]" build
@@ -55,15 +55,184 @@ jobs:
           cmake --build build/llama-cpp -j
           ctest --test-dir build/llama-cpp --output-on-failure
 
-      - name: Build wheels and source distributions
+      - name: Build Python wheels and Linux llama.cpp/Ollama preload bundle
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          rm -rf dist
+          VERSION="${TAG#v}"
+          rm -rf dist stage
           mkdir -p dist
+
           for pkg in . backends/triton backends/vllm backends/mlx; do
             python -m build --outdir dist "$pkg"
           done
-          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+
+          BUNDLE="beryl-llama-preload-${VERSION}-linux-x86_64"
+          mkdir -p "stage/${BUNDLE}"
+          cp build/llama-cpp/libberyl_llama_preload.so "stage/${BUNDLE}/"
+          strip --strip-unneeded "stage/${BUNDLE}/libberyl_llama_preload.so"
+          cp backends/llama-cpp/scripts/ollama-beryl.sh "stage/${BUNDLE}/"
+          chmod +x "stage/${BUNDLE}/ollama-beryl.sh"
+          cp backends/llama-cpp/README.md "stage/${BUNDLE}/"
+          cp LICENSE "stage/${BUNDLE}/"
+
+          ldd "stage/${BUNDLE}/libberyl_llama_preload.so"
+          tar -C stage -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
           ls -la dist
+
+      - name: Upload Python and Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-python-linux
+          path: dist/*
+          if-no-files-found: error
+
+  build-macos-native:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and test llama.cpp/Ollama and Metal backends on macOS arm64
+        run: |
+          cmake -S backends/llama-cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/llama-cpp -j
+          ctest --test-dir build/llama-cpp --output-on-failure
+
+          cmake -S backends/metal -B build/metal -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/metal -j
+          ctest --test-dir build/metal --output-on-failure
+
+      - name: Package macOS arm64 llama.cpp/Ollama preload bundle
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          rm -rf dist stage
+          mkdir -p dist
+
+          BUNDLE="beryl-llama-preload-${VERSION}-macos-arm64"
+          mkdir -p "stage/${BUNDLE}"
+          cp build/llama-cpp/libberyl_llama_preload.dylib "stage/${BUNDLE}/"
+          cp backends/llama-cpp/scripts/ollama-beryl.sh "stage/${BUNDLE}/"
+          chmod +x "stage/${BUNDLE}/ollama-beryl.sh"
+          cp backends/llama-cpp/README.md "stage/${BUNDLE}/"
+          cp LICENSE "stage/${BUNDLE}/"
+
+          otool -L "stage/${BUNDLE}/libberyl_llama_preload.dylib"
+          COPYFILE_DISABLE=1 tar -C stage -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          ls -la dist
+
+      - name: Upload macOS native artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-native
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-python-and-linux, build-macos-native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums
+        run: |
+          (
+            cd release-dist
+            LC_ALL=C sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          )
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Generate Release notes with artifact-to-engine table
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, textwrap
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          ver = tag.removeprefix("v")
+          repo = os.environ["REPO"]
+
+          tag_type = subprocess.check_output(
+              ["git", "cat-file", "-t", f"refs/tags/{tag}"], text=True
+          ).strip()
+          tag_notes = ""
+          if tag_type == "tag":
+              tag_notes = subprocess.check_output(
+                  ["git", "tag", "-l", "--format=%(contents)", tag], text=True
+              ).strip()
+
+          prev_res = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          prev_tag = prev_res.stdout.strip() if prev_res.returncode == 0 else ""
+
+          sections: list[str] = []
+          if tag_notes:
+              sections.append(tag_notes)
+          else:
+              sections.append(f"## Beryl {tag}")
+
+          matrix_block = textwrap.dedent(f"""\
+              ## Release Artifacts & Engine Matrix
+
+              | Artifact | Target Inference Engines | Included Capabilities |
+              |---|---|---|
+              | `beryl-{ver}-py3-none-any.whl` | Core Python library & `beryl` CLI (`calibrate`, `calibrate-probe`, `pack`, `unpack`, `inspect`, `verify`) | `.bga` codec, FP32 reference ops, calibration pipelines |
+              | `beryl_triton-{ver}-py3-none-any.whl` | **SGLang** (zero-fork `sitecustomize` hook) & **HuggingFace Transformers / PyTorch** | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching) |
+              | `beryl_vllm-{ver}-py3-none-any.whl` | **vLLM v1** (`vllm.general_plugins`, depends on `beryl` + `beryl_triton`) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching) |
+              | `beryl_mlx-{ver}-py3-none-any.whl` | **mlx-lm**, **mlx-vlm**, and **oMLX** (Apple Silicon) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`) |
+              | `beryl-llama-preload-{ver}-linux-x86_64.tar.gz` | **llama.cpp** (`llama-server` / `llama-cli` / `llama-cpp-python`) & **Ollama** (Linux `x86_64`) | Prebuilt `libberyl_llama_preload.so` (`LD_PRELOAD`) + `ollama-beryl.sh` (`BGA1-3/BGX3`, CPU / universal 0-ULP fallback) |
+              | `beryl-llama-preload-{ver}-macos-arm64.tar.gz` | **llama.cpp** (Homebrew / self-built) & **Ollama** (macOS Apple Silicon) | Prebuilt `libberyl_llama_preload.dylib` (`DYLD_INSERT_LIBRARIES`) + `ollama-beryl.sh` (`BGA1-3/BGX3`) |
+              | Source archive (`backends/cuda`, `backends/metal`, `backends/llama-cpp`) | **Basalt / standalone CUDA** (`libberyl_cuda`), **Apple Metal (MSL 3.1+)**, and CUDA zero-copy `llama.cpp` | Build from source (`-DBERYL_LLAMA_ENABLE_CUDA=ON` for zero-copy `ggml-cuda` execution) |
+
+              ### Quick Install Examples
+
+              ```bash
+              # SGLang / HuggingFace Transformers / PyTorch
+              pip install beryl-{ver}-py3-none-any.whl beryl_triton-{ver}-py3-none-any.whl
+
+              # vLLM v1
+              pip install beryl-{ver}-py3-none-any.whl beryl_triton-{ver}-py3-none-any.whl beryl_vllm-{ver}-py3-none-any.whl
+
+              # Apple Silicon MLX (mlx-lm / mlx-vlm / oMLX)
+              pip install beryl-{ver}-py3-none-any.whl beryl_mlx-{ver}-py3-none-any.whl
+
+              # llama.cpp / Ollama (Linux x86_64)
+              tar -xzf beryl-llama-preload-{ver}-linux-x86_64.tar.gz
+              ./beryl-llama-preload-{ver}-linux-x86_64/ollama-beryl.sh serve \\
+                --lib ./beryl-llama-preload-{ver}-linux-x86_64/libberyl_llama_preload.so \\
+                --bga /path/to/model.bga
+              ```
+
+              Verify downloaded artifacts with `sha256sum -c SHA256SUMS.txt`.""")
+          sections.append(matrix_block)
+
+          if prev_tag:
+              sections.append(
+                  f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{tag}"
+              )
+
+          body = "\n\n".join(s.strip() for s in sections) + "\n"
+          Path("release-notes.md").write_text(body, encoding="utf-8")
+          print(body)
+          PY
 
       - name: Publish GitHub Release
         env:
@@ -76,15 +245,11 @@ jobs:
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          elif [[ "$(git cat-file -t "refs/tags/$TAG")" == "tag" ]]; then
-            gh release create "$TAG" dist/* \
-              --title "Beryl $TAG" \
-              --notes-from-tag \
-              $PRE_FLAG
+            gh release upload "$TAG" release-dist/* --clobber
+            gh release edit "$TAG" --title "Beryl $TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" release-dist/* \
               --title "Beryl $TAG" \
-              --generate-notes \
+              --notes-file release-notes.md \
               $PRE_FLAG
           fi
