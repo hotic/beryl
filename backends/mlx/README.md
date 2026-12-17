@@ -20,7 +20,7 @@ Supports **`mlx-lm`** (`mlx_lm.server`, `mlx_lm.generate`), **`mlx-vlm`**, and *
 ## Quick Start
 
 ```bash
-pip install -e python -e backends/mlx
+pip install -e . -e backends/mlx
 
 # 1. mlx-lm server (zero-fork)
 PYTHONPATH=/path/to/beryl/backends/mlx:/path/to/beryl/python \

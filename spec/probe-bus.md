@@ -1,12 +1,12 @@
-# Beryl Read-Only Probe Specification (`BOP1` / `.bop`)
+# Beryl Read-Only Probe Specification (`BOP1` Chunk inside `.bga`)
 
 Not every runtime control task belongs in mid-layer residual mutation. Empirical evaluation shows that mutating hidden states to control long-horizon reasoning termination can introduce trajectory variance ("butterfly effect"), whereas **read-only activation probing coupled with soft output-head logit bias** preserves `0-ULP` transformer activations while providing smooth, high-precision control.
 
-Beryl defines a read-only overthinking probe format (`BOP1`) that shares the exact same sublayer site indexing (`site = 2 * layer + half`) as `.bga`. It can be **embedded as a tail chunk inside a `.bga` container** (including a ~50 KB probe-only `.bga`) or loaded standalone / as a version-bound companion overlay.
+Beryl embeds read-only overthinking probes as an optional trailing `BOP1` chunk inside `.bga` containers (`BGA_FLAG_HAS_BOP = 0x08`), sharing the exact same sublayer site indexing (`site = 2 * layer + half`). There is no separate standalone file suffix: a probe-only deployment is simply a compact (~50 KB) `.bga` container with `version = 3, n_axes = 0`.
 
 ---
 
-## 1. `.bop` — Multi-Site Read-Only Overthinking Probe (`BOP1`)
+## 1. Embedded `BOP1` Chunk Layout
 
 - **Magic**: `0x31504F42` (`"BOP1"`).
 - **Supported runtimes**: Basalt CUDA (`libberyl_cuda`), SGLang / Triton (`beryl-triton`), vLLM v1 (`beryl-vllm`), and Apple Silicon MLX / oMLX (`beryl-mlx`).
@@ -29,19 +29,16 @@ Beryl defines a read-only overthinking probe format (`BOP1`) that shares the exa
 
 ---
 
-## 2. Single-Entry Auto-Discovery & Coexistence Contract (`BERYL_BGA_PATH`)
+## 2. Single-Artifact Contract (`BERYL_BGA_PATH`)
 
-All serving runtimes accept a single environment variable **`BERYL_BGA_PATH`** and resolve all four deployment forms automatically by 4-byte file magic:
+All serving runtimes accept a single `.bga` file via **`BERYL_BGA_PATH`** (or multi-model `BERYL_BGA_MAP`) and fail closed on non-`.bga` files or directory paths:
 
-1. **Unified `.bga` container** (`qwen3-v4.bga`): unpacks core `.bga` + `BGX3` + any embedded `BOP1` tail chunk (including compact ~50 KB `n_axes = 0` probe-only `.bga` containers created via `beryl pack --bop ...`).
-2. **Version-bound companion overlay** (`qwen3-v4.bga.bop`): placing a 50 KB companion file beside the active `.bga` automatically overrides any embedded probe without re-distributing the main `.bga` or busting Prefix-Cache salts, and **automatically detaches** when `BERYL_BGA_PATH` upgrades to `qwen3-v5.bga`.
-3. **Standalone `.bop` file**: passing a `.bop` directly to `BERYL_BGA_PATH` activates pure read-only probe mode (`0-ULP` hidden states).
-4. **Bundle directory**: scanning a directory by file magic (`BGA1/2/3`, `BOP1`) mounts each unique artifact and fails closed if more than one file of the same family is present.
-
-*(Legacy `BERYL_BOP_PATH` / `BERYL_OVERTHINK_PROBE` remain supported for backward compatibility and emit an explicit warning log whenever overriding a bundle probe.)*
+1. **Combined `.bga` container**: carries directional BGA axes + optional `BGX3` + embedded `BOP1` chunk (packed via `beryl pack steer.bga --probe overthink.bga -o release.bga`).
+2. **Probe-only `.bga` container**: `version = 3, n_axes = 0` with `BGA_FLAG_HAS_BOP` (~50 KB), executing pure read-only probing with `0-ULP` hidden states and `residual_digest = None`.
 
 Coexistence invariants:
 
 1. Both residual `.bga` and read-only `BOP1` channels use immutable GPU buffer addresses under CUDA Graph capture (hot-reload updates payloads in-place behind window leases for the same execution profile; changing active site sets or graph topology requires recapturing).
 2. All per-request state is keyed by `(slot / session, monotonic req_id)` with zero cross-slot leakage in continuous batching.
 3. Speculative decoding truncates draft acceptance cleanly at `</think>` boundaries so answer tokens never execute under `GATE_IN_THINK`.
+4. Updating `BOP1` parameters inside a `.bga` file never changes `residual_digest`, preserving existing Prefix / Radix KV caches.

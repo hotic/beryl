@@ -16,7 +16,7 @@
 ## Quick Start
 
 ```bash
-pip install -e python -e backends/triton -e backends/vllm
+pip install -e . -e backends/triton -e backends/vllm
 
 # Always-on BGA3 sidecar
 BERYL_BGA_PATH=/path/to/model.bga vllm serve <model-id>

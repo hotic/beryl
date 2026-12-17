@@ -31,7 +31,7 @@ All integers are unsigned 32-bit little-endian (`<I`); all floating-point values
 | `hdr[3]` | `12` | `n_embd` | Hidden dimension $N > 0$. |
 | `hdr[4]` | `16` | `flags` | Bitmask (see Section 2.2). |
 | `hdr[5]` | `20` | `gen` | Monotonic generation counter for graph-safe hot-reload detection. |
-| `hdr[6]` | `24` | `n_axes` | Ignored (treated as `1`) when `version == 1`. Must satisfy `1 <= n_axes <= 4` for `version == 2`, and `1 <= n_axes <= 8` for `version == 3` (or `0` for probe-only `BGA3` containers when `BGA_FLAG_HAS_BOP` is set). |
+| `hdr[6]` | `24` | `n_axes` | Ignored (treated as `1`) when `version == 1`. Must satisfy `1 <= n_axes <= 4` for `version == 2`, and `1 <= n_axes <= 8` for `version == 3` (or `0` for tail-only `BGA3` containers when `BGA_FLAG_HAS_BOP` and/or `BGA_FLAG_HAS_BRL` is set). |
 | `hdr[7]` | `28` | `axis_modes` | Must be `0` for `version <= 2`. For `version == 3`, packs a 2-bit mode code per axis in bits `[2*a, 2*a + 1]` for `a in [0, 7]` (bits `0..15`), plus optional stage-mask extension flags in bits `16..31`. |
 
 ### 2.2 Header Flags (`hdr[4]`)
@@ -42,6 +42,7 @@ All integers are unsigned 32-bit little-endian (`<I`); all floating-point values
 | `1` | `0x02` | `BGA_FLAG_GATE_RELU` | When set, clamps excess via `max(val - c, floor)`; when clear, uses unclamped `val - c`. |
 | `2` | `0x04` | `BGA_FLAG_HAS_EXT` | Optional BGA3 trailing extension block (`BGX3`) follows `det_v` (Section 2.4). |
 | `3` | `0x08` | `BGA_FLAG_HAS_BOP` | Optional tail-appended `BOP1` read-only overthinking probe chunk follows `BGX3` (Section 2.5). |
+| `4` | `0x10` | `BGA_FLAG_HAS_BRL` | Optional tail-appended `BRL1` low-rank residual subspace chunk follows `BGX3` / `BOP1` (Section 2.6). |
 
 ### 2.3 Core Tensor Payload
 
@@ -78,10 +79,18 @@ Because the extension block is appended after `det_v`, core tensor offsets remai
 
 ### 2.5 Optional Tail-Appended Read-Only Probe Chunk (`BOP1`) & Cache-Salt Digest
 
-Immediately after the `BGX3` block (or after core tensors when `BGA_FLAG_HAS_EXT == 0`), a `.bga` file MAY embed one `BOP1` chunk (`BGA_FLAG_HAS_BOP`). The embedded chunk is a byte-for-byte valid standalone `.bop` payload whose `(n_layers, n_embd)` MUST match the enclosing `.bga` header.
+Immediately after the `BGX3` block (or after core tensors when `BGA_FLAG_HAS_EXT == 0`), a `.bga` file MAY embed one `BOP1` chunk (`BGA_FLAG_HAS_BOP`). Its `(n_layers, n_embd)` MUST match the enclosing `.bga` header, and the header flag `BGA_FLAG_HAS_BOP` MUST match chunk presence bidirectionally.
 
 - **Probe-only container**: Setting `version = 3, n_axes = 0` with `BGA_FLAG_HAS_BOP` produces a compact (~50 KB) zero-residual `.bga` container with 0 bytes of core tensor payload.
-- **Residual-only Prefix-Cache digest & stage-provenance caveat**: Serving engines compute the 12-hex prefix-cache isolation digest (`__beryl_gate:1:<digest>__`, composed with any caller-provided salt as `<user_salt>|__beryl_gate:1:<digest>__`) exclusively over residual-mutating parameters (`flags & ~BGA_FLAG_HAS_BOP`, geometry, modes, stage masks, `params4`, `dir_v`, `det_v`, and compiled `agg_cfg`). Embedding or tuning read-only `.bop` parameters NEVER invalidates cached KV prefixes. Note that when stage-dependent masks (`StageMask != ALL`) are active, identical token prefixes computed in different stages (e.g., generated under `ANSWER`/`THINK` vs. re-ingested under `PREFILL` in a later turn) can yield different KV/SSM states; strict multi-turn equivalence requires either `StageMask.ALL` or stage-aware cache provenance.
+- **Residual-only Prefix-Cache digest & stage-provenance caveat**: Serving engines compute the 12-hex prefix-cache isolation digest (`__beryl_gate:1:<digest>__`, composed with any caller-provided salt as `<user_salt>|__beryl_gate:1:<digest>__`) exclusively over residual-mutating parameters (directional axes and any embedded `BRL1` chunk, excluding `BGA_FLAG_HAS_BOP`). Embedding or tuning read-only `BOP1` parameters NEVER invalidates cached KV prefixes. Note that when stage-dependent masks (`StageMask != ALL`) are active, identical token prefixes computed in different stages (e.g., generated under `ANSWER`/`THINK` vs. re-ingested under `PREFILL` in a later turn) can yield different KV/SSM states; strict multi-turn equivalence requires either `StageMask.ALL` or stage-aware cache provenance.
+
+### 2.6 Optional Tail-Appended Low-Rank Subspace Chunk (`BRL1`)
+
+A `.bga` container MAY also embed one packed little-endian `BRL1` chunk (`BGA_FLAG_HAS_BRL`, magic `0x314C5242` / `"BRL1"`, version `1`) carrying end-to-end trained low-rank residual-stream operators (`OP_LOWRANK_SILU = 0` or baked `OP_ORTHO_ROT = 1` with `rank >= 2`) plus an optional upstream read-only prompt-boundary Fisher-LDA router (`route_boundary_k in {0, 1}`).
+
+- **Low-rank-only container**: Setting `version = 3, n_axes = 0` with `BGA_FLAG_HAS_BRL` produces a compact (~100–660 KB) low-rank-only `.bga` file with 0 bytes of directional-axis payload.
+- **Whole-chunk integrity & fail-closed validation**: The 64-byte `BRL1` header (`<IHHIIHHHHQII24s`) carries `dtype_code` (`0=FP16`, `1=BF16`, `2=FP32`), `(n_layers, n_embd)` (MUST match enclosing `.bga`), `n_write`, `n_route`, `route_boundary_k`, `required_caps` (must-understand feature bits), whole-chunk IEEE `crc32` (computed with bytes `[32:36]` zeroed), and a 24-byte `model_fingerprint`. Loaders MUST fail closed on unknown capabilities, non-finite values, post-encoding overflow, broken orthogonality/`SO(r)`, causality violations (`max(route_sites) < min(write_sites)`), or unsupported native backends.
+- **Conservative Prefix-Cache boundary rule**: When a `BRL1` chunk activates on a prompt `P`, prefix body `[0 .. len(P)-2]` remains strictly `0-ULP` stock while intervention begins at boundary token `P[-1]` and continues through decode. Serving engines MUST only publish complete blocks strictly before `len(P) - 1` into shared stock prefix caches (`P[-1]` and later blocks remain private); multi-turn stock-history recomputes from the prior intervention boundary.
 
 ---
 

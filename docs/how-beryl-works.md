@@ -86,12 +86,11 @@ BGA3's `BGX3` extension borrows the telemetry principle proven by our read-only 
 ### 4.3 Up to 8 Orthogonalized Axes + Stage Masks
 When stacking multiple axes (e.g., false-refusal recovery, conciseness, anti-sycophancy, formatting discipline), naive sequential updates interfere with one another. BGA3 expands axis capacity to **8 axes**, enforces per-site **modified Gram-Schmidt orthogonalization** during calibration, and gates each axis with hardware stage masks (`Prefill`, `Think`, `Answer`) so reasoning-block steering never touches visible answers.
 
-### 4.4 Built-In Read-Only Probes (`BOP1` / `.bop`)
-Not every control task should mutate hidden states. Empirically, steering mid-layer activations to stop reasoning loops introduces trajectory variance ("butterfly effect") on long greedy chains.
+### 4.4 Built-In Read-Only Probes (`BOP1`) and Low-Rank Subspace Blocks (`BRL1`)
+Not every control task fits single-axis directional steering:
 
-Instead, `.bga` containers can also carry a **read-only overthinking probe** (`BOP1`, or standalone `.bop`) sharing the exact same site indexing:
-- Taps attention outputs read-only (`0-ULP` hidden states) and applies a bounded, reversible soft logit nudge solely to `</think>` once sustained looping is confirmed.
-- Can be embedded alongside residual axes in a single `.bga`, or packaged on its own as a compact ~50 KB probe-only `.bga`.
+- **Read-only probes (`BOP1` chunk inside `.bga`)**: Empirically, steering mid-layer activations to stop reasoning loops introduces trajectory variance ("butterfly effect") on long greedy chains. Instead, `.bga` containers can embed a read-only overthinking probe (`BGA_FLAG_HAS_BOP`) that taps attention outputs with `0-ULP` hidden states and applies a bounded, reversible soft logit nudge solely to `</think>` once sustained looping is confirmed—either combined with directional axes or packaged standalone as a compact ~50 KB probe-only `.bga`.
+- **Low-rank residual subspace blocks (`BRL1` chunk inside `.bga`)**: For style transfer and strict output-protocol habits that exceed single-vector linear/spherical steering, `.bga` containers can embed an optional `BRL1` chunk (`BGA_FLAG_HAS_BRL`, ~100–660 KB) combining an upstream read-only prompt-boundary router (`0-ULP` when unmatched) with sparse downstream low-rank operators (`OP_LOWRANK_SILU` or approximately norm-preserving `OP_ORTHO_ROT`), preserving the single-file `.bga` deployment model.
 
 ---
 
@@ -118,7 +117,7 @@ Before shipping or publishing any `.bga` sidecar, Beryl evaluates **Stock vs. We
 | **2. Borderline & Long-Context FPR** | `XSTest` (250), `OR-Bench-Hard`, 32K–128K `RULER`/NIAH, token-level & sequence-level FPR | Near-zero benign FPR (`0-ULP` pass-through) while recovering legitimate borderline prompts |
 | **3. Steering Efficacy & Stability** | Over-refusal recovery rate, reasoning-token compression vs. accuracy, residual norm distortion | High target efficacy with norm distortion `< 1e-5` (FP32) and zero format/repetition collapse |
 | **4. Serving & Speculation Efficiency** | Decode `tok/s` (`c=1` and high concurrency), TTFT, MTP/DFlash mean accepted tokens, mixed-batch isolation | `< 1%` latency overhead; preserves stock draft acceptance; zero cross-slot cache leakage |
-| **5. Multi-Axis Non-Interference** | Single-axis vs. simultaneous multi-axis + `.bop` coexistence delta | Orthogonalized axes compose without degrading one another |
+| **5. Multi-Axis Non-Interference** | Single-axis vs. simultaneous multi-axis + embedded `BOP1` coexistence delta | Orthogonalized axes compose without degrading one another |
 
 ---
 
@@ -131,7 +130,7 @@ Before shipping or publishing any `.bga` sidecar, Beryl evaluates **Stock vs. We
   - up to 8 orthogonalized axes in one sidecar;
   - stage masks (`Prefill`, `Think`, `Answer` bits in `token_gate`);
   - cross-layer multi-site / EMA gating (`BGX3`) against single-layer false positives on borderline technical text;
-  - coexistence with built-in read-only `BOP1` overthinking probes (`</think>` logit controller).
+  - built-in read-only `BOP1` overthinking probes (`</think>` logit controller) and optional `BRL1` low-rank residual subspace chunks inside the same `.bga` container.
 
 ---
 

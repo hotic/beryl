@@ -10,7 +10,7 @@ Zero-dependency standalone CUDA library implementing the BGA v1 / v2 / v3 residu
   - Strict **0-ULP zero-write bypass** on benign or gated-off tokens.
   - Graph-safe transactional hot-reload behind window leases (`BgaWinLease`) with immutable GPU pointers and fail-closed rollback poisoning on partial multi-GPU failures.
 - [`include/beryl/overthink_probe.hpp`](include/beryl/overthink_probe.hpp) & [`src/overthink_probe.cu`](src/overthink_probe.cu):
-  - Read-only multi-site `.bop` (`BOP1`) attention-tap z-score probes (`0-ULP` hidden states) + deterministic EMA/streak controller + 0-ULP reversible soft `</think>` logit bias.
+  - Read-only multi-site embedded `BOP1` attention-tap z-score probes (`0-ULP` hidden states) + deterministic EMA/streak controller + 0-ULP reversible soft `</think>` logit bias, loaded directly from `.bga` via `BERYL_BGA_PATH`.
 - [`include/beryl/think_boundary.hpp`](include/beryl/think_boundary.hpp):
   - Exact KMP prefix matcher for single-token and multi-token `</think>` boundary truncation under speculative decoding.
 - `tests/`: Standalone GPU parity binaries (`gated_activation_parity`, `overthink_probe_parity`).

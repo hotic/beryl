@@ -14,13 +14,15 @@ All Beryl execution backends execute the exact same `.bga` binary file and must 
 4. **Same-Batch Per-Request & Prefix-Cache Isolation**:
    Requests with different `token_gate` settings sharing a continuous batch MUST be isolated in prefix / RadixCache / paged SSD caches and speculative suffix pools so gated and ungated prefixes never cross-contaminate.
 5. **Speculative `</think>` Boundary Truncation**:
-   When stage-gated axes (`ThinkOnly` or explicit `StageMask`) or `.bop` controllers are active under speculative decoding, verification MUST truncate acceptance at `</think>` token boundaries so post-thinking answer tokens never execute under `GATE_IN_THINK`.
+   When stage-gated axes (`ThinkOnly` or explicit `StageMask`) or embedded `BOP1` controllers are active under speculative decoding, verification MUST truncate acceptance at `</think>` token boundaries so post-thinking answer tokens never execute under `GATE_IN_THINK`.
+6. **Fail-Closed Unknown or Unsupported Chunks**:
+   Every backend consumes single `.bga` files via `BERYL_BGA_PATH` (or `BERYL_BGA_MAP`) and MUST fail closed if an embedded chunk (such as `BRL1` on native C++/Metal/MLX backends) is not yet implemented by that backend.
 
 ## Supported Backends
 
-- [`common/`](common/include/beryl_common/bga_wire.hpp): Shared header-only C++20 BGA v1–v3 (`BGX3`) binary wire parser & validator reused across CUDA, Metal, and `llama.cpp`.
-- [`cuda/`](cuda/README.md): Standalone `libberyl_cuda` (BGA3 / `BGX3` 8-axis + `BOP1` read-only probe + 2 GPU parity binaries).
-- [`triton/`](triton/README.md): Fused Triton `BGX3` sidecar + zero-fork SGLang hook with 4-way `RadixCache` isolation + HuggingFace `attach_hf_layers()`.
+- [`common/`](common/include/beryl_common/bga_wire.hpp): Shared header-only C++20 `.bga` binary wire parser & validator (`BGA1-3`, `BGX3`, `BOP1`, `BRL1`) reused across CUDA, Metal, and `llama.cpp`.
+- [`cuda/`](cuda/README.md): Standalone `libberyl_cuda` (BGA3 / `BGX3` 8-axis + embedded `BOP1` read-only probe + 2 GPU parity binaries).
+- [`triton/`](triton/README.md): Fused Triton `BGX3` sidecar + zero-fork SGLang hook + HuggingFace `attach_hf_layers()` + `LowRankRuntime` & fused Triton `BRL1` custom ops.
 - [`vllm/`](vllm/README.md): Zero-fork out-of-tree `vLLM v1` plugin (`vllm.general_plugins` + `torch.library.custom_op` + `torch.compile` / CUDA Graph + Prefix-Cache isolation).
 - [`metal/`](metal/README.md): Apple Silicon Metal 4 `BGX3` kernels (BF16 / FP16 / FP32) + C++20 host loader + live GPU parity test.
 - [`mlx/`](mlx/README.md): Zero-fork Apple Silicon MLX backend (`mx.fast.metal_kernel` `BGX3`) for **`mlx-lm`**, **`mlx-vlm`**, and **`oMLX`** (multi-model routing + RAM/SSD Paged Prefix-Cache salt isolation + fail-closed ASGI middleware).

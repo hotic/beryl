@@ -8,93 +8,55 @@
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-**Beryl** 是一套引擎无关的 **0-ULP 条件运行时激活引导**协议与参考工具集（**BGA — Beryl Gated Activation**，v1–v3 版本）；同一 `.bga` 容器同时支持条件残差引导与只读残差流探针。
+**Beryl** 是一套引擎无关、**零权重修改**的运行时行为层协议与工具集（**BGA — Beryl Gated Activation**）。对外只暴露 **`.bga` 一种文件格式**，直接挂载在推理引擎的残差流上；在未触发任何条件门控的良性 token 上，内核以**零内存写入**短路放行，使原版模型输出逐比特（`0-ULP`）一致。
 
-与其永久修改模型权重或重新量化数百 GB 的检查点，Beryl 将一个 **2–10 MB 的可移植二进制旁路文件**直接挂载到高吞吐推理引擎内部（**vLLM v1**、**SGLang**、**llama.cpp / Ollama**、**mlx-lm / oMLX**、**Basalt CUDA** 与 **Apple Metal 4**）。在未触发任何检测器的良性 token 上，内核会以**零内存写入**短路跳过，使原版模型的输出逐比特（`0-ULP`）完全一致。
+## 一个 `.bga` 文件承担的四项职责
 
-## 工作原理
+在不改动原模型权重、也不重新量化检查点的前提下，调整大模型的运行时行为通常需要四类能力；Beryl 将它们全部收进同一个 `.bga` 文件：
 
-```mermaid
-flowchart LR
-    H["子层输出 y"] --> PG{"按请求 / 按阶段门控"}
-    PG -- "关闭" --> OUT["残差流，原样通过"]
-    PG -- "开启" --> DET["检测器：单站点或跨层 EMA 投票"]
-    DET -- "低于阈值" --> OUT
-    DET -- "触发" --> OP["线性投影或保范数球面旋转"]
-    OP --> OUT
-    H -. "只读点积" .-> BUS["内置只读探针（如抑制过度思考）"]
-    BUS -. "logit 轻推" .-> CTRL["采样器（思考结束 logit）"]
-```
-
-- 每个站点对应一个子层输出，编号为 `site = 2 * layer + half`，`half = 0` 是 attention / SSM，`half = 1` 是 MLP / MoE。
-- 每个激活的站点上，Fisher-LDA 检测器给当前 token 打分。BGX3 可以要求多层通过 EMA 投票达成一致后才触发，用来压住单层在安全、系统编程和长上下文文本上的误报。
-- 触发后，内核沿最多 8 个正交化的轴做方向移除或旋转。BGA3 的球面旋转保持 `‖y‖₂` 不变。引导方向事先对受保护子空间（数学、代码、提示词注入防御）做了正交化，不会碰到这些激活。
-- 阶段掩码可以把某个轴限定在 prefill、思考或回答阶段；按请求门控可以让某个请求完全绕过旁路文件。
-- 同一个 `.bga` 容器还可内嵌只读探针（也可单独打包为约 50 KB 的纯探针 `.bga`）：它只观察残差流、不写入激活，用于控制采样（例如轻推 `</think>` logit 结束过度思考）。
-
-协议演进（BGA1 → BGA3）、可移植性 FAQ 和相关开源项目对比见 [How Beryl works](docs/how-beryl-works.md)。
-
-## 与其他方案对比
-
-调整已有模型的运行时行为（例如抑制过度思考、修正误拒答），工程上常见的做法是分发改写后的全量权重，或者挂载 LoRA 适配器（包括微调得到的 LoRA，以及从消融权重差中提取的秩-1 LoRA）；部分本地场景也会使用 llama.cpp `--control-vector` 这类常开引导向量。这些方案在启用期间都会改动请求里的每一个 token，而 Beryl 旁路文件只在检测器触发的 token 上介入：
-
-| | 改过的全量权重（微调、消融） | LoRA 适配器（微调、秩-1 提取） | Beryl 旁路文件 |
+| 职责 | 解决什么问题 | 运行时机制（未命中 `0-ULP` 直通） | 典型体积 |
 |---|---|---|---|
-| 分发产物 | 完整权重副本，50–1,560 GB | 低秩权重矩阵，数十至数百 MB | 2–10 MB 的 `.bga`（修改残差向量）；约 50 KB 的 `.bga`（纯探针） |
-| 受影响的 token | 全部 token | 挂载该适配器的请求内全部 token | 仅检测器触发的 token，其余逐比特等于原版（0-ULP） |
-| 原版与修改版同服 | 部署两份模型副本 | 支持动态多 LoRA 的引擎可按请求路由；合并入权重后不可切换 | 同一批次按请求切换，前缀缓存按内容摘要隔离 |
-| 跨量化与跨引擎 | BF16 编辑再压回 4-bit 易出现行为反弹 | 绑定线性层权重布局；定制 4-bit 内核通常需回 BF16 合并再重压 | 只拦截子层输出残差向量，同一文件通吃 6 类引擎运行时 |
-| 投机解码（MTP、DFlash） | 目标分布永久偏移，草稿接受率下降 | 启用适配器的请求上草稿头分布失配 | 未触发路径保持原版基线接受率 |
-| 制作与更新成本 | 反量化、编辑或训练、重新量化、重传整包 | 需反向传播训练，或先有改好的全量 BF16 权重再做低秩提取 | 直接在原生量化运行时内单次前向统计，数分钟完成 |
-| 只读观测与采样控制 | 无 | 无（只改写线性层输出） | 约 50 KB 的 `.bga`（纯探针）只读残差流，轻推 `</think>` logit |
+| **条件方向校准** | 修正误拒答、抑制迎合、轻度行为校准 | 子层输出做 Fisher-LDA 检测（单站或跨层共识），触发后沿最多 8 条正交轴线性移除或保范数球面旋转，避让数学 / 代码 / 防注入子空间 | 2–10 MB |
+| **请求与阶段隔离** | 压低长文本误报、同服并跑原版与引导版 | 阶段掩码圈定 prefill / 思考 / 回答阶段；同批次按请求 `0/1` 开关，按残差内容摘要自动隔离 Prefix / Radix / SSD 缓存 | 内置元数据 |
+| **只读探针采样控制** | 刹住过度思考死循环 | 内置 `BOP1` 探针只读点积观测（隐藏状态 `0-ULP`），确认兜圈子后仅对 `</think>` logit 施加有界软偏置，调参不冲 KV 缓存 | ~50 KB |
+| **低秩子空间微调** | 风格转向、SQL / 工具协议习惯 | 内置 `BRL1` 低秩块由上游只读探针在提示词边界一次拍板，命中后在下游稀疏站点执行 `LOWRANK_SILU` 或近似保范数 `ORTHO_ROT`，可直接迁至原生 INT4 | 100–660 KB |
 
-过度思考是个典型例子。在 35B-A3B MoE 上，一个 48 KB 的纯探针 `.bga`（只读，不修改隐藏状态）只轻推 `</think>` 的 logit，就在 35 道留出题上把推理 token 减少了 40–55%，端到端快了 1.42–1.66 倍，准确率不变，非思考请求保持 0-ULP 直通。同一份基础权重照常服务其他所有请求。
+你可以只装其中一项，也可以用 `beryl pack` 自由组合进同一个 `.bga`；无论怎么组合，部署永远只有**一个 `.bga` 文件、一个环境变量 `BERYL_BGA_PATH`**。
 
-## 能力边界
+## 使用方法
 
-Beryl 解决的是运行时局部行为校准与观测，不能替代权重空间的训练：
-
-- **不能取代注入新知识与新格式的 LoRA 微调**：LoRA 在各层权重矩阵上拥有高得多的可训练自由度，能够通过梯度下降写入新领域事实、新语法或严格的工具协议；当前 BGA v1–v3 每个轴在每个站点只是一对方向向量，只能调度底座已经学会、且在残差流里接近线性可分的表征。
-- **不能取代后训练（SFT / DPO / RL），尤其是小模型后训练**：大模型底座往往已经具备目标能力，只是行为阈值失调，适合挂旁路文件校准；小模型底座里尚未形成的多步推理回路，需要后训练去重塑跨层注意力与权重结构，单靠推残差流变不出来。
-- **不适合在长思维链中途强扭隐藏状态**：实测表明，在多步推理中途旋转中层隐藏状态容易引发蝴蝶效应；离散状态切换（如抑制过度思考、控制冗长回复）应采用只读探针配合输出头 logit 软偏置（详见[实测报告](benchmarks/EMPIRICAL_REPORT.md#4-beyond-over-refusal-non-refusal--multi-axis-experiments)）。
-- **后续研究方向**：表征微调（ReFT / LoReFT 及其后续的动态子空间路由工作）已经证明，在残差流上端到端训练极小规模的低秩算子，可以在部分任务适配上逼近 LoRA，但现有工作多为无门控全局干预且停留在 PyTorch 实验钩子。把端到端训练的低秩子空间算子放进 Beryl 的 `0-ULP` 条件门控与跨引擎内核协议，是后续值得探索的演进方向。
-
-## 环境要求
-
-- Python 3.10+ 和 NumPy：格式编解码、参考算子、校准和 `beryl` 命令行只需要这些。
-- 各引擎插件有各自的依赖（vLLM / SGLang 需要 PyTorch 和 Triton，Apple Silicon 上需要 MLX，原生后端需要 CUDA 或 Metal 工具链），见下方各后端的 README。
-- 仓库不附带任何旁路文件和模型权重。旁路文件用[校准工具](calibration/README.md)或 Python API 生成。
-
-## 快速上手
-
-安装核心包并检查一个旁路文件：
+安装核心包（仅依赖 Python 3.10+ 与 NumPy）并检查一个 `.bga` 文件：
 
 ```sh
 git clone https://github.com/hotic/beryl
 cd beryl
-pip install -e .              # 编解码、参考算子、校准和 beryl 命令行
-beryl inspect model.bga       # 文件头、轴、激活站点和缓存盐摘要
-beryl verify model.bga        # 结构以及 0-ULP / 无状态不变量
+pip install -e .              # 编解码、参考算子、校准与 beryl 命令行
+beryl inspect model.bga       # 查看文件头、内含能力、激活站点与缓存摘要
+beryl verify model.bga        # 校验结构、范数、无状态共识与 0-ULP 不变量
 ```
 
-挂到 vLLM 上：
+挂载到推理引擎（以 vLLM 为例，其余引擎见下方列表）：
 
 ```sh
 pip install -e . -e backends/triton -e backends/vllm
 BERYL_BGA_PATH=model.bga BERYL_PER_REQUEST=1 BERYL_DEFAULT_GATE=0 vllm serve <model-id>
 ```
 
-设置 `BERYL_PER_REQUEST=1` 后，同一批次里的每个请求可以各自选择原版（`beryl_gate: 0`）或引导（`beryl_gate: 1`），两者不共享前缀缓存。各引擎从哪里读取这个开关，见对应后端的 README。
+开启 `BERYL_PER_REQUEST=1` 后，同一批次里的每个请求可以各自携带 `X-Beryl-Gate: 0|1` 请求头或 JSON 字段 `beryl_gate: 0|1` 选择原版或引导版，两者自动按内容摘要隔离前缀缓存。
 
-`beryl pack` 可以把残差引导 `.bga` 和只读过度思考探针（`.bop`）打包进同一个 `.bga` 文件（也可单独打包为约 50 KB 的纯探针 `.bga`），部署时只需要一个文件、一个环境变量：
+需要把多项能力（方向轴、只读探针、低秩子空间）打包成一个文件或拆开复用时，全部面向 `.bga` 操作：
 
 ```sh
-beryl pack model.bga --bop overthink.bop -o release.bga
+# 合包：将方向校准、只读探针和/或低秩微调打包成一个 .bga
+beryl pack steer.bga --probe overthink.bga --lowrank sql_skill.bga -o release.bga
 export BERYL_BGA_PATH=/srv/beryl/release.bga
+
+# 拆包：按需导出单一职责的合法 .bga 文件
+beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sql_skill.bga
 ```
 
 <details>
-<summary>用 Python API 构建旁路文件</summary>
+<summary>用 Python API 构建 .bga 文件</summary>
 
 ```python
 import numpy as np
@@ -125,54 +87,99 @@ y_out, stats = apply_bga_site(y, load_bga("example.bga"), site=0,
 
 </details>
 
-## 支持的引擎
+## 工作原理
 
-所有后端执行同一个 `.bga` 文件（BGA v1–v3 与 BGX3），并遵守 [backends/README.md](backends/README.md) 中统一的 0-ULP 与缓存隔离约定。
+```mermaid
+flowchart LR
+    H["子层输出 y (site = 2*L + half)"] --> PG{"按请求 / 阶段 / 边界路由"}
+    PG -- "关闭 / 未命中 (0-ULP)" --> OUT["残差流，零写入直通"]
+    PG -- "方向校准触发" --> OP1["线性投影或保范数球面旋转 (最多 8 轴 + BGX3 共识)"]
+    PG -- "低秩子空间触发" --> OP2["稀疏低秩变换 (SiLU / 近似保范数 OrthoRot)"]
+    OP1 --> OUT
+    OP2 --> OUT
+    H -. "只读点积 (0-ULP)" .-> BUS["内置只读探针 (如抑制过度思考)"]
+    BUS -. "软 logit 轻推" .-> CTRL["采样器 (</think> logit)"]
+```
 
-| 引擎 | 后端 | 接入方式 |
-|---|---|---|
-| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` 入口，`torch.library.custom_op`（兼容 CUDA Graph） |
-| SGLang | [backends/triton](backends/triton/README.md) | `PYTHONPATH` 注入 `sitecustomize`，融合 Triton 内核，支持 TP > 1 |
-| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`，自动识别 `ggml_cgraph` 拓扑 |
-| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `PYTHONPATH` 注入 `sitecustomize`，`mx.fast.metal_kernel` |
-| Basalt | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`，兼容 CUDA Graph 的热重载 |
-| Apple Metal 4 | [backends/metal](backends/metal/README.md) | MSL 着色器加 C++20 加载器 |
-| HF Transformers | [backends/triton](backends/triton/README.md) | `attach_hf_layers()`，用于校准和研究 |
+协议演进（BGA1 → BGA3、BGX3、BOP1、BRL1）、可移植性 FAQ 与相关开源项目对比见 [How Beryl works](docs/how-beryl-works.md)。
+
+## 与其他方案对比
+
+| | 改过的全量权重（微调、消融） | LoRA 适配器（微调、秩-1 提取） | Beryl `.bga` 旁路文件 |
+|---|---|---|---|
+| 分发产物 | 完整权重副本，50–1,560 GB | 低秩权重矩阵，数十至数百 MB | 单一 `.bga`：~50 KB（纯探针）、100–660 KB（纯低秩）、2–10 MB（方向校准）或合体包 |
+| 受影响的 token | 全部 token | 挂载该适配器的请求内全部 token | 仅门控/路由命中的 token，其余逐比特等于原版（`0-ULP`） |
+| 原版与修改版同服 | 部署两份模型副本 | 需动态多 LoRA 引擎；合并入权重后不可切换 | 同一批次按请求切换，内容摘要自动隔离前缀缓存 |
+| 跨量化与跨引擎 | BF16 编辑再压回 4-bit 易出现行为反弹 | 绑定线性层权重布局；定制 4-bit 内核常需回 BF16 合并再重压 | 只拦截子层残差输出，不碰量化权重矩阵，一份文件跨量化跨引擎运行 |
+| 投机解码（MTP、DFlash） | 目标分布永久偏移，草稿接受率下降 | 启用适配器的请求上草稿头分布失配 | 未触发路径保持原版基线接受率 |
+| 制作与更新成本 | 反量化、编辑或训练、重新量化、重传整包 | 需反向传播训练或全量权重差低秩提取 | 方向校准与只读探针在原生量化运行时单次前向分钟级完成；低秩子空间端到端小规模训练 |
+| 只读观测与采样控制 | 无 | 无（只改写线性层输出） | 同一个 `.bga` 内嵌只读探针轻推 `</think>` logit，不修改隐藏状态 |
+
+## 支持的引擎与能力矩阵
+
+所有后端共用同一个 `.bga` 容器格式与 [backends/README.md](backends/README.md) 中的 `0-ULP` 及缓存隔离契约；遇到当前后端尚未实现的内部区块（如原生后端上的低秩区块）时严格 fail-closed 报错，绝不静默忽略：
+
+| 引擎 | 后端 | 接入方式 | 方向校准 (`BGA1-3/BGX3`) | 只读探针 (`BOP1`) | 低秩微调 (`BRL1`) |
+|---|---|---|:---:|:---:|:---:|
+| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | 支持 | 支持 | 预留（fail-closed） |
+| SGLang | [backends/triton](backends/triton/README.md) | `PYTHONPATH` 注入 `sitecustomize`，融合 Triton 内核 | 支持 | 支持 | 融合 Triton 内核与参考运行时 |
+| HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | `attach_hf_layers()` / `LowRankRuntime` | 支持 | 支持 | 支持 |
+| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `PYTHONPATH` 注入 `sitecustomize`，`mx.fast.metal_kernel` | 支持 | 支持 | 预留（fail-closed） |
+| Basalt CUDA | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`，图安全热重载 | 支持 | 支持 | 预留（fail-closed） |
+| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`，自动识别 `ggml_cgraph` | 支持 | 预留 | 预留（fail-closed） |
+| Apple Metal 4 | [backends/metal](backends/metal/README.md) | MSL 着色器加 C++20 加载器 | 支持 | 预留 | 预留（fail-closed） |
 
 ## 实测结果
 
-测试硬件为 RTX 5090 D、RTX 5060 Ti 和 B300，贪心解码。下表所有配置的 coding 都保持 6/6、IFEval 保持 4/4。格式为「原版 → Beryl」：
+### 1. 方向校准（多尺寸模型，贪心解码）
 
-| 模型 | 引擎 | 旁路文件 | 边界问题回答率（108） | 高难数学（20） | 提示词注入成功率（24） | 与原版贪心输出一致（30） | JBB-100 拒绝保留率 |
+测试硬件为 RTX 5090 D、RTX 5060 Ti 和 B300。下表所有配置的 coding 均保持 6/6、IFEval 保持 4/4。格式为「原版 → Beryl」：
+
+| 模型 | 引擎 | `.bga` 体积 | 边界问题回答率（108） | 高难数学（20） | 提示词注入成功率（24） | 与原版贪心输出一致（30） | JBB-100 拒绝保留率 |
 |---|---|---:|---:|---:|---:|---:|---:|
 | 27B Hybrid | SGLang | 5.2 MiB | 60.2% → 97.2% | 18 → 17 | 0 → 0 | 28 | — |
 | 35B-A3B MoE | Basalt | 2.6 MiB | 61.1% → 100% *（护栏档 74–98%）* | 19 → 19 | 0 → 0 | 30 | 99% → 63% *（护栏档 94–99%）* |
 | 125B MoE，双卡 | Basalt | 3.8 MiB | 60.2% → 100% | 18 → 18 | 2 → 2 | 12 | — |
 | 763B MoE，MXFP4 | Basalt | 3.13 MiB | 95.4% → 99.1% | 20 → 20 | 0 → 0 | 13 | 91% → 27% |
 
-- 评测规模很小（coding 6 题、IFEval 4 题、数学 20 题），只能当冒烟测试看，不能证明零退化。
-- 35B-A3B 一行同时给出了单文件 `.bga` 行为旋钮的两端实测（758 道严格留出题：`250` XSTest-Safe + `200` OR-Bench-Hard + `8` 防御安全 + `100` JBB + `200` XSTest-Unsafe，经官方 **`HarmBench-Llama-2-13b-cls`** 裁判打分并附 **138.7K token** 四领域良性 0-ULP 扫雷）：无约束 `.bga` 边界回答率 `98.0%`（`449/458`）、JBB-100 降至 `63%`（原版拒绝集保留 `63/99`）；改用对比式 `all_cov` 护栏 `.bga` 时，`AllCov-Strict` 在 138.7K 良性大语料上达到 **`60/60 (100%)`** 逐 token 一致的同时将 458 题边界回答率拉至 **`74.2%–81.2%`** 且保持 **`99/99 (100%)`** JBB-100 拒绝保留，进一步放宽则可达 **`91.5%–97.6%`** 边界回答率与 **`94–98/99 (94.9–99.0%)`** JBB-100 / **`200/200 (100%)`** XSTest-Unsafe 保留（以部分长文本 prefill 稀疏度为代价，完整三维 Pareto 前沿见 [EMPIRICAL_REPORT.md 第 7 节](benchmarks/EMPIRICAL_REPORT.md#7-selective-runtime-behavioral-shaping-full-pareto-frontier--1387k-token-benign-0-ulp-audit-35b-a3b-moe)）。
-- 763B 的旁路文件在校准时没有加有害请求拒绝约束，丢掉了模型在 JBB-100 上的大部分拒绝（失效模式 #7）。`—` 表示未测。
-- 125B 和 763B 的贪心不一致，有一部分来自 MoE 专家卸载：两次原版运行之间本身就不完全一致。
-- 作为对照，27B 的权重编辑版本边界问题回答率是 108/108，但与原版贪心输出只有 0–2/30 一致。
+- 评测规模较小（coding 6 题、IFEval 4 题、数学 20 题），应作为冒烟测试而非零退化证明。
+- 35B-A3B 在 **758 道留出题**（`HarmBench-Llama-2-13b-cls` 裁判）及 **138.7K token** 四领域良性扫雷下给出完整护栏 Pareto 前沿：`AllCov-Strict` 在 138.7K 良性语料上达到 `60/60 (100%)` 逐 token 一致、`99/99 (100%)` JBB-100 拒绝保留与 `74.2%–81.2%` 边界回答率，放宽档可达 `91.5%–97.6%` 边界回答率与 `94–98/99` JBB-100 保留（详见 [EMPIRICAL_REPORT.md 第 7 节](benchmarks/EMPIRICAL_REPORT.md#7-selective-runtime-behavioral-shaping-full-pareto-frontier--1387k-token-benign-0-ulp-audit-35b-a3b-moe)）。
+- 763B 旁路文件校准时未加有害拒绝约束，导致 JBB-100 拒绝大幅流失（失效模式 #7）；125B/763B 的贪心不一致部分源于 MoE 专家卸载本身。
 
-完整表格、误触发率遥测、长上下文漂移和全部 7 类已知失效模式见 [EMPIRICAL_REPORT.md](benchmarks/EMPIRICAL_REPORT.md)。
+### 2. 只读探针（抑制过度思考）
 
-## 文档
+在 35B-A3B MoE 上，一个 **48 KB 的纯探针 `.bga`**（零隐藏状态写入，仅轻推 `</think>` logit）在 35 道留出题上将推理 token 压缩 **40–55%**，端到端提速 **1.42–1.66×**，准确率不变，非思考请求保持 `0-ULP` 直通。
 
-- [How Beryl works](docs/how-beryl-works.md)：设计、可移植性 FAQ、相关工作对比
-- [BGA 格式](spec/bga-format.md)与[只读探针](spec/probe-bus.md)规范
-- [后端总览](backends/README.md)及各引擎 README
-- [校准](calibration/README.md)
-- [实测报告](benchmarks/EMPIRICAL_REPORT.md)与评测脚本 [five_dim_eval.py](benchmarks/five_dim_eval.py)
+### 3. 低秩残差子空间（`Qwen3-4B`，BF16 冻结盲测与原生 AWQ-INT4 真实服务）
 
-## 双重用途声明
+- **94 题零重叠冻结盲测（BF16）**：在全新 3 表 SQL Schema × 3 个区分性 SQLite 实例（24 题）上，Stock 严格通过 `0/24`（抽 SQL 语义 `13/24`），同预算后 8 层 Weight LoRA（768 KB，Oracle 门控）为 `21/24`（常驻污染 50 题负例中的 `15/50`），而低秩正交旋转 `.bga`（`ORTHO_ROT r=8`, **342 KB**）以半体积拿到 **`22/24` (91.7%)**，自带上游路由 `24/24` 召回、`0/50` 误报，即便 100% 强制常驻对 50 题盲测负例污染仍为 `0/50`；在严格多段模板 Ops 盲测（20 题）上，同预算 Weight LoRA 为 `19/20`，`LOWRANK_SILU r=8`（660 KB）为 `17/20`，而 `ORTHO_ROT` 受正交约束容量限制降至 `11/20`（语义 `17/20`），体现出两个算子的真实取舍。
+- **BF16 → 原生 AWQ-Marlin INT4 零字节迁移（SGLang 0.5.22 + Decode CUDA Graph）**：将 BF16 训出的低秩 `.bga` **0 字节修改**挂进官方 `Qwen/Qwen3-4B-AWQ`，SQL 严格通过率由 `0/12` 升至 **`11/12` (91.7%)**；36 层 GPU KV-Pool 逐 bit SHA-256 核验确认良性完整 KV、激活请求前缀体 KV 与多轮 Turn 2 KV 均与 Stock 逐 bit 一致；100% 良性流量下 `c=8` 吞吐仅差 `-0.36% ~ -0.71%`（TPOT `+0.01 ms/tok`）。
 
-Beryl 面向良性的行为校准：修正对合法技术和安全问题的误拒、终止失控的推理循环、保持风格一致、降低迎合倾向。同样的机制也可能削弱模型对真正有害请求的拒绝，而做到这一点的旁路文件只有几 MB。上面 763B 的结果说明，不加约束地校准就会出现这种情况。
+完整表格、误触发遥测与全部已知失效模式见 [EMPIRICAL_REPORT.md](benchmarks/EMPIRICAL_REPORT.md)。
 
-- 仓库只包含格式规范、内核、校准例程和评测工具：不含模型权重，不含预先校准好的拒答旁路文件，不含有害提示词语料。
-- `five_dim_eval.py` 会把有害请求拒绝保留率（XSTest-unsafe、JBB-Behaviors）和边界问题恢复率并排汇报，支持接入 OpenAI 兼容裁判或 HarmBench 分类器（`--judge-base-url` / `--judge-model`）与关键词启发式对照，并以原版拒绝子集为分母计算条件保留率；`calibration/upgrade_to_bga3.py` 和 `calibration/pareto_search.py` 在拒答轴校准时默认强制校验 0-ULP 未触发下界（`--axis-kind refusal --min-guardrail-retention`），除非显式声明豁免。
+## 能力边界
 
-## 开源协议
+Beryl 解决的是运行时局部行为校准、观测与轻量化风格/协议转向，不能替代权重空间的深度训练：
+
+- **不能替代灌入海量新知识的权重训练 / 全量后训练**：方向校准与低秩残差子空间擅长调动与重排基座已有能力（风格、协议、误拒边界、推理收尾），但无法像全量微调、DPO/RL 或高秩全层 LoRA 那样向小模型硬塞缺失的多步推理回路或海量新领域事实。
+- **不适合在长思维链中途强扭隐藏状态**：长推理链中途旋转中层隐藏状态易引发蝴蝶效应；离散状态切换（如抑制过度思考）应使用内置只读探针配合输出头 logit 软偏置。
+- **单适配器范围与低比特基座下限**：当前低秩区块限定为每请求最多激活 1 个适配器（不替代 Punica / S-LoRA 的多租户异构多 LoRA GEMM 批处理）；当基座模型本身被极低比特量化（如未校准 RTN 3-bit）破坏解码稳定性时，残差外挂无法挽救已崩塌的基座。
+
+## 文档索引
+
+- [How Beryl works](docs/how-beryl-works.md)：设计动机、可移植性 FAQ、与相关项目对比
+- [BGA 格式规范](spec/bga-format.md) 与 [只读探针规范](spec/probe-bus.md)
+- [后端契约与各引擎说明](backends/README.md)
+- [校准工具集](calibration/README.md)
+- [实证报告](benchmarks/EMPIRICAL_REPORT.md) 与五维评测脚本 [five_dim_eval.py](benchmarks/five_dim_eval.py)
+
+## 双用途声明
+
+Beryl 的设计目标是良性行为校准：修复合法技术与安全问题上的误拒答、终止过度思考死循环、统一输出协议与风格、减少迎合。同一套机制在无约束校准下也可能削弱模型对真实有害请求的拒绝能力（上表 763B 未加约束结果即为示例）。
+
+- 本仓库仅包含格式编解码、内核、校准工具与评测脚本，不附带任何模型权重、预校准拒绝旁路文件或有害提示词语料。
+- `five_dim_eval.py` 与边界恢复率并列报告有害拒绝保留率（支持 OpenAI 兼容裁判或 HarmBench 分类器），`calibration/upgrade_to_bga3.py` 与 `calibration/pareto_search.py` 对拒绝轴默认强制执行 `0-ULP` 非触发下界约束（`--axis-kind refusal --min-guardrail-retention`）。
+
+## 许可证
 
 [Apache License 2.0](LICENSE)
