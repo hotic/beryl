@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "beryl"
 version = "0.1.0"
-description = "Engine-agnostic, 0-ULP runtime-gated activation steering and residual-stream probe protocol (BGA v1-v3)."
+description = "Portable 0-ULP runtime behavior layer for large language models (.bga)."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

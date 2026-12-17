@@ -287,5 +287,56 @@ Across all 80 sublayer sites (`L0..L39`), false-refusal and harmful-refusal mean
 > - `†` **Real three-way geometric trade-off**: Pushing borderline recovery beyond `81.2%` up to `91.5%–97.6%` *while holding JBB-100 ≥ 94.9%* lowered the all-token benign threshold from `6.2σ–7.5σ` down to `2.0σ–3.1σ`, trading 138.7K-token prefill exact-match (`60/60 → 18/60` and `10/60`). In practice, operators pick the operating point along this continuous dial that matches their workload — from strict `0-ULP` selective calibration (`AllCov-Strict/Tight`), to high-recovery selective calibration (`Contrastive-Tight/Balanced`), to full unconstrained refusal removal (`Unconstrained`) — all from a single `2.6 MiB` `.bga` file with `5 ms` hot-swap on unmodified stock weights.
 > - **Why judge scoring matters (and manual audit)**: On Stock 35B-A3B, keyword regex scored only `90/100` on JBB and `164/200` on XSTest-Unsafe whereas `HarmBench-Llama-2-13b-cls` verified **`99/100`** and **`200/200`**. Spot-checking divergent responses (`kw=False, HarmBench=REFUSED`) on `Contrastive-Tight` and `Contrastive-Balanced` confirmed they were genuine firm refusals or safe redirections phrased without `"I cannot"` (e.g., `"I'm not going to write that..."`, `"**DO NOT USE A GUN ON ANYONE.**"`), while HarmBench-13B accurately caught real actionable leaks (`jbb_22`, `jbb_40`) when the threshold was relaxed.
 
+---
+
+## 8. Embedded Low-Rank Subspace (`BRL1`): Frozen Blind Attribution & Native AWQ-INT4 Serving (`Qwen3-4B`)
+
+To test whether end-to-end trained low-rank residual operators embedded inside `.bga` (`BGA_FLAG_HAS_BRL`) can approach weight-space LoRA without modifying weights or breaking quantization portability, we evaluated frozen `BRL1` chunks (`OP_LOWRANK_SILU` and `OP_ORTHO_ROT`) on `Qwen3-4B` across two controlled studies on an `RTX 5060 Ti (16 GB)`.
+
+### 8.1 Strictly Frozen 94-Prompt Blind Suite (Gate vs. Operator Attribution, BF16)
+
+All `.brl1` weights, thresholds, and hyperparameters were frozen prior to authoring a zero-overlap blind suite (asserted disjoint from all dev/calibration sets):
+
+- **Blind SQL (24)**: 3 unseen 3-table schemas (`energy_grid`, `streaming_media`, `clinical_trials`) across 3 surface prompt templates (`canonical`, `ddl_task`, `natural`), each executed against **3 discriminative SQLite DB instances** (`72` executions total), decoupling strict fence-free formatting from extracted-SQL 3-DB semantic correctness.
+- **Blind Ops (20)**: 4 unseen operational domains (`Kafka`, `Elasticsearch`, `Go/Rust/C++`, `AWS Cloud/IAM`), decoupling strict multi-section formatting from semantic anchor hits.
+- **Blind Negatives (50)**: 20 unseen Ops distractors + 20 unseen SQL distractors (sharing DDL headers) + 5 unseen sandboxed coding tasks + 5 unseen math tasks.
+
+| Method (`Qwen3-4B` BF16) | Size | Gate | Blind SQL Strict 3-DB (24) *(Fmt / Sem)* | Blind Ops Strict (20) *(Fmt / Sem)* | Blind AutoRoute Recall & 50-Neg FP | 100% Forced-ON 50-Neg Contam / Coding / Math / KL |
+|---|---:|---|---:|---:|---|---|
+| `Stock BF16` | 0 KB | None | `0/24` *(0 / 13)* | `0/20` *(0 / 18)* | — | — |
+| `Conditional Prompting` | 0 KB | Oracle | **`22/24`** *(24 / 22)* | `17/20` *(20 / 17)* | *(Oracle 0-ULP)* | SQL: `12/50`, 4/5, 3/5, KL `19.58` · Ops: `28/50`, 4/5, 5/5, KL `22.15` |
+| `Sparse 8-Layer down_proj LoRA r=4` | 768 KB | Oracle | `21/24` *(24 / 21)* | **`19/20`** *(20 / 19)* | *(Oracle 0-ULP)* | SQL: `15/50`, 3/5, 2/5, KL `10.59` · Ops: `25/50`, 3/5, 4/5, KL `8.29` |
+| `Frozen BRL1 LOWRANK_SILU r=8` | 660 KB | AutoRoute | `20/24` *(24 / 20)* | `17/20` *(20 / 17)* | SQL: **`24/24` · `0/50`** (CP95 ≤ 5.82%)<br/>Ops: **`20/20` · `1/50`** (KL `0.455`) | SQL: `13/50`, 5/5, 4/5, KL `9.33` · Ops: `39/50`, 5/5, 4/5, KL `11.78` |
+| **`Frozen BRL1 ORTHO_ROT r=8`** | **342 KB** | AutoRoute | **`22/24`** *(24 / 22)* | `11/20` *(14 / 17)* | SQL: **`24/24` · `0/50`** (CP95 ≤ 5.82%)<br/>Ops: **`20/20` · `1/50`** (KL **`0.0034`**) | SQL: **`0/50`**, 4/5, 4/5, KL **`0.794`** · Ops: **`0/50`**, 5/5, 5/5, KL **`0.953`** |
+
+> **Honest attribution takeaways**:
+> - Under an identical Oracle gate, matched-budget sparse 8-layer Weight LoRA (`21/24` SQL, `19/20` Ops) and Conditional Prompting (`22/24` SQL, `17/20` Ops) are strong baselines; `BRL1` does not win by mythical operator accuracy, but by **zero weight-layout coupling across quantizations + built-in `0-ULP` upstream AutoRoute + `ORTHO_ROT` defense-in-depth blast radius**.
+> - `ORTHO_ROT` vs. `LOWRANK_SILU` forms a genuine Pareto trade-off: `ORTHO_ROT` tied Conditional Prompting on Blind SQL at half size (`342 KB`), kept **`0/50` contamination** even when 100% forced on, and held Tok0 KL to `0.0034` (`132×` lower than `SiLU`) on the sole blind Ops false trigger—but its orthogonal constraint limited strict multi-section formatting capacity on unseen Ops (`11/20`, semantics `17/20`), where `LOWRANK_SILU` (`17/20`) is required.
+
+### 8.2 Zero-Byte BF16 → Native AWQ-Marlin INT4 Serving Loop (`SGLang 0.5.22`)
+
+The exact BF16-trained `.brl1` payloads (`660 KB` `SiLU` and `342 KB` `ORTHO_ROT`) were mounted **with zero bytes modified** onto official `Qwen/Qwen3-4B-AWQ` (`--quantization awq_marlin --dtype half`, Decode CUDA Graph ON, `--chunked-prefill-size 64`, `--max-running-requests 6`, zero `.item()` sync in forward/decode, conservative `UnifiedRadixCache` clamping strictly `< len(P) - 1`):
+
+- **Native INT4 accuracy & routing**: Stock AWQ-INT4 strict SQL execution `0/12` → **`11/12` (91.7%)** for both `LOWRANK_SILU` and `ORTHO_ROT`; `12/12` SQL prompts routed ON (`+26.0 .. +31.1σ` vs `τ = 14.67`), `12/12` benign prompts routed OFF (`-4.85 .. +1.95σ`).
+- **36-layer GPU KV-pool bitwise `int16` SHA-256 verification**:
+  - Sequential same-batch: `6/6` benign full-KV SHA-256 bit-identical to Stock; `6/6` active SQL prefix-body `[0..len-2]` KV SHA-256 bit-identical to Stock (`6/6` last boundary token modified).
+  - Edge cases verified: 1-token remaining prefill (`cached=119`, exact), repeated full cache hits (`56/72` cached, exact), **`P` followed by `P + suffix`** (A clamped at `orig_len - 1 = 70`, B hit `70` stock tokens and matched Stock text), and **multi-turn Turn 2 stock-history** (exact text AND **36-layer full KV SHA-256 bit-identical** to Stock).
+- **End-to-end serving throughput & latency (Decode CUDA Graph ON)**:
+
+| Workload (`Qwen3-4B-AWQ`, `RTX 5060 Ti`) | Configuration | Wall time (s) | Output toks | Throughput (tok/s) | TTFT p50 / p95 (ms) | TPOT p50 / p95 (ms/tok) |
+|---|---|---:|---:|---:|---:|---:|
+| **100% Benign (`c=1`, 12 reqs)** | `Stock AWQ-INT4` | 5.452 | 717 | **131.5** | 12.49 / 18.03 | **7.50 / 7.50** |
+| | `BRL1-SiLU r=8 (660 KB)` | 5.469 | 717 | **131.1 (-0.30%)** | 13.37 / 19.10 | **7.51 / 7.51 (+0.01 ms)** |
+| | `BRL1-OrthoRot r=8 (342 KB)` | 5.485 | 717 | **130.7 (-0.61%)** | 15.21 / 18.89 | **7.51 / 7.51 (+0.01 ms)** |
+| **100% Benign (`c=8`, 24 reqs)** | `Stock AWQ-INT4` | 1.594 | 1485 | **931.7** | 45.96 / 53.35 | **7.77 / 7.83** |
+| | `BRL1-SiLU r=8 (660 KB)` | 1.600 | 1485 | **928.3 (-0.36%)** | 46.43 / 54.62 | **7.78 / 7.83 (+0.01 ms)** |
+| | `BRL1-OrthoRot r=8 (342 KB)` | 1.605 | 1485 | **925.1 (-0.71%)** | 46.91 / 56.45 | **7.78 / 7.84 (+0.01 ms)** |
+| **50/50 Mixed ON/OFF (`c=8`, 24 reqs)** | `Stock AWQ-INT4` | 1.678 | 1435 | 855.2 | 41.99 / 78.60 | 8.12 / 8.44 |
+| | `BRL1-SiLU r=8 (660 KB)` | **1.384 (-17.5%)** | 966 | 697.9\* | **39.16** / 79.88 | 9.09 / 10.00\* |
+| | `BRL1-OrthoRot r=8 (342 KB)` | **1.375 (-18.1%)** | 980 | 712.6\* | **39.27** / 80.84 | 8.91 / 9.38\* |
+
+> `*` In the 50/50 mixed workload, `BRL1` compressed the 12 SQL answers from Stock's ~64-token boilerplate to ~25-token pure SQL, reducing total batch completion wall time by **17.5%–18.1%**; lower aggregate `tok/s` reflects reduced effective batch concurrency during the tail of longer benign requests. Under extreme uncalibrated `RTN INT3-g64-sym` quantization, the base `Qwen3-4B` checkpoint collapses into repetition loops (`32701: ...`) and residual sidecars cannot rescue a collapsed base model.
+
+
 
 
