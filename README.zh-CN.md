@@ -132,13 +132,13 @@ beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sq
 
 | 引擎 | 后端 | 接入方式 | 方向校准 (`BGA1-3/BGX3`) | 只读探针 (`BOP1`) | 低秩微调 (`BRL1`) |
 |---|---|---|:---:|:---:|:---:|
-| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | 支持 | 支持 | 预留（fail-closed） |
-| SGLang | [backends/triton](backends/triton/README.md) | `PYTHONPATH` 注入 `sitecustomize`，融合 Triton 内核 | 支持 | 支持 | 融合 Triton 内核与参考运行时 |
+| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | 支持 | 支持 | 支持（连续批处理） |
+| SGLang | [backends/triton](backends/triton/README.md) | `PYTHONPATH` 注入 `sitecustomize`，融合 Triton 内核 | 支持 | 支持 | 支持（连续批处理） |
 | HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | `attach_hf_layers()` / `LowRankRuntime` | 支持 | 支持 | 支持 |
 | mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `PYTHONPATH` 注入 `sitecustomize`，`mx.fast.metal_kernel` | 支持 | 支持 | 预留（fail-closed） |
 | Basalt CUDA | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`，图安全热重载 | 支持 | 支持 | 预留（fail-closed） |
-| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`，自动识别 `ggml_cgraph` | 支持 | 预留 | 预留（fail-closed） |
-| Apple Metal 4 | [backends/metal](backends/metal/README.md) | MSL 着色器加 C++20 加载器 | 支持 | 预留 | 预留（fail-closed） |
+| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`，自动识别 `ggml_cgraph` | 支持 | 预留（fail-closed） | 预留（fail-closed） |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 独立 MSL 内核与 C++20 加载器 | 支持 | 预留（fail-closed） | 预留（fail-closed） |
 
 ## 实测结果
 

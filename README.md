@@ -132,13 +132,13 @@ Every backend consumes the same `.bga` container and follows [backends/README.md
 
 | Engine | Backend | How it attaches | Directional (`BGA1-3/BGX3`) | Read-only probe (`BOP1`) | Low-rank (`BRL1`) |
 |---|---|---|:---:|:---:|:---:|
-| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | Yes | Yes | Planned (fail-closed) |
-| SGLang | [backends/triton](backends/triton/README.md) | `sitecustomize` on `PYTHONPATH`, fused Triton kernels | Yes | Yes | Fused Triton ops & reference runtime |
+| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | Yes | Yes | Yes (continuous batching) |
+| SGLang | [backends/triton](backends/triton/README.md) | `sitecustomize` on `PYTHONPATH`, fused Triton kernels | Yes | Yes | Yes (continuous batching) |
 | HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | `attach_hf_layers()` / `LowRankRuntime` | Yes | Yes | Yes |
 | mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `sitecustomize` on `PYTHONPATH`, `mx.fast.metal_kernel` | Yes | Yes | Planned (fail-closed) |
 | Basalt CUDA | [backends/cuda](backends/cuda/README.md) | linked `libberyl_cuda`, graph-safe hot reload | Yes | Yes | Planned (fail-closed) |
-| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`, `ggml_cgraph` discovery | Yes | Planned | Planned (fail-closed) |
-| Apple Metal 4 | [backends/metal](backends/metal/README.md) | MSL shaders and C++20 loader | Yes | Planned | Planned (fail-closed) |
+| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`, `ggml_cgraph` discovery | Yes | Planned (fail-closed) | Planned (fail-closed) |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Standalone MSL kernels and C++20 loader | Yes | Planned (fail-closed) | Planned (fail-closed) |
 
 ## Evaluation
 

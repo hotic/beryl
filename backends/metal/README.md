@@ -1,6 +1,6 @@
-# Apple Silicon Metal 4 Backend
+# Apple Silicon Metal (MSL 3.1+) Reference Backend
 
-Native Metal Shading Language (MSL) kernels and C++20 host loader for BGA v1 / v2 / v3 (`BGX3`) on Apple Silicon unified memory:
+Standalone Metal Shading Language (`MTLLanguageVersion3_1`, macOS 14+ / M3+ native `bfloat`, plus FP16 & FP32 generic kernels) and C++20 host loader for BGA v1 / v2 / v3 (`BGX3`) on Apple Silicon unified memory (for end-to-end Apple Silicon LLM serving, see [`backends/mlx`](../mlx/README.md)):
 
 ## Contents
 
@@ -17,9 +17,7 @@ Native Metal Shading Language (MSL) kernels and C++20 host loader for BGA v1 / v
 ## Build & Run GPU Parity Tests (macOS)
 
 ```bash
-xcrun clang++ -std=c++20 -O2 \
-  -Ibackends/common/include -Ibackends/metal/include -Ibackends/metal/src \
-  backends/metal/src/bga_loader.cpp backends/metal/tests/metal_bga3_parity.mm \
-  -framework Metal -framework Foundation -o /tmp/metal_bga3_parity
-/tmp/metal_bga3_parity
+cmake -S backends/metal -B build/metal -DCMAKE_BUILD_TYPE=Release
+cmake --build build/metal -j
+ctest --test-dir build/metal --output-on-failure
 ```

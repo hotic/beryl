@@ -6,14 +6,14 @@ Engine-agnostic fused Triton + PyTorch sidecar for BGA v1 / v2 / v3 (`BGX3`) wit
 
 - [`beryl_triton/kernels.py`](beryl_triton/kernels.py):
   - Fused Triton JIT kernels (`_bga3_fused_inplace_kernel`, `_bga3_probe_coeffs_kernel`, `_bga3_apply_coeffs_inplace_kernel`) and vectorized PyTorch spherical math helpers.
-- [`beryl_triton/sidecar.py`](beryl_triton/sidecar.py):
-  - `BGATable`, `load_bga_tensor`, and `BGARuntimeSidecar` supporting up to **8 axes**, **norm-preserving spherical geodesic rotation**, **`BGX3` explicit stage gating & cross-layer consensus**, **TP > 1 rank-0 coefficient authority broadcast**, fixed-address CUDA Graph buffers, and generic HuggingFace `attach_hf_layers()`.
+- [`beryl_triton/sidecar.py`](beryl_triton/sidecar.py) & [`beryl_triton/lowrank.py`](beryl_triton/lowrank.py):
+  - `BGATable`, `load_bga_tensor`, and `BGARuntimeSidecar` supporting up to **8 axes**, **norm-preserving spherical geodesic rotation**, **`BGX3` explicit stage gating (`IN_PREFILL` / `IN_THINK` / `IN_ANSWER`) & cross-layer consensus**, embedded **`BOP1` probes**, continuous-batching **`BRL1` (`BatchLowRankExecutor` + `LowRankRuntime`)**, **TP > 1 rank-0 coefficient authority broadcast**, fixed-address CUDA Graph buffers, and generic HuggingFace `attach_hf_layers()` (including Gemma 2/3 sandwich post-norms).
 - [`beryl_triton/sglang_protocol.py`](beryl_triton/sglang_protocol.py):
-  - Pure-Python (zero-PyTorch) startup validation, fail-closed ASGI middleware (`X-Beryl-Gate` + strict integer `beryl_gate`), `RadixCache` salt codec (`__beryl_gate:{0|1}__`), and batch token-gate expansion.
+  - Pure-Python (zero-PyTorch) startup validation, fail-closed ASGI middleware (`X-Beryl-Gate` + strict integer `beryl_gate`), stage-sensitivity-aware `RadixCache` salt codec, and batch token-gate / `BRL1` row expansion.
 - [`beryl_triton/sglang_telemetry.py`](beryl_triton/sglang_telemetry.py):
-  - Optional Unix-socket telemetry listener and prefill last-token activation capture.
+  - Optional Unix-socket telemetry listener and post-AllReduce prefill last-token activation capture.
 - [`beryl_triton/sglang_hook.py`](beryl_triton/sglang_hook.py) & [`sitecustomize.py`](sitecustomize.py):
-  - Zero-fork SGLang bootstrap via `PYTHONPATH` (`BERYL_BGA_PATH`, `BERYL_PER_REQUEST=1`) with declarative upstream symbol contracts (`_PATCH_CONTRACTS`) and structured drift diagnostics (`get_sglang_hook_diagnostics()`).
+  - Zero-fork SGLang bootstrap via `PYTHONPATH` (`BERYL_BGA_PATH`, `BERYL_PER_REQUEST=1`) covering standard SGLang decoder architectures (`Llama`, `Qwen2/3`, `Qwen3-MoE`, `Gemma 2/3`, `DeepSeek V2/V3`, `Mistral/Mixtral`) via `attach_generic_sglang_model` as well as bespoke `qwen3_5` / `qwen4_exp` `TP > 1` layer boundaries, with fail-closed `PP > 1` / core-contract drift enforcement under `BERYL_PER_REQUEST=1`.
 - [`tests/test_triton_bga3.py`](tests/test_triton_bga3.py):
   - Parity against `beryl.ops`, 0-ULP bitwise bypass, 4-axis and 8-axis spherical/linear verification, TP=2 rank-0 sync, SGLang ASGI/batch contracts, and upstream symbol-drift diagnostics.
 
