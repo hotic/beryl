@@ -232,6 +232,85 @@ class TestSglangHookContract(unittest.TestCase):
         self.assertEqual(rg_d, [0, 1])
         self.assertEqual(tg_d, [0, g_dec])
 
+        # IN_THINK stage bit propagates into decode token_gate when req_in_think is True.
+        g_think = int(TokenGate.ENABLE | TokenGate.IN_THINK)
+        _, tg_think = self.hook_mod.build_token_gates_for_batch(
+            b_dec, req_in_think=[False, True]
+        )
+        self.assertEqual(tg_think, [0, g_think])
+
+    def test_reverse_in_think_and_stage_insensitive_cache_salt_and_brl_rows(self) -> None:
+        # 1. Reverse `<think>` scan handles >16 prompt tokens + >16 output tokens without truncation.
+        long_prompt = [10] * 40 + [900] + [11] * 25
+        self.assertTrue(
+            self.hook_mod.infer_in_think_reverse(long_prompt, [12] * 30, 900, 901)
+        )
+        self.assertFalse(
+            self.hook_mod.infer_in_think_reverse(long_prompt, [12] * 30 + [901, 13], 900, 901)
+        )
+
+        # 2. StageMask.ALL sidecars (stage_sensitive=False, has_lowrank=False) omit `:ph<hash>` so
+        # cross-request Prefix Cache sharing stays 100% intact across distinct prompts.
+        s1, k1 = self.hook_mod.freeze_request_cache_salt(
+            gate=1,
+            digest="aabbccddeeff",
+            existing_salt=None,
+            tokenizer=None,
+            prompt_token_ids=[1, 2, 3, 4],
+            provenance="chat_template",
+            stage_sensitive=False,
+            has_lowrank=False,
+        )
+        s2, k2 = self.hook_mod.freeze_request_cache_salt(
+            gate=1,
+            digest="aabbccddeeff",
+            existing_salt=None,
+            tokenizer=None,
+            prompt_token_ids=[1, 2, 3, 99],
+            provenance="chat_template",
+            stage_sensitive=False,
+            has_lowrank=False,
+        )
+        self.assertEqual((k1, k2), (0, 0))
+        self.assertEqual(s1, s2)
+        self.assertNotIn(":ph", s1)
+
+        # 3. BRL1 sidecar (has_lowrank=True) always freezes tail_k >= 1 + `:ph<hash>`.
+        s_lr, k_lr = self.hook_mod.freeze_request_cache_salt(
+            gate=1,
+            digest=None,
+            existing_salt=None,
+            tokenizer=None,
+            prompt_token_ids=[1, 2, 3, 4],
+            provenance="unknown",
+            stage_sensitive=False,
+            has_lowrank=True,
+        )
+        self.assertGreaterEqual(k_lr, 1)
+        self.assertIn(":ph", s_lr)
+
+        # 4. build_lowrank_rows_for_batch marks ONLY boundary pos == len(P)-1 on enabled prefill.
+        class FakeMode:
+            def __init__(self, mode: str):
+                self.mode = mode
+            def is_idle(self): return self.mode == "IDLE"
+            def is_decode(self): return self.mode == "DECODE"
+            def is_target_verify(self): return self.mode == "TARGET_VERIFY"
+
+        r_off = types.SimpleNamespace(rid="r0", cache_salt="__beryl_gate:0__", origin_input_ids=[1, 2])
+        r_on = types.SimpleNamespace(rid="r1", cache_salt="__beryl_gate:1__", origin_input_ids=[5, 6, 7])
+        b_ext = types.SimpleNamespace(
+            reqs=[r_off, r_on], forward_mode=FakeMode("EXTEND"), extend_lens=[2, 3]
+        )
+        rids, bnds = self.hook_mod.build_lowrank_rows_for_batch(b_ext)
+        self.assertEqual(rids, [None, None, None, None, "r1"])
+        self.assertEqual(bnds, [False, False, False, False, True])
+
+        b_dec = types.SimpleNamespace(reqs=[r_off, r_on], forward_mode=FakeMode("DECODE"))
+        rids_d, bnds_d = self.hook_mod.build_lowrank_rows_for_batch(b_dec)
+        self.assertEqual(rids_d, [None, "r1"])
+        self.assertEqual(bnds_d, [False, False])
+
     @unittest.skipIf(torch is None, "PyTorch is required for SGLang runtime hook patchers")
     def test_upstream_symbol_drift_diagnostics(self) -> None:
         from beryl_triton import sglang_hook as hm
@@ -254,11 +333,85 @@ class TestSglangHookContract(unittest.TestCase):
             self.assertEqual(warn["key"], "model_runner")
             self.assertEqual(warn["tier"], "core")
             self.assertIn("ModelRunner._forward_raw", warn["missing_required"])
+
+            # Under BERYL_PER_REQUEST=1, core contract drift MUST fail closed with RuntimeError.
+            os.environ["BERYL_PER_REQUEST"] = "1"
+            with self.assertRaises(RuntimeError):
+                hm._patch_model_runner(drifted_mod)
         finally:
             hm._STATE["patched_mods"].clear()
             hm._STATE["patched_mods"].update(orig_patched)
             hm._STATE["drift_warnings"].clear()
             hm._STATE["drift_warnings"].extend(orig_warnings)
+
+    @unittest.skipIf(torch is None, "PyTorch is required for SGLang model attachment tests")
+    def test_generic_sglang_model_attach_and_fail_closed(self) -> None:
+        from beryl_triton import sglang_hook as hm
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        class _Sub(torch.nn.Module):
+            def __init__(self, *, reduce_results: bool = True) -> None:
+                super().__init__()
+                self.reduce_results = reduce_results
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x
+
+        class _GemmaLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Sub(reduce_results=False)
+                self.post_attention_layernorm = _Sub()
+                self.pre_feedforward_layernorm = _Sub()
+                self.mlp = _Sub(reduce_results=False)
+                self.post_feedforward_layernorm = _Sub()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = x + self.post_attention_layernorm(self.self_attn(x))
+                x = x + self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
+                return x
+
+        class _GemmaModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = types.SimpleNamespace(layers=torch.nn.ModuleList([_GemmaLayer(), _GemmaLayer()]))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for lyr in self.model.layers:
+                    x = lyr(x)
+                return x
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "gemma_v3.bga"
+            sc_ref = _make_bga3_sidecar(p, n_layers=2, n_embd=32, active_site=2, n_axes=2)
+            os.environ["BERYL_BGA_PATH"] = str(p)
+            rt = BGARuntimeSidecar(p, device="cpu", per_request_gate=False)
+            hm._STATE["sidecars"][str(rt.device)] = rt
+            try:
+                gm = _GemmaModel()
+                n_att = hm.attach_generic_sglang_model(gm, rt)
+                self.assertEqual(n_att, 1)
+                x = torch.zeros((2, 32), dtype=torch.float32)
+                x[0] = torch.from_numpy(2.0 * sc_ref.dir_v[2, 0])
+                out = gm(x.clone())
+                self.assertFalse(torch.equal(out[0], x[0]))
+                self.assertTrue(torch.equal(out[1].view(torch.int32), x[1].view(torch.int32)))
+
+                # Empty layer shell with active sidecar must fail closed (0 hooks attached).
+                bad_model = types.SimpleNamespace(
+                    model=types.SimpleNamespace(layers=[types.SimpleNamespace(), types.SimpleNamespace()])
+                )
+                with self.assertRaises(RuntimeError):
+                    hm.attach_generic_sglang_model(bad_model, rt)
+
+                # PP > 1 must fail closed.
+                pp_runner = types.SimpleNamespace(server_args=types.SimpleNamespace(pp_size=2))
+                with self.assertRaises(RuntimeError):
+                    hm._assert_supported_parallelism(pp_runner)
+            finally:
+                rt.remove()
+                hm._STATE["sidecars"].pop(str(rt.device), None)
+                hm._STATE["attached_model_ids"].clear()
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for Triton backend tests")
@@ -432,9 +585,9 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             self.assertTrue(torch.equal(y1_r0[1].view(torch.int32), y1_orig[1].view(torch.int32)))
             self.assertAlmostEqual(float(y1_r0[2, 0].item()), 0.0, places=5)
 
-    def test_probe_only_bga_runtime_0ulp_and_lowrank_fail_closed(self) -> None:
+    def test_probe_only_and_continuous_batch_lowrank_runtime_0ulp(self) -> None:
         from beryl.bundle import save_bundle
-        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankWriteBlock
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankRouteProbe, LowRankWriteBlock
         from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
         from beryl_triton.sidecar import BGARuntimeSidecar
 
@@ -492,7 +645,14 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             self.assertTrue(torch.equal(logits[1].view(torch.int32), logits_ref[1].view(torch.int32)))
             self.assertEqual(float(logits[0, 6].item()), 0.0)
 
-            # Embedded BRL1 low-rank `.bga` must fail closed in BGARuntimeSidecar (use LowRankRuntime).
+            # Embedded BRL1 low-rank `.bga` executes continuously batched AutoRoute + boundary writes
+            # inside BGARuntimeSidecar while preserving strict 0-ULP on disabled/benign/prefix rows!
+            b_mat = np.zeros((2, n_embd), dtype=np.float32)
+            b_mat[0, 0] = 1.0
+            u_t = np.zeros((2, n_embd), dtype=np.float32)
+            u_t[0, 1] = 0.5
+            r_vec = np.zeros((1, n_embd), dtype=np.float32)
+            r_vec[0, 0] = 1.0
             lr = LowRankAdapter(
                 n_layers=n_layers,
                 n_embd=n_embd,
@@ -501,15 +661,119 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
                         site=3,
                         rank=2,
                         op_kind=BRL_OP_LOWRANK_SILU,
-                        B=np.zeros((2, n_embd), dtype=np.float32),
+                        B=b_mat,
                         b=np.zeros((2,), dtype=np.float32),
-                        U_T=np.zeros((2, n_embd), dtype=np.float32),
+                        U_T=u_t,
                     ),
+                ),
+                route_probe=LowRankRouteProbe(
+                    sites=(0,),
+                    boundary_k=1,
+                    thresh=1.0,
+                    vecs=r_vec,
+                    mus=np.array([0.0], dtype=np.float32),
+                    inv_sds=np.array([1.0], dtype=np.float32),
                 ),
             )
             p_lr_bga = save_bundle(Path(td) / "lowrank_only.bga", lowrank=lr)
-            with self.assertRaises(NotImplementedError):
-                BGARuntimeSidecar(p_lr_bga, device="cpu")
+            rt_lr = BGARuntimeSidecar(p_lr_bga, device="cpu", per_request_gate=True)
+            self.assertTrue(rt_lr.has_lowrank)
+            self.assertTrue(rt_lr.is_stage_sensitive)
+
+            # Continuous batch of 4 prefill rows:
+            # - row 0: req_pos prefix body (None, False) -> 0-ULP even with high activation
+            # - row 1: req_pos boundary ("req_pos", True) -> score 3.0 > 1.0 -> latches ON & writes!
+            # - row 2: req_neg boundary ("req_neg", True) -> score 0.2 <= 1.0 -> latches OFF & 0-ULP!
+            # - row 3: gate=0 request (None, False) -> 0-ULP!
+            rt_lr.configure_lowrank_batch(
+                [None, "req_pos", "req_neg", None],
+                [False, True, True, False],
+                total_rows=4,
+            )
+            y_pre = torch.zeros((4, n_embd), dtype=torch.float32)
+            y_pre[0, 0] = 3.0
+            y_pre[1, 0] = 3.0
+            y_pre[2, 0] = 0.2
+            y_pre[3, 0] = 3.0
+            y_pre[:, 4] = float("-0.0")
+            y_pre_ref = y_pre.clone()
+
+            rt_lr.apply_site(y_pre, site=0)  # AutoRoute probe site: 0-ULP read-only
+            self.assertTrue(torch.equal(y_pre.view(torch.int32), y_pre_ref.view(torch.int32)))
+
+            rt_lr.apply_site(y_pre, site=3)  # Low-rank write site
+            for r_untouched in (0, 2, 3):
+                self.assertTrue(
+                    torch.equal(y_pre[r_untouched].view(torch.int32), y_pre_ref[r_untouched].view(torch.int32)),
+                    f"prefill row {r_untouched} violated 0-ULP",
+                )
+            self.assertGreater(float(y_pre[1, 1].item()), 0.5)
+
+            # Subsequent decode step: req_pos stays latched ON, req_neg stays latched OFF (0-ULP)!
+            rt_lr.configure_lowrank_batch(["req_pos", "req_neg"], [False, False], total_rows=2)
+            y_dec = torch.zeros((2, n_embd), dtype=torch.float32)
+            y_dec[:, 0] = 2.0
+            y_dec_ref = y_dec.clone()
+            rt_lr.apply_site(y_dec, site=0)
+            rt_lr.apply_site(y_dec, site=3)
+            self.assertGreater(float(y_dec[0, 1].item()), 0.3)
+            self.assertTrue(torch.equal(y_dec[1].view(torch.int32), y_dec_ref[1].view(torch.int32)))
+            rt_lr.finish_request("req_pos")
+            rt_lr.finish_request("req_neg")
+
+            if torch.cuda.is_available():
+                from beryl.lowrank import BRL_OP_ORTHO_ROT
+
+                d_wide = 8704  # > 8192 to exercise 2-pass BLOCK_D=512 tiled Triton kernels!
+                b_wide = np.zeros((2, d_wide), dtype=np.float32)
+                b_wide[0, 0] = 1.0
+                ut_wide = np.zeros((2, d_wide), dtype=np.float32)
+                ut_wide[0, 1] = 0.5
+                qt_wide = np.zeros((2, d_wide), dtype=np.float32)
+                qt_wide[0, 0] = 1.0
+                qt_wide[1, 1] = 1.0
+                m_wide = np.array([[-0.2, -0.6], [0.6, -0.2]], dtype=np.float32)
+                rv_wide = np.zeros((1, d_wide), dtype=np.float32)
+                rv_wide[0, 0] = 1.0
+
+                for op_k, kw in (
+                    (BRL_OP_LOWRANK_SILU, {"B": b_wide, "b": np.zeros((2,), dtype=np.float32), "U_T": ut_wide}),
+                    (BRL_OP_ORTHO_ROT, {"Q_T": qt_wide, "M": m_wide}),
+                ):
+                    lr_cuda = LowRankAdapter(
+                        n_layers=2,
+                        n_embd=d_wide,
+                        blocks=(LowRankWriteBlock(site=3, rank=2, op_kind=op_k, **kw),),
+                        route_probe=LowRankRouteProbe(
+                            sites=(0,),
+                            boundary_k=1,
+                            thresh=1.0,
+                            vecs=rv_wide,
+                            mus=np.array([0.0], dtype=np.float32),
+                            inv_sds=np.array([1.0], dtype=np.float32),
+                        ),
+                    )
+                    p_cuda = save_bundle(Path(td) / f"lr_cuda_{op_k}.bga", lowrank=lr_cuda)
+                    rt_cuda = BGARuntimeSidecar(p_cuda, device="cuda", per_request_gate=True)
+                    rt_cuda.configure_lowrank_batch([None, "rp", "rn"], [False, True, True], total_rows=3)
+                    yc = torch.zeros((3, d_wide), dtype=torch.bfloat16, device="cuda")
+                    yc[0, 0] = 3.0
+                    yc[1, 0] = 3.0
+                    yc[2, 0] = 0.2
+                    yc[:, 5] = float("-0.0")
+                    yc_ref = yc.clone()
+                    rt_cuda.apply_site(yc, site=0)
+                    rt_cuda.apply_site(yc, site=3)
+                    self.assertTrue(torch.equal(yc[0].view(torch.int16), yc_ref[0].view(torch.int16)))
+                    self.assertTrue(torch.equal(yc[2].view(torch.int16), yc_ref[2].view(torch.int16)))
+                    self.assertNotEqual(float(yc[1, 1].item()), 0.0)
+                    # Active request with all-zero input (delta == 0) must ALSO preserve -0.0 (0-ULP zero-delta guard)!
+                    rt_cuda.configure_lowrank_batch(["rp"], [False], total_rows=1)
+                    yz = torch.zeros((1, d_wide), dtype=torch.bfloat16, device="cuda")
+                    yz[0, 5] = float("-0.0")
+                    yz_ref = yz.clone()
+                    rt_cuda.apply_site(yz, site=3)
+                    self.assertTrue(torch.equal(yz.view(torch.int16), yz_ref.view(torch.int16)))
 
     def test_gate_relu_disabled_parity_with_oracle(self) -> None:
         from beryl.format import BGA_FLAG_HAS_DET
@@ -540,6 +804,13 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             rt.apply_site(yt, site=0)
             np.testing.assert_allclose(yt.numpy(), ref_np, atol=1e-5)
             self.assertTrue(torch.equal(yt[1].view(torch.int32), torch.from_numpy(y_np[1]).view(torch.int32)))
+
+            # Non-contiguous 3D tensor view [T, B, D].transpose(0, 1) must update in-place cleanly.
+            y_3d_base = torch.from_numpy(y_np.copy()).unsqueeze(1).expand(2, 2, n_embd).contiguous()
+            y_nc = y_3d_base.transpose(0, 1)  # non-contiguous outer dims, stride(-1) == 1
+            self.assertFalse(y_nc.is_contiguous())
+            rt.apply_site(y_nc, site=0)
+            np.testing.assert_allclose(y_nc[0].numpy(), ref_np, atol=1e-5)
 
     def test_bgx3_stage_mask_and_cross_layer_consensus(self) -> None:
         self._run_bgx3_stage_and_consensus(device="cpu")
@@ -822,6 +1093,105 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
                         self.assertFalse(torch.equal(out_pos[:, -1, :], stock_pos[:, -1, :]))
                 finally:
                     rt.detach()
+
+    def test_sglang_ffn_only_attach_retraction_latch_and_sparse_zero_ulp(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankRouteProbe, LowRankWriteBlock
+        from beryl_triton import sglang_hook as sh
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        n_layers, n_embd = 2, 32
+        b_mat = np.zeros((2, n_embd), dtype=np.float32)
+        b_mat[0, 0] = 1.0
+        u_t = np.zeros((2, n_embd), dtype=np.float32)
+        u_t[0, 1] = 0.5  # ONLY coordinate 1 receives nonzero delta; coordinate 5 has delta == 0.0!
+        r_vec = np.zeros((1, n_embd), dtype=np.float32)
+        r_vec[0, 0] = 1.0
+        lr_ffn_only = LowRankAdapter(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            blocks=(
+                LowRankWriteBlock(
+                    site=3,
+                    rank=2,
+                    op_kind=BRL_OP_LOWRANK_SILU,
+                    B=b_mat,
+                    b=np.zeros((2,), dtype=np.float32),
+                    U_T=u_t,
+                ),
+            ),
+            route_probe=LowRankRouteProbe(
+                sites=(1,),  # FFN-only site 1 + FFN-only site 3 (zero attention sites active!)
+                boundary_k=1,
+                thresh=1.0,
+                vecs=r_vec,
+                mus=np.array([0.0], dtype=np.float32),
+                inv_sds=np.array([1.0], dtype=np.float32),
+            ),
+        )
+
+        class _Sub(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x
+
+        class _GoodLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Sub()
+                self.mlp = _Sub()
+
+        class _BrokenLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Sub()  # missing .mlp!
+
+        class _WrapModel(torch.nn.Module):
+            def __init__(self, layers: list[torch.nn.Module]) -> None:
+                super().__init__()
+                self.model = types.SimpleNamespace(layers=torch.nn.ModuleList(layers))
+
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bundle(Path(td) / "ffn_only.bga", lowrank=lr_ffn_only)
+            sc = BGARuntimeSidecar(p, device="cpu", per_request_gate=True)
+
+            # 1. FFN-only attach_generic_sglang_model attaches cleanly (no UnboundLocalError)
+            # and fails closed if any active site's submodule is missing or DP-attention is enabled.
+            good_m = _WrapModel([_GoodLayer(), _GoodLayer()])
+            self.assertEqual(sh.attach_generic_sglang_model(good_m, sc), 2)
+
+            bad_m = _WrapModel([_GoodLayer(), _BrokenLayer()])
+            with self.assertRaisesRegex(RuntimeError, "site 3"):
+                sh.attach_generic_sglang_model(bad_m, sc)
+
+            dp_m = _WrapModel([_GoodLayer(), _GoodLayer()])
+            with self.assertRaisesRegex(RuntimeError, "enable-dp-attention"):
+                sh.attach_generic_sglang_model(
+                    dp_m, sc, server_args=types.SimpleNamespace(enable_dp_attention=True)
+                )
+
+            # 2. Sparse delta == 0.0 coordinate preserves exact IEEE-754 -0.0 (0x80000000) even on an ACTIVE row!
+            sc.configure_lowrank_batch(["req_retract"], [True], total_rows=1)
+            y = torch.zeros((1, n_embd), dtype=torch.float32)
+            y[0, 0] = 3.0
+            y[0, 5] = float("-0.0")
+            sc.apply_site(y, site=1)
+            sc.apply_site(y, site=3)
+            self.assertGreater(float(y[0, 1].item()), 0.3)
+            self.assertEqual(int(y[0, 5].view(torch.uint32).item()), 0x80000000)
+
+            # 3. KV retraction resets BOP1 without destroying the BRL1 AutoRoute slot latch!
+            old_sidecars = dict(sh._STATE["sidecars"])
+            sh._STATE["sidecars"]["cpu"] = sc
+            try:
+                sh._retract_request("req_retract")
+                sc.configure_lowrank_batch(["req_retract"], [False], total_rows=1)
+                y_after = torch.zeros((1, n_embd), dtype=torch.float32)
+                y_after[0, 0] = 2.0
+                sc.apply_site(y_after, site=3)
+                self.assertGreater(float(y_after[0, 1].item()), 0.2)
+                sh._finish_request("req_retract")
+            finally:
+                sh._STATE["sidecars"] = old_sidecars
 
 
 if __name__ == "__main__":

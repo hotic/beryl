@@ -45,9 +45,12 @@ __all__ = [
     "PROVENANCE_UNKNOWN",
     "_CURRENT_REQ_GATE",
     "_CURRENT_REQ_PROVENANCE",
+    "build_lowrank_rows_for_batch",
     "build_token_gates_for_batch",
     "compose_cache_salt",
     "compute_prompt_identity_hash",
+    "current_has_lowrank",
+    "current_is_stage_sensitive",
     "current_residual_digest",
     "env_bga_path",
     "env_body_field",
@@ -60,6 +63,7 @@ __all__ = [
     "env_trace_batch",
     "extract_next_token_logits",
     "freeze_request_cache_salt",
+    "infer_in_think_reverse",
     "make_cache_salt",
     "parse_and_strip_request",
     "parse_cache_salt_gate",
@@ -90,6 +94,7 @@ _CURRENT_REQ_PROVENANCE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "beryl_sglang_provenance", default=PROVENANCE_UNKNOWN
 )
 _CACHED_DIGEST: dict[str, str | None] = {}
+_CACHED_META: dict[str, tuple[bool, bool]] = {}  # path -> (is_stage_sensitive, has_lowrank)
 
 
 def _env_lower(name: str) -> str:
@@ -141,6 +146,19 @@ def env_capture_dir() -> str:
     return os.environ.get("BERYL_CAPTURE_DIR", "").strip()
 
 
+def _load_cached_meta(path_str: str) -> tuple[str | None, bool, bool]:
+    if path_str in _CACHED_DIGEST and path_str in _CACHED_META:
+        st_sens, has_lr = _CACHED_META[path_str]
+        return _CACHED_DIGEST[path_str], st_sens, has_lr
+    try:
+        bundle = load_bundle(path_str, require_stateless=True)
+    except Exception:
+        return _CACHED_DIGEST.get(path_str), True, False
+    _CACHED_DIGEST[path_str] = bundle.residual_digest
+    _CACHED_META[path_str] = (bundle.is_stage_sensitive, bundle.has_lowrank)
+    return bundle.residual_digest, bundle.is_stage_sensitive, bundle.has_lowrank
+
+
 def current_residual_digest() -> str | None:
     """Return cached 12-hex residual-only digest for the active `BERYL_BGA_PATH`, if any."""
     path_str = env_bga_path()
@@ -148,16 +166,38 @@ def current_residual_digest() -> str | None:
         return None
     if path_str in _CACHED_DIGEST:
         return _CACHED_DIGEST[path_str]
-    try:
-        bundle = load_bundle(path_str, require_stateless=True)
-    except Exception:
-        return None
-    _CACHED_DIGEST[path_str] = bundle.residual_digest
-    return bundle.residual_digest
+    digest, _, _ = _load_cached_meta(path_str)
+    return digest
 
 
-def set_cached_residual_digest(path_str: str, digest: str | None) -> None:
+def current_is_stage_sensitive() -> bool:
+    """Return True iff the active `.bga` bundle uses stage-dependent gates or `BRL1` boundary writes."""
+    path_str = env_bga_path()
+    if not path_str:
+        return False
+    _, st_sens, _ = _load_cached_meta(path_str)
+    return st_sens
+
+
+def current_has_lowrank() -> bool:
+    """Return True iff the active `.bga` bundle embeds a `BRL1` low-rank chunk."""
+    path_str = env_bga_path()
+    if not path_str:
+        return False
+    _, _, has_lr = _load_cached_meta(path_str)
+    return has_lr
+
+
+def set_cached_residual_digest(
+    path_str: str,
+    digest: str | None,
+    *,
+    is_stage_sensitive: bool | None = None,
+    has_lowrank: bool | None = None,
+) -> None:
     _CACHED_DIGEST[path_str] = digest
+    if is_stage_sensitive is not None and has_lowrank is not None:
+        _CACHED_META[path_str] = (bool(is_stage_sensitive), bool(has_lowrank))
 
 
 def validate_startup_env() -> str | None:
@@ -181,6 +221,7 @@ def validate_startup_env() -> str | None:
 
     parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
     _CACHED_DIGEST[path_str] = bundle.residual_digest
+    _CACHED_META[path_str] = (bundle.is_stage_sensitive, bundle.has_lowrank)
     return path_str
 
 
@@ -233,6 +274,37 @@ def parse_and_strip_request(
     return gate, mutated
 
 
+def infer_in_think_reverse(
+    prompt_ids: Sequence[int] | None,
+    out_ids: Sequence[int] | None,
+    think_start_id: int | None,
+    think_end_id: int | None,
+) -> bool:
+    """Determine in O(distance_from_tail) whether generation is inside an unclosed `<think>` block."""
+    if think_end_id is None:
+        return False
+    outs = out_ids or ()
+    prompts = prompt_ids or ()
+    if think_start_id is not None:
+        for seq in (outs, prompts):
+            for idx in range(len(seq) - 1, -1, -1):
+                tok = int(seq[idx])
+                if tok < 0:
+                    continue
+                if tok == think_end_id:
+                    return False
+                if tok == think_start_id:
+                    return True
+        return False
+    for idx in range(len(outs) - 1, -1, -1):
+        tok = int(outs[idx])
+        if tok < 0:
+            continue
+        if tok == think_end_id:
+            return False
+    return True
+
+
 def freeze_request_cache_salt(
     *,
     gate: int,
@@ -242,24 +314,40 @@ def freeze_request_cache_salt(
     prompt_token_ids: Sequence[int] | None = None,
     provenance: str = PROVENANCE_UNKNOWN,
     spec: str | int | None = None,
+    stage_sensitive: bool = True,
+    has_lowrank: bool = False,
 ) -> tuple[str, int]:
     """Freeze `(cache_salt, tail_k)` once for a tokenized request.
 
     - Probe-only `.bga` (`digest is None`) returns `(__beryl_gate:{0|1}__, 0)` with full
       cross-prompt prefix-cache sharing intact.
-    - Residual `.bga` (`digest` present) with `gate == 1` resolves `tail_k` once on the
-      tokenized `prompt_token_ids`, stamps `:tk<K>`, and whenever `tail_k > 0` stamps
-      `:ph<sha256(prompt_token_ids)[:12]>` so `P` and `P + suffix` never cross-contaminate
-      KV/SSM cache entries across mutated prompt-tail positions.
+    - Stage-invariant `.bga` (`stage_sensitive=False` and `has_lowrank=False`, e.g., `StageMask.ALL`
+      BGA1/2/3) freezes `tail_k = 0` without `:ph<hash>` so shared system prompts retain 100%
+      cross-request Prefix/Radix cache hits even on `/v1/chat/completions`.
+    - Stage-sensitive or `BRL1` low-rank `.bga` resolves `tail_k` (`>= 1` when `has_lowrank`),
+      stamps `:tk<K>`, and whenever `tail_k > 0` stamps `:ph<sha256(prompt_token_ids)[:12]>`.
     """
-    if int(gate) == 0 or not digest:
+    eff_digest = digest or ("brl100000000" if has_lowrank else None)
+    if int(gate) == 0 or not eff_digest:
         return compose_cache_salt(gate, digest=None, existing_salt=existing_salt), 0
+    if not stage_sensitive and not has_lowrank:
+        salt_all = compose_cache_salt(
+            gate,
+            digest=eff_digest,
+            existing_salt=existing_salt,
+            prefill_tail_tokens=0,
+            prompt_hash=None,
+        )
+        return salt_all, 0
+
     tail_k = resolve_prefill_tail_tokens(
         tokenizer,
         prompt_token_ids=prompt_token_ids,
         spec=spec,
         provenance=provenance,
     )
+    if has_lowrank and tail_k < 1:
+        tail_k = 1
     p_hash = (
         compute_prompt_identity_hash(prompt_token_ids)
         if (tail_k > 0 and prompt_token_ids is not None)
@@ -267,7 +355,7 @@ def freeze_request_cache_salt(
     )
     salt = compose_cache_salt(
         gate,
-        digest=digest,
+        digest=eff_digest,
         existing_salt=existing_salt,
         prefill_tail_tokens=tail_k,
         prompt_hash=p_hash,
@@ -303,20 +391,28 @@ def _build_prefill_chunk_gates(
     tail_k: int,
     g_prefill: int,
     g_decode: int,
+    g_think: int | None = None,
+    g_generated: int | None = None,
+    think_start_id: int | None = None,
+    think_end_id: int | None = None,
 ) -> list[int]:
-    """Assign `g_prefill` / `g_decode` across an extend chunk of `chunk_len` tokens by absolute position.
+    """Assign `g_prefill` / `g_decode` / `g_generated` across an extend chunk of `chunk_len` tokens.
 
     - Original prompt body positions `pos < orig_len - tail_k` receive `g_prefill`.
-    - Trailing template boundary positions `orig_len - tail_k <= pos < orig_len` receive `g_decode`.
-    - All already-generated positions `pos >= orig_len` (e.g. KV-preemption re-prefill or mixed-batch
-      running decode rows) unconditionally receive `g_decode`, even when `tail_k == 0`.
+    - Trailing template boundary positions `orig_len - tail_k <= pos < orig_len` receive causal
+      `g_think` (when inside an unclosed prompt `<think>`) or `g_decode`.
+    - Already-generated positions `pos >= orig_len` (e.g. retraction re-prefill) receive their
+      exact causal `IN_THINK` / `IN_ANSWER` stage at `pos` when token IDs are available.
     """
+    g_gen = g_decode if g_generated is None else int(g_generated)
+    g_th = g_gen if g_think is None else int(g_think)
     k_eff = max(0, int(tail_k))
     ext_end = getattr(req, "extend_end", None)
     orig_ids = getattr(req, "origin_input_ids", None)
     if orig_ids is None:
         orig_ids = getattr(req, "origin_input_ids_unpadded", None)
     fill_ids = getattr(req, "fill_ids", None)
+    out_ids = getattr(req, "output_ids", None)
 
     orig_len: int | None = None
     chunk_end: int | None = None
@@ -335,7 +431,39 @@ def _build_prefill_chunk_gates(
     if orig_len is not None and chunk_end is not None and chunk_len <= chunk_end:
         chunk_start = chunk_end - chunk_len
         boundary = max(0, orig_len - k_eff)
-        return [g_decode if (chunk_start + j) >= boundary else g_prefill for j in range(chunk_len)]
+        out: list[int] = []
+        for j in range(chunk_len):
+            pos = chunk_start + j
+            if pos >= orig_len:
+                if think_end_id is not None:
+                    gen_offset = pos - orig_len
+                    if out_ids is not None and hasattr(out_ids, "__len__") and gen_offset < len(out_ids):
+                        in_th = infer_in_think_reverse(
+                            orig_ids, out_ids[: gen_offset + 1], think_start_id, think_end_id
+                        )
+                        out.append(g_th if in_th else g_decode)
+                        continue
+                    if fill_ids is not None and hasattr(fill_ids, "__len__") and pos < len(fill_ids):
+                        in_th = infer_in_think_reverse(
+                            fill_ids[: pos + 1], (), think_start_id, think_end_id
+                        )
+                        out.append(g_th if in_th else g_decode)
+                        continue
+                out.append(g_gen)
+            elif pos >= boundary:
+                if (
+                    think_end_id is not None
+                    and orig_ids is not None
+                    and hasattr(orig_ids, "__len__")
+                    and pos < len(orig_ids)
+                    and infer_in_think_reverse(orig_ids[: pos + 1], (), think_start_id, think_end_id)
+                ):
+                    out.append(g_th)
+                else:
+                    out.append(g_decode)
+            else:
+                out.append(g_prefill)
+        return out
 
     if _is_middle_prefill_chunk(req) or k_eff <= 0:
         return [g_prefill] * chunk_len
@@ -376,6 +504,73 @@ def _resolve_req_frozen_tail_k(
     )
 
 
+def _expand_target_verify_gates(
+    base_in_think: bool,
+    draft_tokens: Sequence[int],
+    *,
+    g_think: int,
+    g_answer: int,
+    think_start_id: int | None,
+    think_end_id: int,
+    tree_next_token: Sequence[int] | None = None,
+    tree_next_sibling: Sequence[int] | None = None,
+) -> list[int]:
+    """Compute causal `IN_THINK` / `IN_ANSWER` across `k` speculative verification draft tokens."""
+    k = len(draft_tokens)
+    has_boundary = any(
+        int(t) == think_end_id or (think_start_id is not None and int(t) == think_start_id)
+        for t in draft_tokens
+    )
+    if not has_boundary:
+        return [g_think if base_in_think else g_answer] * k
+
+    # Eagle tree speculative verification: reconstruct parent links from child/sibling adjacency.
+    if (
+        tree_next_token is not None
+        and tree_next_sibling is not None
+        and len(tree_next_token) == k
+        and len(tree_next_sibling) == k
+    ):
+        parent = [-1] * k
+        for u in range(k):
+            child = int(tree_next_token[u])
+            steps = 0
+            while 0 <= child < k and steps < k:
+                parent[child] = u
+                child = int(tree_next_sibling[child])
+                steps += 1
+        out_tree: list[int] = []
+        for j in range(k):
+            chain: list[int] = []
+            cur = j
+            seen = 0
+            while 0 <= cur < k and seen < k:
+                chain.append(int(draft_tokens[cur]))
+                cur = parent[cur]
+                seen += 1
+            chain.reverse()
+            th = base_in_think
+            for tok in chain:
+                if tok == think_end_id:
+                    th = False
+                elif think_start_id is not None and tok == think_start_id:
+                    th = True
+            out_tree.append(g_think if th else g_answer)
+        return out_tree
+
+    # Linear MTP / multi-token draft chain.
+    out_lin: list[int] = []
+    th_cur = base_in_think
+    for tok_raw in draft_tokens:
+        tok = int(tok_raw)
+        if tok == think_end_id:
+            th_cur = False
+        elif think_start_id is not None and tok == think_start_id:
+            th_cur = True
+        out_lin.append(g_think if th_cur else g_answer)
+    return out_lin
+
+
 def build_token_gates_for_batch(
     batch: Any,
     *,
@@ -387,6 +582,10 @@ def build_token_gates_for_batch(
     provenance: str = PROVENANCE_UNKNOWN,
     forward_mode: Any = None,
     spec_info: Any = None,
+    req_in_think: Sequence[bool] | None = None,
+    think_start_id: int | None = None,
+    think_end_id: int | None = None,
+    input_token_ids: Sequence[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Expand `ScheduleBatch` into `(req_gates, token_gates)` across DECODE/EXTEND/MIXED/TARGET_VERIFY."""
     reqs = getattr(batch, "reqs", None) or []
@@ -404,29 +603,71 @@ def build_token_gates_for_batch(
         fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
     )
 
-    g_decode = int(TokenGate.ENABLE | TokenGate.IN_ANSWER) if encode_stage_bits else int(TokenGate.ENABLE)
+    g_answer = int(TokenGate.ENABLE | TokenGate.IN_ANSWER) if encode_stage_bits else int(TokenGate.ENABLE)
+    g_think = int(TokenGate.ENABLE | TokenGate.IN_THINK) if encode_stage_bits else int(TokenGate.ENABLE)
     g_prefill = int(TokenGate.ENABLE | TokenGate.IN_PREFILL) if encode_stage_bits else int(TokenGate.ENABLE)
 
+    def _is_think(idx: int) -> bool:
+        return bool(encode_stage_bits and req_in_think is not None and idx < len(req_in_think) and req_in_think[idx])
+
+    def _gen_flag(idx: int) -> int:
+        return g_think if _is_think(idx) else g_answer
+
     if is_target_verify:
+        s_info = spec_info if spec_info is not None else getattr(batch, "spec_info", None)
         draft_num: int | None = None
         if total_tokens is not None and len(req_gates) > 0 and (total_tokens % len(req_gates)) == 0:
             draft_num = total_tokens // len(req_gates)
         if draft_num is None:
-            s_info = spec_info if spec_info is not None else getattr(batch, "spec_info", None)
             draft_num = getattr(s_info, "draft_token_num", None) if s_info is not None else None
         k = max(1, int(draft_num or 1))
+        has_verify_ids = (
+            encode_stage_bits
+            and think_end_id is not None
+            and input_token_ids is not None
+            and len(input_token_ids) == len(req_gates) * k
+        )
+        r_next_tok = getattr(s_info, "retrive_next_token", None) if s_info is not None else None
+        r_next_sib = getattr(s_info, "retrive_next_sibling", None) if s_info is not None else None
         token_gates: list[int] = []
-        for g in req_gates:
-            token_gates.extend([g_decode if g else 0] * k)
+        for idx, g in enumerate(req_gates):
+            if not g:
+                token_gates.extend([0] * k)
+            elif has_verify_ids and think_end_id is not None and input_token_ids is not None:
+                tree_nt = None
+                tree_ns = None
+                if r_next_tok is not None and r_next_sib is not None:
+                    try:
+                        row_nt = r_next_tok[idx]
+                        row_ns = r_next_sib[idx]
+                        tree_nt = row_nt.tolist() if hasattr(row_nt, "tolist") else list(row_nt)
+                        tree_ns = row_ns.tolist() if hasattr(row_ns, "tolist") else list(row_ns)
+                    except Exception:
+                        tree_nt = None
+                        tree_ns = None
+                token_gates.extend(
+                    _expand_target_verify_gates(
+                        _is_think(idx),
+                        input_token_ids[idx * k : (idx + 1) * k],
+                        g_think=g_think,
+                        g_answer=g_answer,
+                        think_start_id=think_start_id,
+                        think_end_id=think_end_id,
+                        tree_next_token=tree_nt,
+                        tree_next_sibling=tree_ns,
+                    )
+                )
+            else:
+                token_gates.extend([_gen_flag(idx)] * k)
         return req_gates, token_gates
 
     if is_decode:
-        return req_gates, [g_decode if g else 0 for g in req_gates]
+        return req_gates, [_gen_flag(idx) if g else 0 for idx, g in enumerate(req_gates)]
 
     extend_lens = getattr(batch, "extend_lens", None)
     if extend_lens is not None and len(extend_lens) == len(req_gates):
         token_gates = []
-        for r, g, ln in zip(reqs, req_gates, extend_lens, strict=True):
+        for idx, (r, g, ln) in enumerate(zip(reqs, req_gates, extend_lens, strict=True)):
             n = int(ln.item()) if hasattr(ln, "item") else int(ln)
             if n <= 0:
                 continue
@@ -439,7 +680,17 @@ def build_token_gates_for_batch(
                     r, tokenizer=tokenizer, spec=prefill_tail_tokens, provenance=provenance
                 )
                 token_gates.extend(
-                    _build_prefill_chunk_gates(r, n, tail_k=tail_k, g_prefill=g_prefill, g_decode=g_decode)
+                    _build_prefill_chunk_gates(
+                        r,
+                        n,
+                        tail_k=tail_k,
+                        g_prefill=g_prefill,
+                        g_decode=g_answer,
+                        g_think=g_think,
+                        g_generated=_gen_flag(idx),
+                        think_start_id=think_start_id,
+                        think_end_id=think_end_id,
+                    )
                 )
         return req_gates, token_gates
 
@@ -453,10 +704,134 @@ def build_token_gates_for_batch(
             reqs[0], tokenizer=tokenizer, spec=prefill_tail_tokens, provenance=provenance
         )
         return req_gates, _build_prefill_chunk_gates(
-            reqs[0], n, tail_k=tail_k, g_prefill=g_prefill, g_decode=g_decode
+            reqs[0],
+            n,
+            tail_k=tail_k,
+            g_prefill=g_prefill,
+            g_decode=g_answer,
+            g_think=g_think,
+            g_generated=_gen_flag(0),
+            think_start_id=think_start_id,
+            think_end_id=think_end_id,
         )
 
-    return req_gates, [g_decode if g else 0 for g in req_gates]
+    return req_gates, [_gen_flag(idx) if g else 0 for idx, g in enumerate(req_gates)]
+
+
+def build_lowrank_rows_for_batch(
+    batch: Any,
+    req_gates: Sequence[int] | None = None,
+    *,
+    total_tokens: int | None = None,
+    default_gate: int = 0,
+    forward_mode: Any = None,
+    spec_info: Any = None,
+) -> tuple[list[str | None], list[bool]]:
+    """Expand `ScheduleBatch` into `(row_req_ids, row_is_prompt_boundary)` for `BRL1` execution."""
+    reqs = getattr(batch, "reqs", None) or []
+    if not reqs:
+        return [], []
+    if req_gates is None:
+        req_gates = [
+            parse_cache_salt_gate(getattr(r, "cache_salt", None), default_gate=default_gate)
+            for r in reqs
+        ]
+    if not req_gates:
+        return [], []
+    rids = [str(getattr(r, "rid", idx)) for idx, r in enumerate(reqs)]
+
+    fwd_mode = forward_mode if forward_mode is not None else getattr(batch, "forward_mode", None)
+    if fwd_mode is not None and hasattr(fwd_mode, "is_idle") and fwd_mode.is_idle():
+        return [], []
+
+    is_decode = bool(fwd_mode is not None and hasattr(fwd_mode, "is_decode") and fwd_mode.is_decode())
+    is_target_verify = bool(
+        fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
+    )
+
+    if is_target_verify:
+        draft_num: int | None = None
+        if total_tokens is not None and len(req_gates) > 0 and (total_tokens % len(req_gates)) == 0:
+            draft_num = total_tokens // len(req_gates)
+        if draft_num is None:
+            s_info = spec_info if spec_info is not None else getattr(batch, "spec_info", None)
+            draft_num = getattr(s_info, "draft_token_num", None) if s_info is not None else None
+        k = max(1, int(draft_num or 1))
+        row_ids: list[str | None] = []
+        for rid, g in zip(rids, req_gates):
+            row_ids.extend([rid if g else None] * k)
+        return row_ids, [False] * len(row_ids)
+
+    if is_decode:
+        return [rid if g else None for rid, g in zip(rids, req_gates)], [False] * len(rids)
+
+    def _expand_prefill_req(req: Any, rid: str, chunk_len: int) -> tuple[list[str | None], list[bool]]:
+        ext_end = getattr(req, "extend_end", None)
+        orig_ids = getattr(req, "origin_input_ids", None)
+        if orig_ids is None:
+            orig_ids = getattr(req, "origin_input_ids_unpadded", None)
+        fill_ids = getattr(req, "fill_ids", None)
+
+        orig_len: int | None = None
+        chunk_end: int | None = None
+        if orig_ids is not None and hasattr(orig_ids, "__len__") and len(orig_ids) > 0:
+            orig_len = len(orig_ids)
+            if ext_end is not None:
+                chunk_end = int(ext_end)
+            elif fill_ids is not None and hasattr(fill_ids, "__len__") and len(fill_ids) >= chunk_len:
+                chunk_end = len(fill_ids)
+            elif not _is_middle_prefill_chunk(req):
+                chunk_end = max(orig_len, chunk_len)
+        elif ext_end is not None and fill_ids is not None and hasattr(fill_ids, "__len__"):
+            orig_len = len(fill_ids)
+            chunk_end = int(ext_end)
+
+        if orig_len is not None and chunk_end is not None and chunk_len <= chunk_end:
+            chunk_start = chunk_end - chunk_len
+            bnd_pos = max(0, orig_len - 1)
+            out_rids: list[str | None] = []
+            out_bnds: list[bool] = []
+            for j in range(chunk_len):
+                pos = chunk_start + j
+                if pos < bnd_pos:
+                    out_rids.append(None)
+                    out_bnds.append(False)
+                elif pos == bnd_pos:
+                    out_rids.append(rid)
+                    out_bnds.append(True)
+                else:
+                    out_rids.append(rid)
+                    out_bnds.append(False)
+            return out_rids, out_bnds
+
+        if _is_middle_prefill_chunk(req) or chunk_len <= 0:
+            return [None] * chunk_len, [False] * chunk_len
+        return ([None] * (chunk_len - 1)) + [rid], ([False] * (chunk_len - 1)) + [True]
+
+    extend_lens = getattr(batch, "extend_lens", None)
+    if extend_lens is not None and len(extend_lens) == len(req_gates):
+        all_rids: list[str | None] = []
+        all_bnds: list[bool] = []
+        for r, rid, g, ln in zip(reqs, rids, req_gates, extend_lens, strict=True):
+            n = int(ln.item()) if hasattr(ln, "item") else int(ln)
+            if n <= 0:
+                continue
+            if not g:
+                all_rids.extend([None] * n)
+                all_bnds.extend([False] * n)
+            else:
+                rr, bb = _expand_prefill_req(r, rid, n)
+                all_rids.extend(rr)
+                all_bnds.extend(bb)
+        return all_rids, all_bnds
+
+    if total_tokens is not None and len(req_gates) == 1:
+        n = int(total_tokens)
+        if not req_gates[0]:
+            return [None] * n, [False] * n
+        return _expand_prefill_req(reqs[0], rids[0], n)
+
+    return [rid if g else None for rid, g in zip(rids, req_gates)], [False] * len(rids)
 
 
 async def _send_json_error(send: Callable, status: int, detail: str) -> None:

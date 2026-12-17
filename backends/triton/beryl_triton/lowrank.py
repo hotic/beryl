@@ -15,7 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import math
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 import torch
 import torch.nn as nn
@@ -68,27 +68,53 @@ if _HAS_TRITON:
         stride_ud,
         HIDDEN_SIZE: tl.constexpr,
         RANK: tl.constexpr,
-        BLOCK_N: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         if (tl.load(GATE_ptr + row) & 1) == 0:
             return  # strict 0-ULP: zero adapter reads, zero Y writes
 
-        offs = tl.arange(0, BLOCK_N)
-        d_mask = offs < HIDDEN_SIZE
-        row_ptr = Y_ptr + row * stride_yt + offs
-        yf = tl.load(row_ptr, mask=d_mask, other=0.0).to(tl.float32)
+        r_offs = tl.arange(0, BLOCK_R)
+        r_mask = r_offs < RANK
 
-        delta = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for r in tl.static_range(RANK):
-            b_row = tl.load(B_ptr + r * stride_bd + offs, mask=d_mask, other=0.0).to(tl.float32)
-            bias_r = tl.load(BIAS_ptr + r)
-            z_r = tl.sum(yf * b_row, axis=0) + bias_r
-            z_r = z_r * tl.sigmoid(z_r)
-            u_row = tl.load(UT_ptr + r * stride_ud + offs, mask=d_mask, other=0.0).to(tl.float32)
-            delta += z_r * u_row
+        # Pass 1: tiled projection z = SiLU(B @ y + b) with bounded register footprint for arbitrary D.
+        z = tl.zeros((BLOCK_R,), dtype=tl.float32)
+        for d0 in range(0, HIDDEN_SIZE, BLOCK_D):
+            d_offs = d0 + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < HIDDEN_SIZE
+            y_chunk = tl.load(Y_ptr + row * stride_yt + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            b_chunk = tl.load(
+                B_ptr + r_offs[:, None] * stride_bd + d_offs[None, :],
+                mask=r_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            z += tl.sum(b_chunk * y_chunk[None, :], axis=1)
 
-        tl.store(row_ptr, (yf + delta).to(Y_ptr.dtype.element_ty), mask=d_mask)
+        bias = tl.load(BIAS_ptr + r_offs, mask=r_mask, other=0.0).to(tl.float32)
+        z = tl.where(r_mask, z + bias, 0.0)
+        z = z * tl.sigmoid(z)
+        if tl.max(tl.abs(z), axis=0) == 0.0:
+            return  # zero-delta guard preserves -0.0 / 0-ULP
+
+        # Pass 2: tiled update y <- y + U_T^T @ z (skipping chunks whose delta is identically zero).
+        for d0 in range(0, HIDDEN_SIZE, BLOCK_D):
+            d_offs = d0 + tl.arange(0, BLOCK_D)
+            d_mask = d_offs < HIDDEN_SIZE
+            u_chunk = tl.load(
+                UT_ptr + r_offs[:, None] * stride_ud + d_offs[None, :],
+                mask=r_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            delta_chunk = tl.sum(z[:, None] * u_chunk, axis=0)
+            if tl.max(tl.abs(delta_chunk), axis=0) != 0.0:
+                y_ptr_chunk = Y_ptr + row * stride_yt + d_offs
+                y_chunk = tl.load(y_ptr_chunk, mask=d_mask, other=0.0).to(tl.float32)
+                tl.store(
+                    y_ptr_chunk,
+                    (y_chunk + delta_chunk).to(Y_ptr.dtype.element_ty),
+                    mask=d_mask & (delta_chunk != 0.0),
+                )
 
     @triton.jit
     def _lowrank_orthorot_inplace_kernel(
@@ -129,19 +155,26 @@ if _HAS_TRITON:
             other=0.0,
         ).to(tl.float32)
         c = tl.sum(m_mat * p[None, :], axis=1)
+        if tl.max(tl.abs(c), axis=0) == 0.0:
+            return  # identity rotation M == 0 preserves -0.0 / 0-ULP
 
         for d0 in range(0, HIDDEN_SIZE, BLOCK_D):
             d_offs = d0 + tl.arange(0, BLOCK_D)
             d_mask = d_offs < HIDDEN_SIZE
-            y_ptr_chunk = Y_ptr + row * stride_yt + d_offs
-            y_chunk = tl.load(y_ptr_chunk, mask=d_mask, other=0.0).to(tl.float32)
             q_chunk = tl.load(
                 QT_ptr + r_offs[:, None] * stride_qd + d_offs[None, :],
                 mask=r_mask[:, None] & d_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             delta_chunk = tl.sum(c[:, None] * q_chunk, axis=0)
-            tl.store(y_ptr_chunk, (y_chunk + delta_chunk).to(Y_ptr.dtype.element_ty), mask=d_mask)
+            if tl.max(tl.abs(delta_chunk), axis=0) != 0.0:
+                y_ptr_chunk = Y_ptr + row * stride_yt + d_offs
+                y_chunk = tl.load(y_ptr_chunk, mask=d_mask, other=0.0).to(tl.float32)
+                tl.store(
+                    y_ptr_chunk,
+                    (y_chunk + delta_chunk).to(Y_ptr.dtype.element_ty),
+                    mask=d_mask & (delta_chunk != 0.0),
+                )
 
 
 def _validate_inplace_y_and_gate(y: torch.Tensor, gate_buf: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -248,8 +281,9 @@ def _ensure_lowrank_custom_ops() -> None:
             U_T.stride(0),
             HIDDEN_SIZE=d,
             RANK=r,
-            BLOCK_N=_next_pow2(d),
-            num_warps=8,
+            BLOCK_R=max(2, _next_pow2(r)),
+            BLOCK_D=512,
+            num_warps=4,
         )
 
     @_silu_inplace_op.register_fake
@@ -447,6 +481,22 @@ class LowRankSiteModule(nn.Module):
         if not req_enabled or y.numel() == 0:
             return y
         orig_shape = y.shape
+        if (
+            not self.training
+            and _HAS_TRITON
+            and y.is_cuda
+            and y.dtype in _ALLOWED_ACT_DTYPES
+            and y.stride(-1) == 1
+        ):
+            out = y.clone().contiguous()
+            y2d = out.view(-1, self.hidden_size)
+            gate_ones = torch.ones((y2d.shape[0],), dtype=torch.int32, device=y.device)
+            if self.op_kind == BRL_OP_LOWRANK_SILU:
+                launch_lowrank_silu_inplace(y2d, self.B, self.b, self.U_T, gate_ones)
+                return out.view(orig_shape)
+            if self._baked_ortho and self.Q_baked is not None and self.M_baked is not None:
+                launch_lowrank_orthorot_inplace(y2d, self.Q_baked, self.M_baked, gate_ones)
+                return out.view(orig_shape)
         yf = y.reshape(-1, self.hidden_size).to(torch.float32)
         delta = self.compute_delta(yf)
         return (yf + delta).to(y.dtype).reshape(orig_shape)
@@ -773,3 +823,307 @@ class LowRankRuntime(nn.Module):
         for h in self._handles:
             h.remove()
         self._handles.clear()
+
+
+class BatchLowRankExecutor:
+    """Continuous-batching, CUDA-Graph-safe, zero-sync `BRL1` executor for SGLang & vLLM.
+
+    - Preserves strict `0-ULP` on disabled requests and on prompt prefix body `[0 .. len(P)-2]`.
+    - Evaluates optional read-only upstream `AutoRoute` probes on boundary rows `pos == len(P)-1`
+      and latches per-request slot state directly in fixed-address device buffers (zero `.item()`).
+    - Dispatches fused Triton in-place custom ops (`torch.ops.beryl.lowrank_*_inplace`) on CUDA,
+      with an exact masked PyTorch tensor fallback for CPU / non-Triton environments.
+    """
+
+    def __init__(
+        self,
+        adapter: LowRankAdapter,
+        device: torch.device | str = "cuda",
+        *,
+        max_tokens: int = 65536,
+        max_slots: int = 4096,
+    ) -> None:
+        validate_lowrank_adapter(adapter)
+        self.adapter = adapter
+        self.device = torch.device(device)
+        self.n_layers = adapter.n_layers
+        self.n_embd = adapter.n_embd
+        self.n_sites = 2 * adapter.n_layers
+        self.max_tokens = max(1024, int(max_tokens))
+        self.max_slots = max(64, int(max_slots))
+
+        wire_dt = {
+            0: torch.float16,
+            1: torch.bfloat16,
+            2: torch.float32,
+        }.get(adapter.dtype_code, torch.float32)
+
+        self._write_blocks: dict[int, dict[str, torch.Tensor | int]] = {}
+        active = [False] * self.n_sites
+        for blk in adapter.blocks:
+            active[blk.site] = True
+            if blk.op_kind == BRL_OP_LOWRANK_SILU:
+                assert blk.B is not None and blk.b is not None and blk.U_T is not None
+                self._write_blocks[blk.site] = {
+                    "op_kind": BRL_OP_LOWRANK_SILU,
+                    "B": torch.from_numpy(blk.B.copy()).to(device=self.device, dtype=wire_dt).contiguous(),
+                    "b": torch.from_numpy(blk.b.copy()).to(device=self.device, dtype=torch.float32).contiguous(),
+                    "U_T": torch.from_numpy(blk.U_T.copy()).to(device=self.device, dtype=wire_dt).contiguous(),
+                }
+            else:
+                assert blk.Q_T is not None and blk.M is not None
+                self._write_blocks[blk.site] = {
+                    "op_kind": BRL_OP_ORTHO_ROT,
+                    "Q_T": torch.from_numpy(blk.Q_T.copy()).to(device=self.device, dtype=wire_dt).contiguous(),
+                    "M": torch.from_numpy(blk.M.copy()).to(device=self.device, dtype=torch.float32).contiguous(),
+                }
+
+        self._route_sites: dict[int, tuple[torch.Tensor, float, float]] = {}
+        self.first_route_site: int = -1
+        self.last_route_site: int = -1
+        self.route_thresh: float = 0.0
+        if adapter.route_probe is not None:
+            rp = adapter.route_probe
+            self.route_thresh = float(rp.thresh)
+            self.first_route_site = int(rp.sites[0])
+            self.last_route_site = int(rp.sites[-1])
+            for idx, rs in enumerate(rp.sites):
+                active[rs] = True
+                vec = torch.from_numpy(rp.vecs[idx].copy()).to(device=self.device, dtype=torch.float32).contiguous()
+                self._route_sites[int(rs)] = (vec, float(rp.mus[idx]), float(rp.inv_sds[idx]))
+
+        self.active_sites: list[bool] = active
+
+        # Fixed-address device buffers (never reallocated during CUDA Graph capture/replay).
+        # Extra sentinel slot at index `max_slots` absorbs non-boundary scatter writes race-free.
+        self.route_scores = torch.zeros((self.max_tokens,), dtype=torch.float32, device=self.device)
+        self.slot_latched = torch.zeros((self.max_slots + 1,), dtype=torch.int32, device=self.device)
+        self.row_slots = torch.full((self.max_tokens,), -1, dtype=torch.int32, device=self.device)
+        self.row_is_boundary = torch.zeros((self.max_tokens,), dtype=torch.int32, device=self.device)
+        self.row_gate_buf = torch.zeros((self.max_tokens,), dtype=torch.int32, device=self.device)
+
+        self._last_dirty: int = 0
+        self._batch_configured: bool = False
+
+        self._req_to_slot: dict[str, int] = {}
+        self._free_slots: list[int] = list(range(self.max_slots - 1, -1, -1))
+
+        self.use_triton = (
+            _HAS_TRITON
+            and self.device.type == "cuda"
+            and __import__("os").environ.get("BERYL_USE_TRITON", "1") != "0"
+        )
+        if self.use_triton:
+            _ensure_lowrank_custom_ops()
+
+    @property
+    def has_autoroute(self) -> bool:
+        return len(self._route_sites) > 0
+
+    def site_active(self, site: int) -> bool:
+        return 0 <= site < self.n_sites and self.active_sites[site]
+
+    def _alloc_slot(self, req_id: str) -> int:
+        slot = self._req_to_slot.get(req_id)
+        if slot is not None:
+            return slot
+        if not self._free_slots:
+            raise RuntimeError(
+                f"Beryl BRL1 active concurrent requests exceed max_slots={self.max_slots}"
+            )
+        slot = self._free_slots.pop()
+        self._req_to_slot[req_id] = slot
+        init_val = 0 if self.has_autoroute else 1
+        self.slot_latched[slot] = init_val
+        return slot
+
+    def finish_request(self, req_id: str) -> None:
+        slot = self._req_to_slot.pop(req_id, None)
+        if slot is not None:
+            self.slot_latched[slot] = 0
+            self._free_slots.append(slot)
+
+    def reset_all_requests(self) -> None:
+        self._req_to_slot.clear()
+        self._free_slots = list(range(self.max_slots - 1, -1, -1))
+        self.slot_latched.zero_()
+        self._batch_configured = False
+
+    def configure_batch(
+        self,
+        row_req_ids: Sequence[str | None],
+        row_is_prompt_boundary: Sequence[bool],
+        *,
+        total_rows: int | None = None,
+    ) -> None:
+        """Populate fixed-address `row_slots` and `row_is_boundary` for the upcoming forward step.
+
+        Entries with `req_id is None` (disabled requests or prompt body `[0 .. len(P)-2]`) receive
+        `slot = -1` and are guaranteed strict `0-ULP` pass-through.
+        """
+        n = len(row_req_ids)
+        if n != len(row_is_prompt_boundary):
+            raise ValueError("row_req_ids and row_is_prompt_boundary must have identical length")
+        if n > self.max_tokens:
+            raise RuntimeError(f"Beryl BRL1 batch tokens ({n}) exceed max_tokens={self.max_tokens}")
+
+        clear_to = min(max(n, int(total_rows or 0), self._last_dirty), self.max_tokens)
+        if clear_to > 0:
+            slots_list = [-1] * clear_to
+            bnd_list = [0] * clear_to
+            for i in range(n):
+                rid = row_req_ids[i]
+                if rid is not None:
+                    slots_list[i] = self._alloc_slot(rid)
+                    bnd_list[i] = 1 if row_is_prompt_boundary[i] else 0
+            # Synchronous copy_ stages through PyTorch's stream-tracked pinned allocator so
+            # subsequent CPU calls never clobber an in-flight asynchronous H2D DMA transfer.
+            self.row_slots[:clear_to].copy_(torch.tensor(slots_list, dtype=torch.int32))
+            self.row_is_boundary[:clear_to].copy_(torch.tensor(bnd_list, dtype=torch.int32))
+            if not self.has_autoroute:
+                valid = self.row_slots[:clear_to] >= 0
+                self.row_gate_buf[:clear_to] = torch.where(valid, 1, 0).to(torch.int32)
+        self._last_dirty = n
+        self._batch_configured = True
+
+    def apply_site(
+        self,
+        y2d: torch.Tensor,
+        site: int,
+        *,
+        default_token_gate: torch.Tensor | None = None,
+        per_request_gate: bool = False,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+        tp_group: Any = None,
+        all_reduce_fn: Any = None,
+    ) -> torch.Tensor:
+        """Execute read-only AutoRoute probing and/or fused low-rank write at `site`."""
+        t_rows = int(y2d.shape[0])
+        if t_rows <= 0:
+            return y2d
+        if t_rows > self.max_tokens:
+            raise RuntimeError(f"Beryl BRL1 forward rows ({t_rows}) exceed max_tokens={self.max_tokens}")
+
+        is_capturing = bool(y2d.is_cuda and torch.cuda.is_current_stream_capturing())
+
+        # Direct-call convenience fallback ONLY when NOT capturing a CUDA Graph (never bake
+        # synthetic single-call slot writes into a captured serving CUDA Graph!).
+        if not self._batch_configured and not is_capturing:
+            if not self.has_autoroute:
+                if per_request_gate and default_token_gate is not None:
+                    self.row_gate_buf[:t_rows] = (default_token_gate[:t_rows] & 1).to(torch.int32)
+                else:
+                    self.row_gate_buf[:t_rows].fill_(1)
+            else:
+                if site == self.first_route_site:
+                    self.row_slots[:t_rows].fill_(0)
+                    self.row_is_boundary[:t_rows].zero_()
+                    self.row_is_boundary[t_rows - 1] = 1
+                    if t_rows > 1:
+                        self.row_slots[: t_rows - 1].fill_(-1)
+                    if per_request_gate and default_token_gate is not None:
+                        en = (default_token_gate[:t_rows] & 1) != 0
+                        self.row_slots[:t_rows] = torch.where(en, self.row_slots[:t_rows], -1)
+
+        r_entry = self._route_sites.get(site)
+        if r_entry is not None:
+            vec, mu, inv_sd = r_entry
+            if site == self.first_route_site:
+                self.route_scores[:t_rows].zero_()
+            with torch.no_grad():
+                dots = torch.matmul(y2d.to(torch.float32), vec)
+                self.route_scores[:t_rows].add_((dots - mu) * inv_sd)
+
+                if site == self.last_route_site:
+                    slots = self.row_slots[:t_rows]
+                    is_bnd = (self.row_is_boundary[:t_rows] != 0) & (slots >= 0)
+                    fired = (self.route_scores[:t_rows] > self.route_thresh).to(torch.int32)
+                    if tp_size > 1:
+                        auth_fired = fired if tp_rank == 0 else torch.zeros_like(fired)
+                        if all_reduce_fn is not None:
+                            all_reduce_fn(auth_fired, op="sum")
+                        else:
+                            import torch.distributed as dist
+
+                            if not (dist.is_available() and dist.is_initialized()):
+                                raise RuntimeError(
+                                    "Beryl BRL1 tp_size > 1 requires all_reduce_fn or initialized torch.distributed"
+                                )
+                            dist.all_reduce(auth_fired, op=dist.ReduceOp.SUM, group=tp_group)
+                        fired = auth_fired
+
+                    # Race-free device latch update (zero `.item()` sync): each active request has at most
+                    # one boundary row (`pos == len(P)-1`), while all non-boundary rows target sentinel
+                    # `max_slots`, guaranteeing zero index collisions with real request slots `0..max_slots-1`.
+                    safe_slots = slots.clamp(min=0, max=self.max_slots - 1).to(torch.long)
+                    sentinel = torch.full_like(safe_slots, self.max_slots)
+                    write_slots = torch.where(is_bnd, safe_slots, sentinel)
+                    write_vals = torch.where(is_bnd, fired, torch.zeros_like(fired))
+                    self.slot_latched.scatter_(0, write_slots, write_vals)
+
+                    latched_now = self.slot_latched.index_select(0, safe_slots)
+                    self.row_gate_buf[:t_rows] = torch.where(slots >= 0, latched_now, 0)
+
+        blk = self._write_blocks.get(site)
+        if blk is None:
+            return y2d
+
+        if self.has_autoroute and (self._batch_configured or is_capturing):
+            slots = self.row_slots[:t_rows]
+            safe_slots = slots.clamp(min=0, max=self.max_slots - 1).to(torch.long)
+            latched_now = self.slot_latched.index_select(0, safe_slots)
+            self.row_gate_buf[:t_rows] = torch.where(slots >= 0, latched_now, 0)
+
+        gate_slice = self.row_gate_buf[:t_rows]
+        if self.use_triton and y2d.is_cuda and y2d.stride(-1) == 1:
+            if blk["op_kind"] == BRL_OP_LOWRANK_SILU:
+                launch_lowrank_silu_inplace(
+                    y2d,
+                    blk["B"],    # type: ignore[arg-type]
+                    blk["b"],    # type: ignore[arg-type]
+                    blk["U_T"],  # type: ignore[arg-type]
+                    gate_slice,
+                )
+            else:
+                launch_lowrank_orthorot_inplace(
+                    y2d,
+                    blk["Q_T"],  # type: ignore[arg-type]
+                    blk["M"],    # type: ignore[arg-type]
+                    gate_slice,
+                )
+            return y2d
+
+        if is_capturing:
+            raise RuntimeError(
+                "Beryl BRL1 CUDA Graph capture requires Triton custom ops (BERYL_USE_TRITON=1)"
+            )
+
+        # Exact CPU / non-Triton tensor fallback preserving per-element 0-ULP on zero-delta coordinates.
+        with torch.no_grad():
+            active_mask = (gate_slice & 1) != 0
+            if not bool(torch.any(active_mask).item()):
+                return y2d
+            idx = torch.nonzero(active_mask, as_tuple=False).squeeze(1)
+            y_orig_sub = y2d.index_select(0, idx)
+            ys = y_orig_sub.to(torch.float32)
+            if blk["op_kind"] == BRL_OP_LOWRANK_SILU:
+                b_mat = blk["B"].to(torch.float32)    # type: ignore[union-attr]
+                bias = blk["b"].to(torch.float32)     # type: ignore[union-attr]
+                u_t = blk["U_T"].to(torch.float32)    # type: ignore[union-attr]
+                z = F.silu(F.linear(ys, b_mat, bias))
+                delta = z @ u_t
+            else:
+                q_t = blk["Q_T"].to(torch.float32)    # type: ignore[union-attr]
+                m_mat = blk["M"].to(torch.float32)    # type: ignore[union-attr]
+                delta = ((ys @ q_t.T) @ m_mat.T) @ q_t
+            nz = torch.any(delta != 0.0, dim=-1)
+            if bool(torch.any(nz).item()):
+                sub_idx = idx[nz]
+                updated = torch.where(
+                    delta[nz] != 0.0,
+                    (ys[nz] + delta[nz]).to(y2d.dtype),
+                    y_orig_sub[nz],
+                )
+                y2d.index_copy_(0, sub_idx, updated)
+        return y2d

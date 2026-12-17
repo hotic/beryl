@@ -41,11 +41,11 @@ from beryl.format import (
 )
 from beryl_triton.bop_sidecar import OverthinkRuntimeSidecar
 from beryl_triton.kernels import (
-    _FORCE_TORCH,
     _HAS_TRITON,
     _next_pow2,
     _spherical_coeffs_torch,
 )
+from beryl_triton.lowrank import BatchLowRankExecutor
 
 if _HAS_TRITON:
     from beryl_triton.kernels import (
@@ -162,29 +162,29 @@ class BGARuntimeSidecar:
             bga_path,
             require_stateless=True,
         )
-        if self.bundle.has_lowrank:
-            raise NotImplementedError(
-                "BGARuntimeSidecar executes directional BGA axes and embedded BOP1 probes; "
-                "use beryl_triton.lowrank.LowRankRuntime for `.bga` files containing embedded BRL1 low-rank chunks."
-            )
         self.n_layers = self.bundle.n_layers
         self.n_embd = self.bundle.n_embd
         self.n_sites = 2 * self.n_layers
+        self.max_gate_tokens = max(1024, int(max_gate_tokens))
         self.table: BGATable | None = (
             _table_from_sidecar(self.bundle.sidecar, self.device)
             if self.bundle.sidecar is not None
             else None
         )
         self.bop: OverthinkRuntimeSidecar | None = (
-            OverthinkRuntimeSidecar(self.bundle.bop, device=self.device, max_tokens=max_gate_tokens)
+            OverthinkRuntimeSidecar(self.bundle.bop, device=self.device, max_tokens=self.max_gate_tokens)
             if self.bundle.bop is not None
+            else None
+        )
+        self.lowrank: BatchLowRankExecutor | None = (
+            BatchLowRankExecutor(self.bundle.lowrank, device=self.device, max_tokens=self.max_gate_tokens)
+            if self.bundle.lowrank is not None
             else None
         )
         self.enabled = True
         self.cuda_graph_safe = cuda_graph_safe
         self.per_request_gate = bool(per_request_gate)
         self.default_gate = int(default_gate)
-        self.max_gate_tokens = max(1024, int(max_gate_tokens))
         if telemetry is None:
             telemetry = os.environ.get("BERYL_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
         self.telemetry_enabled = bool(telemetry)
@@ -204,6 +204,7 @@ class BGARuntimeSidecar:
             bool(
                 (self.table is not None and self.table.active_sites[s])
                 or (self.bop is not None and self.bop.site_active(s))
+                or (self.lowrank is not None and self.lowrank.site_active(s))
             )
             for s in range(self.n_sites)
         ]
@@ -236,11 +237,6 @@ class BGARuntimeSidecar:
         # Fixed-address GPU state and token_gate buffers.
         self.state_buf = torch.zeros((2,), dtype=torch.int32, device=self.device)
         self.token_gate_mask = torch.zeros((self.max_gate_tokens,), dtype=torch.int32, device=self.device)
-        self._gate_host_pin = (
-            torch.zeros((self.max_gate_tokens,), dtype=torch.int32, pin_memory=True)
-            if self.device.type == "cuda"
-            else torch.zeros((self.max_gate_tokens,), dtype=torch.int32)
-        )
         self._last_gate_dirty = 0
         self._sync_state_buf()
         self._handles: list[Any] = []
@@ -254,8 +250,16 @@ class BGARuntimeSidecar:
         return self.bop is not None
 
     @property
+    def has_lowrank(self) -> bool:
+        return self.lowrank is not None
+
+    @property
+    def is_stage_sensitive(self) -> bool:
+        return self.bundle.is_stage_sensitive
+
+    @property
     def residual_digest(self) -> str | None:
-        return self.table.residual_digest if self.table is not None else None
+        return self.bundle.residual_digest
 
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
@@ -357,17 +361,20 @@ class BGARuntimeSidecar:
         """
         if _is_cuda_graph_capturing(self.device):
             return 0
-        n = min(len(gate_values), self.max_gate_tokens)
+        if len(gate_values) > self.max_gate_tokens:
+            raise RuntimeError(
+                f"Beryl token_gate batch size ({len(gate_values)}) exceeds max_gate_tokens={self.max_gate_tokens}"
+            )
+        n = len(gate_values)
         clear_to = min(max(n, int(total_rows or 0), self._last_gate_dirty), self.max_gate_tokens)
         if clear_to <= 0:
             return 0
-        host_slice = self._gate_host_pin[:clear_to]
-        if n > 0:
-            for i in range(n):
-                host_slice[i] = int(gate_values[i]) & 0xFF
+        vals = [int(gate_values[i]) & 0xFF for i in range(n)]
         if clear_to > n:
-            host_slice[n:clear_to].zero_()
-        self.token_gate_mask[:clear_to].copy_(host_slice, non_blocking=(self.device.type == "cuda"))
+            vals.extend([0] * (clear_to - n))
+        # Synchronous copy_ uses PyTorch's stream-tracked staging allocator so subsequent
+        # CPU updates never overwrite an in-flight H2D DMA buffer.
+        self.token_gate_mask[:clear_to].copy_(torch.tensor(vals, dtype=torch.int32))
         self._last_gate_dirty = n
         return n
 
@@ -553,6 +560,25 @@ class BGARuntimeSidecar:
         y2d.index_copy_(0, idx, y_sub.to(y2d.dtype))
         return y2d
 
+    def configure_lowrank_batch(
+        self,
+        row_req_ids: Sequence[str | None],
+        row_is_prompt_boundary: Sequence[bool],
+        *,
+        total_rows: int | None = None,
+    ) -> None:
+        """Configure per-row request slot and prompt-boundary flags for embedded `BRL1` execution."""
+        if self.lowrank is None or _is_cuda_graph_capturing(self.device):
+            return
+        self.lowrank.configure_batch(row_req_ids, row_is_prompt_boundary, total_rows=total_rows)
+
+    def finish_request(self, req_id: str) -> None:
+        """Release all per-request state (`BOP1` tracker and `BRL1` route latch) upon request completion."""
+        if self.bop is not None:
+            self.bop.finish_request(req_id)
+        if self.lowrank is not None:
+            self.lowrank.finish_request(req_id)
+
     def apply_site(
         self,
         y: torch.Tensor,
@@ -566,7 +592,7 @@ class BGARuntimeSidecar:
         tp_sync_mode: str = "rank0_coeff",
         is_sp: bool = False,
     ) -> torch.Tensor:
-        """Observe read-only `.bop` probe and apply BGA v1-v3 steering at `site` (0-ULP on bypass)."""
+        """Observe read-only `.bop` probe and apply BGA v1-v3 / BRL1 steering at `site` (0-ULP on bypass)."""
         if not self.enabled:
             return y
 
@@ -574,124 +600,187 @@ class BGARuntimeSidecar:
         if self.bop is not None and self.bop.site_active(site):
             self.bop.observe_site(y, site)
 
-        if self.table is None or not self.table.active_sites[site]:
+        has_bga_site = self.table is not None and self.table.active_sites[site]
+        has_brl_site = self.lowrank is not None and self.lowrank.site_active(site)
+        if not has_bga_site and not has_brl_site:
             return y
 
         orig_shape = y.shape
         n_embd = orig_shape[-1]
-        if n_embd != self.table.n_embd:
+        if n_embd != self.n_embd:
             return y
 
-        y2d = y.reshape(-1, n_embd)
+        # Guarantee a shared-storage 2D view when possible; if outer dims are non-contiguous,
+        # stage into a contiguous workspace and copy back ONLY so updates are never silently lost.
+        needs_copy_back = False
+        if y.ndim == 2 and y.stride(-1) == 1:
+            y2d = y
+        else:
+            try:
+                y2d = y.view(-1, n_embd)
+                if y2d.data_ptr() != y.data_ptr() or y2d.stride(-1) != 1:
+                    raise RuntimeError("non-aliasing or strided view")
+            except RuntimeError:
+                y2d = y.contiguous().view(-1, n_embd)
+                needs_copy_back = True
+
         t_rows = y2d.shape[0]
         if t_rows == 0:
             return y
+        if (has_bga_site and self.table is not None and self.table.has_agg) and t_rows > self.max_gate_tokens:
+            raise RuntimeError(
+                f"Beryl BGX3 batch rows ({t_rows}) exceed fixed consensus buffer max_gate_tokens={self.max_gate_tokens}"
+            )
 
-        if self.use_triton and y2d.is_cuda and y2d.stride(-1) == 1 and y2d.device == self.device:
-            det_ptr = self._det_sites[site] if self._det_sites is not None else self._dir_sites[site]
-            need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
-            if not need_sync:
-                _bga3_fused_inplace_kernel[(t_rows,)](
+        if has_bga_site and self.table is not None:
+            if self.use_triton and y2d.is_cuda and y2d.stride(-1) == 1 and y2d.device == self.device:
+                det_ptr = self._det_sites[site] if self._det_sites is not None else self._dir_sites[site]
+                need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
+                if not need_sync:
+                    _bga3_fused_inplace_kernel[(t_rows,)](
+                        y2d,
+                        self._p4_sites[site],
+                        self._dir_sites[site],
+                        det_ptr,
+                        self.state_buf,
+                        self.token_gate_mask,
+                        self._tel_sites[site],
+                        self._agg_cfg_sites[site],
+                        self.agg_accum_buf,
+                        y2d.stride(0),
+                        int(gate_offset),
+                        self.max_gate_tokens,
+                        HIDDEN_SIZE=n_embd,
+                        MAX_AXES=self.table.n_axes,
+                        BLOCK_N=self._block_n,
+                        TRACK_TELEMETRY=self.telemetry_enabled,
+                        HAS_AGG=self.table.has_agg,
+                        num_warps=self._num_warps,
+                    )
+                else:
+                    cols = self.table.n_axes * 2
+                    if t_rows <= self._coeff_scratch.shape[0]:
+                        coeffs = self._coeff_scratch[:t_rows, :cols]
+                    else:
+                        coeffs = torch.empty((t_rows, cols), dtype=torch.float32, device=self.device)
+
+                    if tp_sync_mode != "rank0_coeff":
+                        raise ValueError(
+                            f"Unsupported tp_sync_mode {tp_sync_mode!r}; signed steering coefficients "
+                            "require 'rank0_coeff' (all-reduce MAX drops negative linear/spherical updates)."
+                        )
+                    is_auth = tp_rank == 0
+                    _bga3_probe_coeffs_kernel[(t_rows,)](
+                        y2d,
+                        self._p4_sites[site],
+                        self._dir_sites[site],
+                        det_ptr,
+                        self.state_buf,
+                        self.token_gate_mask,
+                        coeffs,
+                        self._agg_cfg_sites[site],
+                        self.agg_accum_buf,
+                        y2d.stride(0),
+                        coeffs.stride(0),
+                        int(gate_offset),
+                        self.max_gate_tokens,
+                        HIDDEN_SIZE=n_embd,
+                        MAX_AXES=self.table.n_axes,
+                        BLOCK_N=self._block_n,
+                        IS_AUTHORITY=is_auth,
+                        HAS_AGG=self.table.has_agg,
+                        num_warps=self._num_warps,
+                    )
+                    if all_reduce_fn is not None:
+                        all_reduce_fn(coeffs, op="sum")
+                    else:
+                        import torch.distributed as dist
+
+                        dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
+
+                    _bga3_apply_coeffs_inplace_kernel[(t_rows,)](
+                        y2d,
+                        self._dir_sites[site],
+                        self.state_buf,
+                        coeffs,
+                        self._tel_sites[site],
+                        y2d.stride(0),
+                        coeffs.stride(0),
+                        HIDDEN_SIZE=n_embd,
+                        MAX_AXES=self.table.n_axes,
+                        BLOCK_N=self._block_n,
+                        TRACK_TELEMETRY=self.telemetry_enabled,
+                        num_warps=self._num_warps,
+                    )
+            else:
+                y2d = self._apply_torch_fallback(
                     y2d,
-                    self._p4_sites[site],
-                    self._dir_sites[site],
-                    det_ptr,
-                    self.state_buf,
-                    self.token_gate_mask,
-                    self._tel_sites[site],
-                    self._agg_cfg_sites[site],
-                    self.agg_accum_buf,
-                    y2d.stride(0),
-                    int(gate_offset),
-                    self.max_gate_tokens,
-                    HIDDEN_SIZE=n_embd,
-                    MAX_AXES=self.table.n_axes,
-                    BLOCK_N=self._block_n,
-                    TRACK_TELEMETRY=self.telemetry_enabled,
-                    HAS_AGG=self.table.has_agg,
-                    num_warps=self._num_warps,
+                    site,
+                    gate_offset=gate_offset,
+                    tp_size=tp_size,
+                    tp_rank=tp_rank,
+                    tp_group=tp_group,
+                    all_reduce_fn=all_reduce_fn,
+                    tp_sync_mode=tp_sync_mode,
+                    is_sp=is_sp,
                 )
-                return y
 
-            cols = self.table.n_axes * 2
-            if t_rows <= self._coeff_scratch.shape[0]:
-                coeffs = self._coeff_scratch[:t_rows, :cols]
+        if has_brl_site and self.lowrank is not None:
+            need_lr_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
+            y2d = self.lowrank.apply_site(
+                y2d,
+                site,
+                default_token_gate=self.token_gate_mask[int(gate_offset) : int(gate_offset) + t_rows],
+                per_request_gate=self.per_request_gate,
+                tp_size=(tp_size if need_lr_sync else 1),
+                tp_rank=tp_rank,
+                tp_group=tp_group,
+                all_reduce_fn=all_reduce_fn,
+            )
+
+        if needs_copy_back:
+            y_view = y2d.view(orig_shape)
+            if _is_cuda_graph_capturing(y.device):
+                y.copy_(y_view)
             else:
-                coeffs = torch.empty((t_rows, cols), dtype=torch.float32, device=self.device)
-
-            if tp_sync_mode != "rank0_coeff":
-                raise ValueError(
-                    f"Unsupported tp_sync_mode {tp_sync_mode!r}; signed steering coefficients "
-                    "require 'rank0_coeff' (all-reduce MAX drops negative linear/spherical updates)."
+                int_dt = (
+                    torch.int16
+                    if y.element_size() == 2
+                    else (torch.int32 if y.element_size() == 4 else None)
                 )
-            is_auth = tp_rank == 0
-            _bga3_probe_coeffs_kernel[(t_rows,)](
-                y2d,
-                self._p4_sites[site],
-                self._dir_sites[site],
-                det_ptr,
-                self.state_buf,
-                self.token_gate_mask,
-                coeffs,
-                self._agg_cfg_sites[site],
-                self.agg_accum_buf,
-                y2d.stride(0),
-                coeffs.stride(0),
-                int(gate_offset),
-                self.max_gate_tokens,
-                HIDDEN_SIZE=n_embd,
-                MAX_AXES=self.table.n_axes,
-                BLOCK_N=self._block_n,
-                IS_AUTHORITY=is_auth,
-                HAS_AGG=self.table.has_agg,
-                num_warps=self._num_warps,
-            )
-            if all_reduce_fn is not None:
-                all_reduce_fn(coeffs, op="sum")
-            else:
-                import torch.distributed as dist
-
-                dist.all_reduce(coeffs, op=dist.ReduceOp.SUM, group=tp_group)
-
-            _bga3_apply_coeffs_inplace_kernel[(t_rows,)](
-                y2d,
-                self._dir_sites[site],
-                self.state_buf,
-                coeffs,
-                self._tel_sites[site],
-                y2d.stride(0),
-                coeffs.stride(0),
-                HIDDEN_SIZE=n_embd,
-                MAX_AXES=self.table.n_axes,
-                BLOCK_N=self._block_n,
-                TRACK_TELEMETRY=self.telemetry_enabled,
-                num_warps=self._num_warps,
-            )
+                changed = (
+                    not torch.equal(y_view.view(int_dt), y.view(int_dt))
+                    if int_dt is not None
+                    else not torch.equal(y_view, y)
+                )
+                if changed:
+                    y.copy_(y_view)
             return y
-
-        out2d = self._apply_torch_fallback(
-            y2d,
-            site,
-            gate_offset=gate_offset,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            tp_group=tp_group,
-            all_reduce_fn=all_reduce_fn,
-            tp_sync_mode=tp_sync_mode,
-            is_sp=is_sp,
-        )
-        return out2d.reshape(orig_shape)
+        return y2d.view(orig_shape) if y2d.data_ptr() != y.data_ptr() else y
 
     def attach_hf_layers(self, layers: Sequence[Any]) -> int:
-        """Attach BGA / BOP forward hooks to any list of HuggingFace decoder layers.
+        """Attach BGA / BOP / BRL1 forward hooks to any list of HuggingFace decoder layers.
 
-        Inspects `linear_attn` / `self_attn` for half=0 and `mlp` for half=1.
+        Inspects Gemma 2/3/4 `post_attention_layernorm` / `post_feedforward_layernorm` first so
+        interventions always sit right before residual addition, falling back to `linear_attn` /
+        `self_attn` for half=0 and `mlp` / `block_sparse_moe` for half=1.
         """
         if len(layers) != self.n_layers:
             raise ValueError(f"Layer mismatch: model has {len(layers)}, sidecar has {self.n_layers}")
         attached = 0
         for l_idx, layer in enumerate(layers):
-            attn_mod = getattr(layer, "linear_attn", None) or getattr(layer, "self_attn", None)
+            is_sandwich = hasattr(layer, "post_attention_layernorm") and hasattr(
+                layer, "pre_feedforward_layernorm"
+            )
+            attn_mod = (
+                getattr(layer, "post_attention_layernorm", None)
+                if is_sandwich
+                else (
+                    getattr(layer, "linear_attn", None)
+                    or getattr(layer, "self_attn", None)
+                    or getattr(layer, "attn", None)
+                )
+            )
             if attn_mod is not None and self.site_active(2 * l_idx):
                 site0 = 2 * l_idx
 
@@ -705,7 +794,15 @@ class BGARuntimeSidecar:
                 self._handles.append(attn_mod.register_forward_hook(_make_attn_hook(site0)))
                 attached += 1
 
-            mlp_mod = getattr(layer, "mlp", None)
+            mlp_mod = (
+                getattr(layer, "post_feedforward_layernorm", None)
+                if is_sandwich and getattr(layer, "post_feedforward_layernorm", None) is not None
+                else (
+                    getattr(layer, "mlp", None)
+                    or getattr(layer, "block_sparse_moe", None)
+                    or getattr(layer, "feed_forward", None)
+                )
+            )
             if mlp_mod is not None and self.site_active(2 * l_idx + 1):
                 site1 = 2 * l_idx + 1
 

@@ -26,7 +26,7 @@ from typing import Any, Callable
 import torch
 
 from beryl.bundle import probe_artifact_geometry
-from beryl.format import StageMask, TokenGate
+from beryl.format import TokenGate
 from beryl_triton.bop_sidecar import resolve_think_token_ids
 from beryl_triton.sglang_protocol import (
     CACHE_SALT_GATE0,
@@ -37,11 +37,13 @@ from beryl_triton.sglang_protocol import (
     PROVENANCE_CHAT_TEMPLATE,
     PROVENANCE_UNKNOWN,
     BerylAsgiMiddleware,
-    GateProtocolError,
     _CURRENT_REQ_GATE,
     _CURRENT_REQ_PROVENANCE,
+    build_lowrank_rows_for_batch,
     build_token_gates_for_batch,
     compose_cache_salt,
+    current_has_lowrank,
+    current_is_stage_sensitive,
     current_residual_digest,
     env_bga_path,
     env_body_field,
@@ -54,6 +56,7 @@ from beryl_triton.sglang_protocol import (
     env_trace_batch,
     extract_next_token_logits,
     freeze_request_cache_salt,
+    infer_in_think_reverse,
     make_cache_salt,
     parse_and_strip_request,
     parse_cache_salt_gate,
@@ -152,6 +155,8 @@ _STATE: dict[str, Any] = {
     "active_schedule_batch": None,
     "telemetry_started": False,
     "capture_buf": {},     # site_id -> numpy float32 [N]
+    "bespoke_layer_hooks": 0,
+    "attached_model_ids": set(),
 }
 
 
@@ -200,6 +205,11 @@ def _verify_contract(mod: Any, key: str) -> bool:
     }
     _STATE["drift_warnings"].append(detail)
     missing_desc = ", ".join(missing_req or contract.any_of_attrs)
+    if contract.tier == "core" and env_per_request():
+        raise RuntimeError(
+            f"[beryl-sglang] fail-closed core contract drift in {contract.module} "
+            f"(sglang={ver}, tested={TESTED_SGLANG_RANGE}): missing [{missing_desc}]"
+        )
     print(
         f"[beryl-sglang][compat-warning] upstream symbol drift in {contract.module} "
         f"(tier={contract.tier}, sglang={ver}, tested={TESTED_SGLANG_RANGE}): "
@@ -229,10 +239,20 @@ def _start_telemetry_server_once() -> None:
     start_telemetry_server_once(_STATE)
 
 
-def _finish_bop_request(rid: str) -> None:
+def _finish_request(rid: str) -> None:
+    for sc in list(_STATE["sidecars"].values()):
+        if sc is not None:
+            sc.finish_request(rid)
+
+
+def _retract_request(rid: str) -> None:
+    """Reset ephemeral `BOP1` decode state on KV preemption while keeping `BRL1` `AutoRoute` latches intact."""
     for sc in list(_STATE["sidecars"].values()):
         if sc is not None and sc.bop is not None:
             sc.bop.finish_request(rid)
+
+
+_finish_bop_request = _finish_request
 
 
 def get_or_create_sidecar(
@@ -258,15 +278,16 @@ def get_or_create_sidecar(
             default_gate=def_gate,
             telemetry=(bool(env_telemetry_sock()) or None),
         )
-        # If any BGA3 axis uses an explicit stage mask (e.g., DECODE_ONLY), enable token_gate
-        # plumbing automatically even in global mode so prefill vs. decode stage bits apply.
-        if (
-            sc.table is not None
-            and any(m != StageMask.ALL for m in sc.table.axis_stage_masks)
-            and not sc.per_request_gate
-        ):
+        # If any axis is stage-sensitive (THINK_ONLY / StageMask != ALL) or embeds BRL1,
+        # enable token_gate plumbing automatically even in global mode.
+        if sc.is_stage_sensitive and not sc.per_request_gate:
             sc.set_per_request(True)
-        set_cached_residual_digest(path_str, sc.residual_digest)
+        set_cached_residual_digest(
+            path_str,
+            sc.residual_digest,
+            is_stage_sensitive=sc.is_stage_sensitive,
+            has_lowrank=sc.has_lowrank,
+        )
         _STATE["sidecars"][key] = sc
         _start_telemetry_server_once()
         n_act = sum(1 for x in sc.active_sites if x)
@@ -276,7 +297,8 @@ def get_or_create_sidecar(
             f"[beryl-sglang] loaded {path_str} "
             f"({ver_str}, mode={'per_request' if per_req else 'global'}, "
             f"default_gate={def_gate}, active_sites={n_act}/{len(sc.active_sites)}, "
-            f"axes={n_axes}, bop={int(sc.has_bop)}, digest={sc.residual_digest or 'none'}, "
+            f"axes={n_axes}, bop={int(sc.has_bop)}, brl={int(sc.has_lowrank)}, "
+            f"digest={sc.residual_digest or 'none'}, "
             f"L={sc.n_layers}, N={sc.n_embd}, "
             f"use_triton={sc.use_triton}, sglang={detect_sglang_version() or 'unknown'})",
             flush=True,
@@ -299,13 +321,68 @@ def _resolve_tp_info() -> tuple[int, int, Any]:
             get_tensor_model_parallel_rank,
             get_tensor_model_parallel_world_size,
         )
-
-        tp_size = int(get_tensor_model_parallel_world_size())
-        tp_rank = int(get_tensor_model_parallel_rank())
-        tp_grp = get_tensor_model_parallel_group().device_group if tp_size > 1 else None
-        return tp_size, tp_rank, tp_grp
     except Exception:
         return 1, 0, None
+
+    try:
+        tp_size = int(get_tensor_model_parallel_world_size())
+        tp_rank = int(get_tensor_model_parallel_rank())
+    except Exception:
+        return 1, 0, None
+
+    if tp_size <= 1:
+        return 1, 0, None
+    grp = get_tensor_model_parallel_group()
+    tp_grp = getattr(grp, "device_group", None)
+    if tp_grp is None:
+        raise RuntimeError(
+            f"Beryl detected SGLang TP={tp_size} > 1 without an initialized tensor_model_parallel_group().device_group"
+        )
+    return tp_size, tp_rank, tp_grp
+
+
+def _resolve_attn_tp_info() -> tuple[int, int, Any]:
+    try:
+        from sglang.srt.layers.dp_attention import (
+            get_attention_tp_group,
+            get_attention_tp_rank,
+            get_attention_tp_size,
+        )
+
+        atp_size = int(get_attention_tp_size())
+        atp_rank = int(get_attention_tp_rank())
+        atp_grp = get_attention_tp_group().device_group if atp_size > 1 else None
+        return atp_size, atp_rank, atp_grp
+    except Exception:
+        return 1, 0, None
+
+
+def _resolve_pp_size(runner_or_sched: Any = None) -> int:
+    srv_args = getattr(runner_or_sched, "server_args", None)
+    pp_arg = int(getattr(srv_args, "pp_size", 1) or 1) if srv_args is not None else 1
+    if pp_arg > 1:
+        return pp_arg
+    try:
+        from sglang.srt.distributed import get_pp_group
+
+        return int(get_pp_group().world_size)
+    except Exception:
+        return 1
+
+
+def _assert_supported_parallelism(runner_or_sched: Any = None) -> None:
+    pp_size = _resolve_pp_size(runner_or_sched)
+    if pp_size > 1:
+        raise RuntimeError(
+            f"Beryl does not support SGLang Pipeline Parallelism (pp_size={pp_size} > 1); "
+            "cross-layer consensus, BOP1, and BRL1 require all 2*L sites on the same worker."
+        )
+    srv_args = getattr(runner_or_sched, "server_args", None)
+    if srv_args is not None and bool(getattr(srv_args, "enable_dp_attention", False)):
+        raise RuntimeError(
+            "Beryl does not support SGLang --enable-dp-attention: "
+            "DP-local attention rows and gathered global FFN rows do not share row indexing."
+        )
 
 
 def _patch_http_server(mod: Any) -> None:
@@ -337,8 +414,13 @@ def _patch_tokenizer_manager(mod: Any) -> None:
         return int(gate), str(prov)
 
     def _wrapped_generate_request(self, obj, request=None):
+        tok = getattr(self, "tokenizer", None)
+        if tok is not None and _STATE["engine_tokenizer"] is None:
+            _STATE["engine_tokenizer"] = tok
         digest = current_residual_digest()
-        if (env_per_request() or (env_bga_path() and digest)) and hasattr(obj, "cache_salt"):
+        st_sens = current_is_stage_sensitive()
+        has_lr = current_has_lowrank()
+        if (env_per_request() or (env_bga_path() and (digest or has_lr))) and hasattr(obj, "cache_salt"):
             gate, prov = _resolve_req_gate_and_prov(obj, request)
             try:
                 obj._beryl_req_meta = (gate, prov)
@@ -377,9 +459,11 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                             gate=gate,
                             digest=digest,
                             existing_salt=item if isinstance(item, str) else None,
-                            tokenizer=getattr(self, "tokenizer", None),
+                            tokenizer=tok,
                             prompt_token_ids=seq,
                             provenance=prov,
+                            stage_sensitive=st_sens,
+                            has_lowrank=has_lr,
                         )
                         salts.append(s_i)
                     obj.cache_salt = salts
@@ -393,9 +477,11 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                         gate=gate,
                         digest=digest,
                         existing_salt=existing if isinstance(existing, str) else None,
-                        tokenizer=getattr(self, "tokenizer", None),
+                        tokenizer=tok,
                         prompt_token_ids=seq,
                         provenance=prov,
+                        stage_sensitive=st_sens,
+                        has_lowrank=has_lr,
                     )
         return orig_gen(self, obj, request=request)
 
@@ -405,7 +491,9 @@ def _patch_tokenizer_manager(mod: Any) -> None:
         def _wrapped_create_tokenized_object(self, obj, input_text, input_ids, *args, **kwargs):
             tok_obj = orig_create_tok(self, obj, input_text, input_ids, *args, **kwargs)
             digest = current_residual_digest()
-            if (env_per_request() or (env_bga_path() and digest)) and hasattr(tok_obj, "cache_salt"):
+            st_sens = current_is_stage_sensitive()
+            has_lr = current_has_lowrank()
+            if (env_per_request() or (env_bga_path() and (digest or has_lr))) and hasattr(tok_obj, "cache_salt"):
                 meta = getattr(obj, "_beryl_req_meta", None)
                 if meta is not None:
                     gate, prov = int(meta[0]), str(meta[1])
@@ -422,6 +510,8 @@ def _patch_tokenizer_manager(mod: Any) -> None:
                     tokenizer=getattr(self, "tokenizer", None),
                     prompt_token_ids=input_ids,
                     provenance=prov,
+                    stage_sensitive=st_sens,
+                    has_lowrank=has_lr,
                 )
                 tok_obj.cache_salt = salt
                 try:
@@ -435,45 +525,65 @@ def _patch_tokenizer_manager(mod: Any) -> None:
     _STATE["patched_mods"].add("tokenizer_manager")
 
 
-def _infer_req_in_think(req: Any, t_start: int | None, t_end: int) -> bool:
-    """Infer whether `req` is currently inside `<think>` using trailing prompt tokens + outputs."""
-    prompt_ids = getattr(req, "origin_input_ids", None) or ()
-    prompt_tail = list(prompt_ids[-16:]) if len(prompt_ids) > 16 else list(prompt_ids)
-    out_ids = list(getattr(req, "output_ids", None) or ())
-    seq = prompt_tail + out_ids
-    if t_start is not None:
-        ls, le = -1, -1
-        for pos, tok in enumerate(seq):
-            if tok == t_start:
-                ls = pos
-            elif tok == t_end:
-                le = pos
-        return ls > le
-    return t_end not in out_ids
+def _infer_req_in_think(req: Any, t_start: int | None, t_end: int | None) -> bool:
+    """Infer whether `req` is currently inside `<think>` via O(tail) reverse token scan."""
+    return infer_in_think_reverse(
+        getattr(req, "origin_input_ids", None),
+        getattr(req, "output_ids", None),
+        t_start,
+        t_end,
+    )
 
 
 def _stamp_forward_batch(fb: Any, batch: Any, model_runner: Any) -> None:
-    """Attach per-request gate masks and BOP1 `<think>` metadata onto `fb`."""
+    """Attach per-request gate masks, stage-aware `<think>` bits, and `BRL1` row metadata onto `fb`."""
     in_ids = getattr(fb, "input_ids", None)
     total_tok = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else None
     def_g = 0 if env_per_request() else env_default_gate()
     tokenizer = getattr(model_runner, "tokenizer", None) or _STATE.get("engine_tokenizer")
+    reqs = getattr(batch, "reqs", None) or []
+    t_start, t_end = resolve_think_token_ids(tokenizer)
+    fb._beryl_think_end_id = t_end
+    req_in_think: list[bool] | None = None
+    if t_end is not None:
+        req_in_think = [_infer_req_in_think(r, t_start, t_end) for r in reqs]
+        fb._beryl_req_in_think = req_in_think
+
+    fwd_mode = getattr(fb, "forward_mode", None)
+    spec_info = getattr(fb, "spec_info", None)
+    is_target_verify = bool(
+        fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
+    )
+    verify_tok_ids: list[int] | None = None
+    if is_target_verify and t_end is not None and isinstance(in_ids, torch.Tensor):
+        verify_tok_ids = [int(v) for v in in_ids.detach().cpu().tolist()]
     req_gates, tok_gates = build_token_gates_for_batch(
         batch,
         total_tokens=total_tok,
         default_gate=def_g,
         tokenizer=tokenizer,
-        forward_mode=getattr(fb, "forward_mode", None),
-        spec_info=getattr(fb, "spec_info", None),
+        forward_mode=fwd_mode,
+        spec_info=spec_info,
+        req_in_think=req_in_think,
+        think_start_id=t_start,
+        think_end_id=t_end,
+        input_token_ids=verify_tok_ids,
     )
     fb._beryl_req_gates = req_gates
     fb._beryl_token_gates = tok_gates
-    reqs = getattr(batch, "reqs", None) or []
     fb._beryl_req_ids = [str(getattr(r, "rid", idx)) for idx, r in enumerate(reqs)]
-    t_start, t_end = resolve_think_token_ids(tokenizer)
-    fb._beryl_think_end_id = t_end
-    if t_end is not None:
-        fb._beryl_req_in_think = [_infer_req_in_think(r, t_start, t_end) for r in reqs]
+
+    if current_has_lowrank():
+        brl_rids, brl_bnds = build_lowrank_rows_for_batch(
+            batch,
+            req_gates,
+            total_tokens=total_tok,
+            default_gate=def_g,
+            forward_mode=fwd_mode,
+            spec_info=spec_info,
+        )
+        fb._beryl_brl_req_ids = brl_rids
+        fb._beryl_brl_is_bnd = brl_bnds
 
 
 def _patch_scheduler(mod: Any) -> None:
@@ -485,6 +595,7 @@ def _patch_scheduler(mod: Any) -> None:
     orig_release_aborted = getattr(cls, "_release_aborted_request", None)
 
     def _wrapped_run_batch(self, batch, *args, **kwargs):
+        _assert_supported_parallelism(self)
         tok = getattr(self, "tokenizer", None)
         if tok is not None and _STATE["engine_tokenizer"] is None:
             _STATE["engine_tokenizer"] = tok
@@ -511,8 +622,10 @@ def _patch_scheduler(mod: Any) -> None:
                 if rid is None:
                     continue
                 fin_fn = getattr(req, "finished", None)
-                if (callable(fin_fn) and fin_fn()) or getattr(req, "is_retracted", False):
-                    _finish_bop_request(str(rid))
+                if callable(fin_fn) and fin_fn():
+                    _finish_request(str(rid))
+                elif getattr(req, "is_retracted", False):
+                    _retract_request(str(rid))
             return ret
 
         cls.process_batch_result = _wrapped_process_batch_result
@@ -522,7 +635,7 @@ def _patch_scheduler(mod: Any) -> None:
             ret = orig_release_aborted(self, req, *args, **kwargs)
             rid = getattr(req, "rid", None)
             if rid is not None:
-                _finish_bop_request(str(rid))
+                _finish_request(str(rid))
             return ret
 
         cls._release_aborted_request = _wrapped_release_aborted_request
@@ -547,11 +660,218 @@ def _patch_forward_batch_info(mod: Any) -> None:
     _STATE["patched_mods"].add("forward_batch_info")
 
 
+def _resolve_sglang_decoder_layers(model: Any) -> Any:
+    for path in (
+        ("model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("layers",),
+    ):
+        cur = model
+        ok = True
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                ok = False
+                break
+        if ok and hasattr(cur, "__len__"):
+            return cur
+    return None
+
+
+def _sublayer_defers_tp_allreduce(submod: Any) -> bool:
+    """Detect SGLang row-parallel projections that defer TP AllReduce (`reduce_results=False`)."""
+    if getattr(submod, "reduce_results", True) is False:
+        return True
+    for proj_name in ("o_proj", "out_proj", "down_proj", "c_proj", "dense_4h_to_h"):
+        proj = getattr(submod, proj_name, None)
+        if proj is not None and getattr(proj, "reduce_results", True) is False:
+            return True
+    return False
+
+
+def _model_has_bespoke_hooks(model: Any) -> bool:
+    layers = _resolve_sglang_decoder_layers(model)
+    if layers is None:
+        return False
+    return any(bool(getattr(lyr, "_beryl_bespoke_hooked", False)) for lyr in layers)
+
+
+def attach_generic_sglang_model(
+    model: Any,
+    sc: BGARuntimeSidecar,
+    *,
+    server_args: Any = None,
+) -> int:
+    """Attach post-AllReduce BGA/BOP/BRL1 forward hooks to standard SGLang decoder models.
+
+    Supports Llama, Qwen2, Qwen3, Qwen3-MoE, Gemma 2/3 (sandwich post-norm), DeepSeek V2/V3,
+    Mistral, Mixtral, and other standard SGLang decoder architectures. Fails closed if `PP > 1`,
+    if `--enable-dp-attention` is active, if layer count mismatches, if `TP > 1` uses deferred
+    `reduce_results=False` without bespoke `layer_boundary` interception, or if any active site
+    cannot be resolved.
+    """
+    if server_args is not None and bool(getattr(server_args, "enable_dp_attention", False)):
+        raise RuntimeError(
+            "Beryl does not support SGLang --enable-dp-attention: "
+            "DP-local attention rows and gathered global FFN rows do not share row indexing."
+        )
+    model_id = id(model)
+    if model_id in _STATE["attached_model_ids"]:
+        return 0
+    if _model_has_bespoke_hooks(model):
+        _STATE["attached_model_ids"].add(model_id)
+        return 0
+    layers = _resolve_sglang_decoder_layers(model)
+    if layers is None:
+        if any(sc.active_sites):
+            raise RuntimeError(
+                f"Beryl could not locate decoder layers on SGLang model {type(model).__name__}"
+            )
+        _STATE["attached_model_ids"].add(model_id)
+        return 0
+
+    if len(layers) != sc.n_layers:
+        raise RuntimeError(
+            f"Beryl SGLang layer mismatch on {type(model).__name__}: "
+            f"model has {len(layers)} layers, artifact expects {sc.n_layers}"
+        )
+
+    tp_size, _, _ = _resolve_tp_info()
+    capture_active = bool(env_capture_dir())
+    attached = 0
+
+    def _make_sglang_hook(site_idx: int):
+        def _hook(_mod: Any, _inp: Any, out: Any) -> Any:
+            fb = _STATE.get("active_fb")
+            h = out[0] if isinstance(out, tuple) else out
+            if not isinstance(h, torch.Tensor):
+                return out
+            _maybe_capture_last_token(h, site_idx, fb)
+            cur_sc = get_or_create_sidecar(h.device)
+            if not cur_sc.site_active(site_idx):
+                return out
+            t_sz, t_rk, t_gp = _resolve_tp_info()
+            h_out = cur_sc.apply_site(
+                h,
+                site_idx,
+                tp_size=t_sz,
+                tp_rank=t_rk,
+                tp_group=t_gp,
+                tp_sync_mode=env_tp_sync_mode(),
+            )
+            if isinstance(out, tuple):
+                return (h_out,) + out[1:]
+            return h_out
+
+        return _hook
+
+    for l_idx, layer in enumerate(layers):
+        is_sandwich = hasattr(layer, "post_attention_layernorm") and hasattr(
+            layer, "pre_feedforward_layernorm"
+        )
+        raw_attn = (
+            getattr(layer, "linear_attn", None)
+            or getattr(layer, "self_attn", None)
+            or getattr(layer, "attn", None)
+        )
+        attn_mod = getattr(layer, "post_attention_layernorm", None) if is_sandwich else raw_attn
+        site0 = 2 * l_idx
+        if sc.site_active(site0) or capture_active:
+            if attn_mod is None:
+                if sc.site_active(site0):
+                    raise RuntimeError(
+                        f"Beryl could not resolve attention sublayer for active site {site0} on {type(layer).__name__}"
+                    )
+            else:
+                if tp_size > 1 and not is_sandwich and raw_attn is not None and _sublayer_defers_tp_allreduce(raw_attn):
+                    raise RuntimeError(
+                        f"Beryl refused to attach on {type(layer).__name__} site {site0}: "
+                        "attention sublayer sets reduce_results=False under TP > 1 (unreduced partial sums)."
+                    )
+                sc._handles.append(attn_mod.register_forward_hook(_make_sglang_hook(site0)))
+                attached += 1
+
+        raw_mlp = (
+            getattr(layer, "mlp", None)
+            or getattr(layer, "block_sparse_moe", None)
+            or getattr(layer, "feed_forward", None)
+        )
+        mlp_mod = (
+            getattr(layer, "post_feedforward_layernorm", None)
+            if (is_sandwich and getattr(layer, "post_feedforward_layernorm", None) is not None)
+            else raw_mlp
+        )
+        site1 = 2 * l_idx + 1
+        if sc.site_active(site1) or capture_active:
+            if mlp_mod is None:
+                if sc.site_active(site1):
+                    raise RuntimeError(
+                        f"Beryl could not resolve FFN/MoE sublayer for active site {site1} on {type(layer).__name__}"
+                    )
+            else:
+                if tp_size > 1 and mlp_mod is raw_mlp and raw_mlp is not None and _sublayer_defers_tp_allreduce(raw_mlp):
+                    raise RuntimeError(
+                        f"Beryl refused to attach on {type(layer).__name__} site {site1}: "
+                        "FFN/MoE sublayer sets reduce_results=False under TP > 1 (unreduced partial sums)."
+                    )
+                sc._handles.append(mlp_mod.register_forward_hook(_make_sglang_hook(site1)))
+                attached += 1
+
+    if any(sc.active_sites) and attached == 0:
+        raise RuntimeError(
+            f"Beryl attached 0 hooks to SGLang model {type(model).__name__} despite active artifact sites"
+        )
+    _STATE["attached_model_ids"].add(model_id)
+    return attached
+
+
+def _infer_runner_device(runner: Any) -> torch.device:
+    model_obj = getattr(runner, "model", None)
+    if model_obj is not None and hasattr(model_obj, "parameters"):
+        try:
+            first_param = next(model_obj.parameters(), None)
+            if isinstance(first_param, torch.Tensor):
+                return first_param.device
+        except Exception:
+            pass
+    raw_dev = getattr(runner, "device", "cuda")
+    if isinstance(raw_dev, torch.device):
+        return raw_dev
+    gpu_id = getattr(runner, "gpu_id", None)
+    if str(raw_dev) == "cuda" and isinstance(gpu_id, int) and gpu_id >= 0:
+        return torch.device(f"cuda:{gpu_id}")
+    return torch.device(raw_dev)
+
+
 def _patch_model_runner(mod: Any) -> None:
     if "model_runner" in _STATE["patched_mods"] or not _verify_contract(mod, "model_runner"):
         return
     cls = mod.ModelRunner
+    orig_load_model = getattr(cls, "load_model", None)
     orig_forward_raw = cls._forward_raw
+
+    if callable(orig_load_model):
+        def _wrapped_load_model(self, *args, **kwargs):
+            _assert_supported_parallelism(self)
+            res = orig_load_model(self, *args, **kwargs)
+            if not getattr(self, "is_draft_worker", False) and env_bga_path():
+                dev = _infer_runner_device(self)
+                sc = get_or_create_sidecar(dev)
+                model_obj = getattr(self, "model", None)
+                if (
+                    model_obj is not None
+                    and not _model_has_bespoke_hooks(model_obj)
+                    and id(model_obj) not in _STATE["attached_model_ids"]
+                ):
+                    attach_generic_sglang_model(
+                        model_obj,
+                        sc,
+                        server_args=getattr(self, "server_args", None),
+                    )
+            return res
+
+        cls.load_model = _wrapped_load_model
 
     def _wrapped_forward_raw(self, forward_batch, *args, **kwargs):
         if getattr(self, "is_draft_worker", False):
@@ -561,6 +881,10 @@ def _patch_model_runner(mod: Any) -> None:
         _STATE["active_fb"] = forward_batch
         try:
             if env_bga_path():
+                _assert_supported_parallelism(self)
+                tok_self = getattr(self, "tokenizer", None)
+                if tok_self is not None and _STATE["engine_tokenizer"] is None:
+                    _STATE["engine_tokenizer"] = tok_self
                 if not hasattr(forward_batch, "_beryl_req_ids"):
                     active_sb = _STATE.get("active_schedule_batch")
                     if active_sb is not None:
@@ -571,9 +895,28 @@ def _patch_model_runner(mod: Any) -> None:
                     if isinstance(in_ids, torch.Tensor)
                     else torch.device(getattr(self, "device", "cuda"))
                 )
-                sc = _STATE["sidecars"].get(str(dev))
+                sc = _STATE["sidecars"].get(str(_canonical_device(dev)))
                 if sc is None:
                     sc = get_or_create_sidecar(dev)
+
+                model_obj = getattr(self, "model", None)
+                if (
+                    sc is not None
+                    and model_obj is not None
+                    and not _model_has_bespoke_hooks(model_obj)
+                    and id(model_obj) not in _STATE["attached_model_ids"]
+                ):
+                    if getattr(self, "graph_runner", None) is not None and any(sc.active_sites):
+                        raise RuntimeError(
+                            "Beryl model hooks missed pre-CUDA-Graph attachment; "
+                            "ensure install_sglang_hooks() ran before ModelRunner.load_model."
+                        )
+                    attach_generic_sglang_model(
+                        model_obj,
+                        sc,
+                        server_args=getattr(self, "server_args", None),
+                    )
+
                 if sc is not None and sc.bop is not None:
                     if getattr(getattr(self, "server_args", None), "enable_mixed_chunk", False):
                         raise RuntimeError(
@@ -581,16 +924,18 @@ def _patch_model_runner(mod: Any) -> None:
                         )
                     if isinstance(in_ids, torch.Tensor):
                         sc.bop.validate_capacity(int(in_ids.shape[0]))
+
+                tok_gates = getattr(forward_batch, "_beryl_token_gates", None) or []
+                n_rows = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else len(tok_gates)
+                bs = int(getattr(forward_batch, "batch_size", 0) or 0)
+                pad_to = max(n_rows, bs, len(tok_gates))
+                runner_graph = getattr(self, "graph_runner", None)
+                if runner_graph is not None:
+                    max_bs = getattr(runner_graph, "max_bs", 0) or 0
+                    if max_bs > 0 and n_rows <= max_bs:
+                        pad_to = max(pad_to, int(max_bs))
+
                 if sc is not None and sc.per_request_gate:
-                    tok_gates = getattr(forward_batch, "_beryl_token_gates", None) or []
-                    n_rows = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else len(tok_gates)
-                    bs = int(getattr(forward_batch, "batch_size", 0) or 0)
-                    pad_to = max(n_rows, bs, len(tok_gates))
-                    runner_graph = getattr(self, "graph_runner", None)
-                    if runner_graph is not None:
-                        max_bs = getattr(runner_graph, "max_bs", 0) or 0
-                        if max_bs > 0 and n_rows <= max_bs:
-                            pad_to = max(pad_to, int(max_bs))
                     sc.update_token_gate(tok_gates, total_rows=pad_to)
                     if env_trace_batch():
                         req_gates = getattr(forward_batch, "_beryl_req_gates", [])
@@ -600,6 +945,11 @@ def _patch_model_runner(mod: Any) -> None:
                             f"n_tokens={len(tok_gates)} pad_to={pad_to}",
                             flush=True,
                         )
+                if sc is not None and sc.has_lowrank:
+                    brl_rids = getattr(forward_batch, "_beryl_brl_req_ids", None)
+                    brl_bnds = getattr(forward_batch, "_beryl_brl_is_bnd", None)
+                    if brl_rids is not None and brl_bnds is not None:
+                        sc.configure_lowrank_batch(brl_rids, brl_bnds, total_rows=pad_to)
             out = orig_forward_raw(self, forward_batch, *args, **kwargs)
             # Apply read-only embedded BOP1 soft `</think>` logit bias on decode logits if loaded.
             if env_bga_path():
@@ -632,8 +982,13 @@ def _patch_model_runner(mod: Any) -> None:
                             req_ids = getattr(forward_batch, "_beryl_req_ids", None) or []
                             req_gates = getattr(forward_batch, "_beryl_req_gates", None)
                             req_in_think = getattr(forward_batch, "_beryl_req_in_think", None)
+                            tok_count_ok = (
+                                not isinstance(in_ids, torch.Tensor)
+                                or int(in_ids.shape[0]) == len(req_ids)
+                            )
                             if (
-                                req_ids
+                                tok_count_ok
+                                and req_ids
                                 and req_in_think is not None
                                 and len(req_ids) == int(logits.shape[0])
                                 and len(req_in_think) == len(req_ids)
@@ -656,6 +1011,8 @@ def _patch_model_runner(mod: Any) -> None:
             _STATE["active_fb"] = prev_fb
             if hasattr(forward_batch, "_beryl_pending_site"):
                 forward_batch._beryl_pending_site = None
+            if hasattr(forward_batch, "_beryl_pending_capture_site"):
+                forward_batch._beryl_pending_capture_site = None
 
     cls._forward_raw = _wrapped_forward_raw
     _STATE["patched_mods"].add("model_runner")
@@ -686,7 +1043,8 @@ def _patch_layer_boundary_prepare(mod: Any) -> None:
         post_residual_addition=None,
     ):
         pending_site = getattr(forward_batch, "_beryl_pending_site", None)
-        if pending_site is None:
+        pending_cap = getattr(forward_batch, "_beryl_pending_capture_site", None)
+        if pending_site is None and pending_cap is None:
             return orig_rur(
                 hidden_states,
                 residual,
@@ -704,11 +1062,13 @@ def _patch_layer_boundary_prepare(mod: Any) -> None:
             )
 
         forward_batch._beryl_pending_site = None
+        forward_batch._beryl_pending_capture_site = None
         if gathers_residual:
             residual = update.gather_residual_attn_tp(residual)
 
         sum_group = getattr(mod, "SumGroup", None)
-        if sum_group is not None and group is sum_group.ATTN_TP:
+        is_attn_tp = sum_group is not None and group is sum_group.ATTN_TP
+        if is_attn_tp:
             hidden_states = mod.attn_tp_all_reduce(
                 hidden_states, forward_batch, may_quantize=update.quantized_sum
             )
@@ -717,16 +1077,29 @@ def _patch_layer_boundary_prepare(mod: Any) -> None:
         elif group is not None:
             hidden_states = mod._sum_group(group).all_reduce(hidden_states)
 
-        sc = get_or_create_sidecar(hidden_states.device)
-        tp_size, tp_rank, tp_grp = _resolve_tp_info()
-        hidden_states = sc.apply_site(
-            hidden_states,
-            pending_site,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            tp_group=tp_grp,
-            tp_sync_mode=env_tp_sync_mode(),
-        )
+        if pending_cap is not None:
+            _maybe_capture_last_token(hidden_states, pending_cap, forward_batch)
+        if pending_site is not None:
+            sc = get_or_create_sidecar(hidden_states.device)
+            full_tp_size, tp_rank, tp_grp = _resolve_tp_info()
+            if is_attn_tp:
+                atp_size, atp_rank, atp_grp = _resolve_attn_tp_info()
+                if atp_size != full_tp_size:
+                    raise RuntimeError(
+                        "Beryl does not support SGLang --enable-dp-attention: "
+                        "DP-local attention rows and gathered global FFN rows do not share row indexing."
+                    )
+                tp_size, tp_rank, tp_grp = atp_size, atp_rank, atp_grp
+            else:
+                tp_size = full_tp_size
+            hidden_states = sc.apply_site(
+                hidden_states,
+                pending_site,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                tp_group=tp_grp,
+                tp_sync_mode=env_tp_sync_mode(),
+            )
         if getattr(mod, "_is_npu", False) and cache is not None:
             _ = mod.prepare_weight_cache(hidden_states, cache)
         return read.update_and_read(
@@ -761,7 +1134,8 @@ def _patch_layer_boundary_residual_batch(mod: Any) -> None:
         **read_kwargs,
     ):
         pending_site = getattr(forward_batch, "_beryl_pending_site", None)
-        if pending_site is None:
+        pending_cap = getattr(forward_batch, "_beryl_pending_capture_site", None)
+        if pending_site is None and pending_cap is None:
             return orig_final_norm(
                 hidden_states,
                 forward_batch,
@@ -772,6 +1146,7 @@ def _patch_layer_boundary_residual_batch(mod: Any) -> None:
                 **read_kwargs,
             )
         forward_batch._beryl_pending_site = None
+        forward_batch._beryl_pending_capture_site = None
         hidden_states, residual = mod.stream_of(forward_batch).export(
             hidden_states, takes_handoff=False
         )
@@ -780,16 +1155,19 @@ def _patch_layer_boundary_residual_batch(mod: Any) -> None:
             if capture is not None:
                 capture(hidden_states)
             return hidden_states
-        sc = get_or_create_sidecar(hidden_states.device)
-        tp_size, tp_rank, tp_grp = _resolve_tp_info()
-        hidden_states = sc.apply_site(
-            hidden_states,
-            pending_site,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            tp_group=tp_grp,
-            tp_sync_mode=env_tp_sync_mode(),
-        )
+        if pending_cap is not None:
+            _maybe_capture_last_token(hidden_states, pending_cap, forward_batch)
+        if pending_site is not None:
+            sc = get_or_create_sidecar(hidden_states.device)
+            tp_size, tp_rank, tp_grp = _resolve_tp_info()
+            hidden_states = sc.apply_site(
+                hidden_states,
+                pending_site,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                tp_group=tp_grp,
+                tp_sync_mode=env_tp_sync_mode(),
+            )
         return mod.access.final_norm_pair(
             hidden_states, residual, layernorm, capture, **read_kwargs
         )
@@ -828,6 +1206,8 @@ def _patch_qwen4_exp(mod: Any) -> None:
         self._beryl_enabled = "mtp" not in (prefix or "").lower()
         if self._beryl_enabled:
             _validate_model_shape_fail_closed(config, "qwen4_exp")
+            self._beryl_bespoke_hooked = True
+            _STATE["bespoke_layer_hooks"] += 1
 
     def _apply_for_site(tensor: torch.Tensor, site: int) -> torch.Tensor:
         sc = get_or_create_sidecar(tensor.device)
@@ -882,23 +1262,30 @@ def _patch_qwen3_5(mod: Any) -> None:
             self._beryl_enabled = (not is_nextn) and ("mtp" not in prefix.lower())
             if self._beryl_enabled:
                 _validate_model_shape_fail_closed(config, "qwen3_5")
+                attn_hooked = False
+                ffn_hooked = False
                 attn_b = getattr(self, "attn_boundary", None)
                 if attn_b is not None and hasattr(attn_b, "finish"):
                     orig_attn_finish = attn_b.finish
                     site0 = 2 * self._beryl_layer_id
 
                     def _beryl_attn_finish(hidden_states, forward_batch, _orig=orig_attn_finish, _site=site0):
-                        _maybe_capture_last_token(hidden_states, _site, forward_batch)
-                        sc = get_or_create_sidecar(hidden_states.device)
-                        if sc.site_active(_site):
-                            tp_size, _, _ = _resolve_tp_info()
-                            if tp_size <= 1:
+                        tp_size, _, _ = _resolve_tp_info()
+                        if tp_size <= 1:
+                            _maybe_capture_last_token(hidden_states, _site, forward_batch)
+                            sc = get_or_create_sidecar(hidden_states.device)
+                            if sc.site_active(_site):
                                 hidden_states = sc.apply_site(hidden_states, _site)
-                            else:
+                        else:
+                            if env_capture_dir():
+                                forward_batch._beryl_pending_capture_site = _site
+                            sc = get_or_create_sidecar(hidden_states.device)
+                            if sc.site_active(_site):
                                 forward_batch._beryl_pending_site = _site
                         return _orig(hidden_states, forward_batch)
 
                     attn_b.finish = _beryl_attn_finish
+                    attn_hooked = True
 
                 ffn_b = getattr(self, "ffn_boundary", None)
                 if ffn_b is not None and hasattr(ffn_b, "exit"):
@@ -917,13 +1304,17 @@ def _patch_qwen3_5(mod: Any) -> None:
                             return getattr(self._inner, name)
 
                         def finish(self, hidden_states: torch.Tensor) -> torch.Tensor:
-                            _maybe_capture_last_token(hidden_states, self._site, self._fb)
-                            sc = get_or_create_sidecar(hidden_states.device)
-                            if sc.site_active(self._site):
-                                tp_size, _, _ = _resolve_tp_info()
-                                if tp_size <= 1:
+                            tp_size, _, _ = _resolve_tp_info()
+                            if tp_size <= 1:
+                                _maybe_capture_last_token(hidden_states, self._site, self._fb)
+                                sc = get_or_create_sidecar(hidden_states.device)
+                                if sc.site_active(self._site):
                                     hidden_states = sc.apply_site(hidden_states, self._site)
-                                else:
+                            else:
+                                if env_capture_dir():
+                                    self._fb._beryl_pending_capture_site = self._site
+                                sc = get_or_create_sidecar(hidden_states.device)
+                                if sc.site_active(self._site):
                                     self._fb._beryl_pending_site = self._site
                             return self._inner.finish(hidden_states)
 
@@ -933,6 +1324,16 @@ def _patch_qwen3_5(mod: Any) -> None:
                             yield _proxy(exit_obj, forward_batch, _site)
 
                     ffn_b.exit = _beryl_ffn_exit
+                    ffn_hooked = True
+
+                if attn_hooked != ffn_hooked:
+                    raise RuntimeError(
+                        f"Beryl detected partial Qwen3_5 boundary drift on {type(self).__name__} "
+                        f"(attn_hooked={attn_hooked}, ffn_hooked={ffn_hooked})"
+                    )
+                if attn_hooked and ffn_hooked:
+                    self._beryl_bespoke_hooked = True
+                    _STATE["bespoke_layer_hooks"] += 1
 
         cls.__init__ = _wrapped_init
 
@@ -1010,8 +1411,12 @@ __all__ = [
     "BerylAsgiMiddleware",
     "PatchContract",
     "TokenGate",
+    "attach_generic_sglang_model",
+    "build_lowrank_rows_for_batch",
     "build_token_gates_for_batch",
     "compose_cache_salt",
+    "current_has_lowrank",
+    "current_is_stage_sensitive",
     "detect_sglang_version",
     "env_bga_path",
     "env_body_field",
@@ -1026,6 +1431,7 @@ __all__ = [
     "freeze_request_cache_salt",
     "get_or_create_sidecar",
     "get_sglang_hook_diagnostics",
+    "infer_in_think_reverse",
     "install_sglang_hooks",
     "make_cache_salt",
     "parse_and_strip_request",
