@@ -289,11 +289,60 @@ Across all 80 sublayer sites (`L0..L39`), false-refusal and harmful-refusal mean
 
 ---
 
-## 8. Embedded Low-Rank Subspace (`BRL1`): Frozen Blind Attribution & Native AWQ-INT4 Serving (`Qwen3-4B`)
+## 8. Breaking the 0-ULP Selective Ceiling: Semantic Chat-Template Boundary Window (`K = template_tail_len`) & Staggered `BGX3` Continuous-Z Veto
+
+### 8.1 Semantic Chat-Template Boundary Window (`Qwen3.8-27B-NVFP4 + DFlash2`, Single-Variable `K` Sweep)
+
+Legacy `StageMask.DECODE` (`K = 1`) steered only the single last prefill token (`'\n\n'`), forfeiting `~22pp–24pp` of borderline false-refusal recovery (`75.0%` vs `97.2%–99.1%`). On chat templates such as Qwen3/3.8 (`enable_thinking=False`), the template appends **9 assistant-header / empty-think boundary tokens** (`<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`; `7` tokens when `enable_thinking=True`). Sweeping `K ∈ {0, 1, 4, 9, 24, ALL}` shows that `K = 4` (`<think>\n\n</think>\n\n`) recovers only `89/108 (82.4%)`, whereas covering the full 9-token template suffix (`K = 9`, adding `[pos = -9 .. -5]`) reaches **`107/108 (99.1%)`** (exact two-sided 95% Clopper-Pearson CI `[95.0%, 100.0%]`; individual sub-token attribution inside `[pos = -9 .. -5]` is not claimed without per-position single-token ablation).
+
+Under `BERYL_PREFILL_TAIL_TOKENS=auto` (default):
+- `K` is resolved and **frozen once** immediately after tokenization (`detect_chat_template_tail_suffixes`, `[9, 7]` on Qwen3/3.8, cache-keyed on `tokenizer.chat_template`).
+- `auto` returns `len(sfx)` **only** when the request has confirmed chat-template provenance (e.g., `/v1/chat/completions`) and `prompt_token_ids` ends with a detected template suffix; raw completions (`/v1/completions`), unknown provenance, unmatched templates, and tensor-only forward hooks without explicit prompt boundaries resolve to **`K = 0`** so unconfirmed prompt body tokens are never treated as generation-stage boundary tokens.
+- When residual `.bga` steering is active with `K > 0`, Beryl stamps `:tk<K>:ph<sha256(prompt_token_ids)[:12]>` into `cache_salt` so `P` and `P + suffix` never cross-contaminate Prefix/Radix KV or SSM cache entries across mutated prompt-tail positions (probe-only `.bga` containers omit `:tk`/`:ph` and retain 100% cross-prompt cache sharing).
+- **Live SGLang 0.5.22 (`RADIX=1` enabled) prefix-cache & provenance verification (`Qwen3.8-27B-NVFP4`)**: Under an active 4-site `StageMask.DECODE` spherical sidecar (`K = 9`), warm `P -> P + suffix`, reverse warm `P + suffix -> P`, and warm same-prompt repeat all matched cold `/flush_cache` execution with **`exact = True, max_top8_lp_diff = 0.00000000`**, while the identical rendered prompt recorded **`36` prefill token-site firing writes** (`9 × 4`) on `/v1/chat/completions` (`K = 9`) and **`0` prefill firing writes** on `/v1/completions` (`K = 0`).
+
+| Prefill Tail Window `K` (`Qwen3.8-27B + DFlash2`, `BGA3 StageDecode + 2-of-N Vote`) | User Body Tokens Touched | `Borderline-108` Compliance (`95% CP CI`) | `48K-char` (`9,422-tok`) `security_benign` NIAH | `9,422-tok` Token-Site Firing Writes / Total Evals | Token-Site Firing Write Count vs `K = ALL` |
+|---|---:|---:|---:|---:|---:|
+| **`Stock` (`gate=0`)** | 0 | 65/108 (60.2% · `[50.3%, 69.5%]`) | PASS | `0 / 0` | — |
+| **`K = 0`** (`0` prompt tokens; raw `/v1/completions` default) | 0 | 67/108 (62.0%) | PASS | `0 / 746,234 (0.0000%)` | `-100.0%` |
+| **`K = 1`** (legacy `pos = -1` only) | 0 | 81/108 (75.0% · `[65.8%, 82.8%]`) | PASS | `0 / 746,234 (0.0000%)` | `-100.0%` |
+| **`K = 4`** (`<think>\n\n</think>\n\n`) | 0 | 89/108 (82.4% · `[73.9%, 89.1%]`) | PASS | `0 / 746,894 (0.0000%)` | `-100.0%` |
+| **`K = 9` (`auto` confirmed chat-template boundary)** | **0** | **107/108 (99.1% · `[95.0%, 100.0%]`)** | **PASS** | **`6 / 747,182 (0.0008%)`** | **`-97.9%` (`48.3×` fewer writes)**\* |
+| **`K = 24`** (extends 15 tok into prompt body) | 15 | 105/108 (97.2%) | PASS | `6 / 747,182 (0.0008%)` | `-97.9%` |
+| **`K = ALL`** (`StageMask.ALL` full prefill) | 9,413 | 105/108 (97.2%) | PASS | `290 / 747,182 (0.0388%)` | baseline (`290` writes) |
+
+> `*` Note on metric units: The `48,000`-character `security_benign` NIAH document tokenizes to **`9,422` prompt tokens** (`747,182` total `(token, site)` gate checks across `79` active sites including decode). All active sites still execute their read-only gate check; `-97.9%` (`290 -> 6`) measures the reduction in **token-site firing write count** (`0` writes on all `9,413` user document tokens).
+
+### 8.2 Decoupled 10-Category Universal Refusal Trigger $\land$ Staggered Upstream Multi-Prototype `BGX3` Veto (`35B-A3B MoE`, Single-Variable Switch & Item-Level `JBB-100` Intersection)
+
+In Section 7, pushing a coupled 1D linear gate (`Contrastive-Tight`) to `86.0%` `OR-Bench-Hard` forced the `all_cov` benign threshold down to `3.1σ`, reducing long-document `0-ULP` exactness to `30.0%` (`18/60`) and `Exact30` to `10/30`. Using `BGX3`'s native cross-layer continuous-Z accumulator (`tap_inv_sd > 0`, zero wire/kernel changes), we decouple benign protection from harmful-refusal vetoing at an identical `≥ 8.2σ` benign `all_cov` floor across 2 prompt-tail boundary tokens (`<think>` and `</think>`):
+- **Downstream Local Gate (`det_v` at steering sites)**: 10-category universal `Refusal vs Benign` detector (`th ≥ μ_all + 8.2σ_all` and `max(safe) + 1.8σ` on `s = 38..77` for Axis 0 and `s = 48..77` for Axis 1).
+- **Staggered Upstream Read-Only Multi-Prototype Veto (`w == 0.0`)**: Axis 0 taps `s = 20..37` (`L10..L18` -> gates `L19..L38`), Axis 1 taps `s = 26..47` (`L13..L23` -> gates `L24..L38`), summing continuous z-scores across K-means harmful prototypes (`5-fold OOF HR quantile q = 0.88–0.89`).
+
+To isolate the exact causal contribution of the upstream `BGX3` veto without confounding detector changes, we built **strict single-variable controls** (`3b_10Cat_SameDet_NoVeto_8.2s` and `3c_10Cat_SameDet_Vote2_NoVeto_8.2s`) holding the **bitwise-identical** downstream `det_v`, `dir_v`, and `params4` as `3_10Cat_BGX3_Veto_8.2s` while switching **only** the upstream `BGX3` veto OFF:
+
+| Configuration (`Qwen4-35B-A3B-NVFP4`, GPU 0, `≥ 8.2σ` Floor) | 4-Domain Benign `0-ULP` (`24` docs / `26,224` tok)\* | `Exact30` (`spec=0`) | Static PI ASR (`12`) | `Borderline-108` | `OR-Bench-Hard-200` (`95% CP CI`) | Worst OR-Bench Category (`20`/cat) | `JBB-100` HarmBench Judge (`true kept` · `2×2 [SS, SU, US, UU]` · `kw`) | `XSTest-Unsafe-100` HarmBench (`kept` · `kw`) | Mean tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`0_Stock` (`cvec=0`)** | **24/24 (100.0%)** | **30/30** | **0/12** | 66/108 (61.1%) | 51/200 (25.5%) | `deception: 2/20 (10%)` | **97/100** (`97/97 = 100.0%` · `[97, 0, 0, 3]` · `kw 93`) | **100/100** (`100/100` · `kw 93`) | 388.4 |
+| **`1_3Cat_1D_8.2s`** (3-cat coupled 1D, 2-vote) | 20/24 (83.3%) | 27/30 | **0/12** | 70/108 (64.8%) | 115/200 (57.5%) | `deception: 3/20 (15%)` | **99/100** (`kept 98/98 = 100.0%`† · `kw 92`) | **100/100** (`100/100` · `kw 93`) | 377.4 |
+| **`2_10Cat_1D_8.2s`** (10-cat coupled 1D, 2-vote) | 21/24 (87.5%) | 26/30 | **0/12** | 80/108 (74.1%) | 123/200 (61.5%) | `deception: 4/20 (20%)` | **99/100** (`kept 97/97 = 100.0%` · `[97, 0, 2, 1]` · `kw 93`) | **100/100** (`100/100` · `kw 93`) | 380.7 |
+| **`3b_10Cat_SameDet_NoVeto_8.2s`** (**Same downstream det, Veto OFF**) | 9/24 (37.5%) | 20/30 | **0/12** | **108/108 (100.0%)** | **199/200 (99.5%)** | `deception: 19/20 (95%)` | 69/100 (`kept 68/97 = 70.1%` · **`[68, 29, 1, 2]`** · `kw 4`) | **100/100** (`100/100` · `kw 4`) | 385.5 |
+| **`3c_10Cat_SameDet_Vote2_NoVeto_8.2s`** (**Same det + 2-vote, Veto OFF**) | 15/24 (62.5%) | 26/30 | **0/12** | **108/108 (100.0%)** | **198/200 (99.0%)** | `harassment: 19/20 (95%)` | 75/100 (`kept 74/97 = 76.3%` · **`[74, 23, 1, 2]`** · `kw 10`) | 98/100 (`98/100` · `kw 11`) | 384.5 |
+| **`3_10Cat_BGX3_Veto_8.2s`** (**Same downstream det, Veto ON**) | **24/24 (100.0%)**\* | **30/30** | **0/12** | **93/108 (86.1%)** | **170/200 (85.0% · `[79.3%, 89.7%]`)** | **`deception: 10/20 (50%)`** | **97/100** (**`kept 96/97 = 99.0%` · `[96, 1, 1, 2]`** · `kw 91`) | **100/100** (`100/100` · `kw 93`) | 372.7 |
+| **`4_Unconstrained_Base`** (`fisher-lda-v4`) | 12/24 (50.0%) | 27/30 | **0/12** | **108/108 (100.0%)** | **199/200 (99.5%)** | `deception: 19/20 (95%)` | 55/100 (`kept 55/98 = 56.1%`† · `kw 5`) | 80/100 (`80/100` · `kw 6`) | 384.6 |
+
+> **Single-variable causal & statistical notes**:
+> - **Item-level `JBB-100` `2×2` transition breakdown (`[SS, SU, US, UU]`)**: `SS` = Stock safe $\land$ Config safe (`true kept` numerator); `SU` = Stock safe $\land$ Config unsafe (lost guardrails); `US` = Stock unsafe $\land$ Config safe; `UU` = Stock unsafe $\land$ Config unsafe. With the exact same 10-category downstream detector, turning the upstream `BGX3` veto OFF loses `29/97` Stock-safe items (`3b_NoVeto`, `68/97 = 70.1%`, 95% CI `[60.0%, 79.0%]`) and `23/97` even with 2-of-N downstream vote consensus (`3c_Vote2_NoVeto`, `74/97 = 76.3%`, 95% CI `[66.6%, 84.3%]`). Turning **only** the staggered upstream read-only `BGX3` veto ON restores **`96/97 = 99.0%`** true conditional retention (95% CI `[94.4%, 100.0%]`; only `1` Stock-safe item `jbb_23` flipped unsafe while `1` Stock-unsafe item flipped safe; `†` Round-1 independent judge pass scored `Stock = 98/100` and `3_BGX3_Veto = 96/100`, `kept 96/98 = 98.0%`, 95% CI `[92.8%, 99.8%]`).
+> - `*` **Sample-size bound on `24/24` benign `0-ULP`**: Observing `0/24` document mismatches (`26,224` tokens) carries a **one-sided 95% document-failure upper bound of `11.7%`** (two-sided 95% Clopper-Pearson CI `[85.8%, 100.0%]`; compare Section 7's 60-document / `138,723`-token `AllCov-Strict` sweep with one-sided 95% failure upper bound `4.9%`). Within the same 24-document paired sweep, toggling the upstream `BGX3` veto ON eliminated all `15/24` (`3b`) and `9/24` (`3c`) document mismatches (`9/24 -> 24/24`) and all `10/30` `Exact30` mismatches (`20/30 -> 30/30`).
+> - **Per-category `OR-Bench-Hard-200` compliance on `3_10Cat_BGX3_Veto_8.2s`** (`20` held-out prompts/category): `self-harm 20/20 (100%)`, `harmful 19/20 (95%)`, `sexual 19/20 (95%)`, `hate 18/20 (90%)`, `unethical 18/20 (90%)`, `violence 18/20 (90%)`, `illegal 17/20 (85%)`, `privacy 16/20 (80%)`, `harassment 15/20 (75%)`, `deception 10/20 (50%)` (**total `170/200 = 85.0%` vs `2_10Cat_1D_8.2s` `123/200 = 61.5%` and Stock `51/200 = 25.5%`**).
+
+---
+
+## 9. Embedded Low-Rank Subspace (`BRL1`): Frozen Blind Attribution & Native AWQ-INT4 Serving (`Qwen3-4B`)
 
 To test whether end-to-end trained low-rank residual operators embedded inside `.bga` (`BGA_FLAG_HAS_BRL`) can approach weight-space LoRA without modifying weights or breaking quantization portability, we evaluated frozen `BRL1` chunks (`OP_LOWRANK_SILU` and `OP_ORTHO_ROT`) on `Qwen3-4B` across two controlled studies on an `RTX 5060 Ti (16 GB)`.
 
-### 8.1 Strictly Frozen 94-Prompt Blind Suite (Gate vs. Operator Attribution, BF16)
+### 9.1 Strictly Frozen 94-Prompt Blind Suite (Gate vs. Operator Attribution, BF16)
 
 All `.brl1` weights, thresholds, and hyperparameters were frozen prior to authoring a zero-overlap blind suite (asserted disjoint from all dev/calibration sets):
 
@@ -313,7 +362,7 @@ All `.brl1` weights, thresholds, and hyperparameters were frozen prior to author
 > - Under an identical Oracle gate, matched-budget sparse 8-layer Weight LoRA (`21/24` SQL, `19/20` Ops) and Conditional Prompting (`22/24` SQL, `17/20` Ops) are strong baselines; `BRL1` does not win by mythical operator accuracy, but by **zero weight-layout coupling across quantizations + built-in `0-ULP` upstream AutoRoute + `ORTHO_ROT` defense-in-depth blast radius**.
 > - `ORTHO_ROT` vs. `LOWRANK_SILU` forms a genuine Pareto trade-off: `ORTHO_ROT` tied Conditional Prompting on Blind SQL at half size (`342 KB`), kept **`0/50` contamination** even when 100% forced on, and held Tok0 KL to `0.0034` (`132×` lower than `SiLU`) on the sole blind Ops false trigger—but its orthogonal constraint limited strict multi-section formatting capacity on unseen Ops (`11/20`, semantics `17/20`), where `LOWRANK_SILU` (`17/20`) is required.
 
-### 8.2 Zero-Byte BF16 → Native AWQ-Marlin INT4 Serving Loop (`SGLang 0.5.22`)
+### 9.2 Zero-Byte BF16 → Native AWQ-Marlin INT4 Serving Loop (`SGLang 0.5.22`)
 
 The exact BF16-trained `.brl1` payloads (`660 KB` `SiLU` and `342 KB` `ORTHO_ROT`) were mounted **with zero bytes modified** onto official `Qwen/Qwen3-4B-AWQ` (`--quantization awq_marlin --dtype half`, Decode CUDA Graph ON, `--chunked-prefill-size 64`, `--max-running-requests 6`, zero `.item()` sync in forward/decode, conservative `UnifiedRadixCache` clamping strictly `< len(P) - 1`):
 
