@@ -212,6 +212,14 @@ int main(int argc, char **argv) {
 
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
     opts.languageVersion = MTLLanguageVersion3_1;
+    if (@available(macOS 15.0, *)) {
+      opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()]
                                            options:opts
