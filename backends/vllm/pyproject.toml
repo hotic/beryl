@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "beryl-vllm"
-version = "0.1.1"
+version = "0.1.2"
 description = "Zero-fork out-of-tree vLLM plugin for Beryl BGA v1-v3 conditional activation steering"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
-    "beryl>=0.1.1",
-    "beryl-triton>=0.1.1",
+    "beryl>=0.1.2",
+    "beryl-triton>=0.1.2",
     "torch>=2.3",
 ]
 
