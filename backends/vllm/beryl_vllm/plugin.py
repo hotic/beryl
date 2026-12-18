@@ -20,6 +20,7 @@ Integration requires ZERO modification to vLLM source files:
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -130,10 +131,13 @@ _STATE: dict[str, Any] = {
     "bound_bga_path": None,  # path bound to the currently loaded model (never pre-populated from MAP precheck)
     "digest_by_path": {},    # path_str -> residual_digest | None
     "meta_by_path": {},      # path_str -> (is_stage_sensitive, has_lowrank)
+    "sites_sig_by_path": {},  # path_str -> deterministic active-site topology key for torch.compile cache
     "telemetry_started": False,
     "req_gate_by_id": {},    # req_id -> 0 | 1
     "req_tail_k_by_id": {},  # req_id -> int
     "kmp_matched_by_req": {},  # req_id -> int KMP prefix state for multi-token </think>
+    "v2_req_tokens": {},     # req_id -> list[int] CPU token mirror for GPUModelRunnerV2
+    "active_v2_runner": None,
     "engine_tokenizer": None,
     "resolved_think_ids": None,        # (think_start_id, think_end_id) | None
     "resolved_think_close_seq": None,  # tuple[int, ...] | None
@@ -144,6 +148,8 @@ _STATE: dict[str, Any] = {
     "bop_applied_for_logits_id": None,
     "kmp_applied_for_output_id": None,
     "patched_runner": False,
+    "patched_runner_v2": False,
+    "patched_compile_hash": False,
     "patched_processor": False,
     "patched_api_server": False,
 }
@@ -361,7 +367,9 @@ def _assert_vllm_supported_parallelism(runner: Any = None) -> None:
 
 
 def _resolve_runner_think_ids(runner: Any) -> tuple[int | None, int | None]:
-    tok = getattr(runner, "tokenizer", None) or _STATE.get("engine_tokenizer")
+    tok = getattr(runner, "tokenizer", None)
+    if tok is None:
+        tok = _STATE.get("engine_tokenizer")
     t_start, t_end = resolve_think_token_ids(tok)
     if t_end is not None:
         return t_start, t_end
@@ -391,7 +399,9 @@ def _resolve_runner_think_ids(runner: Any) -> tuple[int | None, int | None]:
 
 
 def _resolve_runner_think_close_seq(runner: Any) -> tuple[int, ...] | None:
-    tok = getattr(runner, "tokenizer", None) or _STATE.get("engine_tokenizer")
+    tok = getattr(runner, "tokenizer", None)
+    if tok is None:
+        tok = _STATE.get("engine_tokenizer")
     seq = resolve_think_close_seq(tok)
     if seq is not None:
         _STATE["resolved_think_close_seq"] = seq
@@ -1046,10 +1056,15 @@ class BerylVLLMAsgiMiddleware:
 
 
 def _cleanup_finished_requests(scheduler_output: Any, sidecar: BGARuntimeSidecar | None = None) -> None:
-    for rid in getattr(scheduler_output, "finished_req_ids", []) or []:
+    done_ids = list(getattr(scheduler_output, "finished_req_ids", []) or [])
+    preempted = getattr(scheduler_output, "preempted_req_ids", None)
+    if preempted:
+        done_ids.extend(preempted)
+    for rid in done_ids:
         _STATE["req_gate_by_id"].pop(rid, None)
         _STATE["req_tail_k_by_id"].pop(rid, None)
         _STATE["kmp_matched_by_req"].pop(str(rid), None)
+        _STATE["v2_req_tokens"].pop(str(rid), None)
         if sidecar is not None:
             sidecar.finish_request(str(rid))
         for sc_item in list(_STATE["sidecars"].values()):
@@ -1062,6 +1077,9 @@ def _vllm_has_inflight_requests(runner: Any, sc: BGARuntimeSidecar) -> bool:
         return True
     ib = getattr(runner, "input_batch", None)
     if ib is not None and bool(getattr(ib, "req_ids", None)):
+        return True
+    rs = getattr(runner, "req_states", None)
+    if rs is not None and bool(getattr(rs, "req_id_to_index", None)):
         return True
     if sc.bop is not None and bool(sc.bop._trackers):
         return True
@@ -1103,7 +1121,16 @@ def sync_vllm_request_lifecycle(
         rid = getattr(req_data, "req_id", None)
         if rid is not None:
             _STATE["req_gate_by_id"][rid] = _parse_gate_from_request_data(req_data, def_gate)
-            frozen_k = parse_cache_salt_tail_tokens(getattr(req_data, "cache_salt", None))
+            sp = getattr(req_data, "sampling_params", None)
+            extra = getattr(sp, "extra_args", None) if sp is not None else None
+            frozen_k: int | None = None
+            if isinstance(extra, dict) and extra.get("beryl_tail_k") is not None:
+                try:
+                    frozen_k = int(extra["beryl_tail_k"])
+                except (TypeError, ValueError):
+                    frozen_k = None
+            if frozen_k is None:
+                frozen_k = parse_cache_salt_tail_tokens(getattr(req_data, "cache_salt", None))
             _STATE["req_tail_k_by_id"][rid] = (
                 int(frozen_k) if frozen_k is not None else fallback_tk
             )
@@ -1516,6 +1543,382 @@ def _patch_gpu_model_runner() -> bool:
     return True
 
 
+def _patch_v2_samplers() -> None:
+    """Wrap vLLM GPUModelRunnerV2 Sampler & RejectionSampler __call__ for BOP1 logit nudging."""
+    candidates: list[tuple[str, str]] = [
+        ("vllm.v1.worker.gpu.sample.sampler", "Sampler"),
+        ("vllm.v1.worker.gpu.spec_decode.rejection_sampler", "RejectionSampler"),
+    ]
+    import importlib
+
+    for mod_name, cls_name in candidates:
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, cls_name, None)
+        except Exception:
+            continue
+        if cls is None:
+            continue
+        orig_call = getattr(cls, "__call__", None)
+        if not callable(orig_call) or getattr(orig_call, "_beryl_v2_wrapped", False):
+            continue
+
+        def _make_v2_sampler_call(_orig=orig_call):
+            def _wrapped_v2_sampler_call(self, logits, *args, **kwargs):
+                runner = _STATE.get("active_v2_runner")
+                if runner is not None:
+                    _apply_bop_for_runner(runner, logits)
+                return _orig(self, logits, *args, **kwargs)
+
+            _wrapped_v2_sampler_call._beryl_v2_wrapped = True  # type: ignore[attr-defined]
+            return _wrapped_v2_sampler_call
+
+        cls.__call__ = _make_v2_sampler_call()
+
+
+def _patch_gpu_model_runner_v2() -> bool:
+    """Patch vLLM v1 GPUModelRunnerV2 (`vllm.v1.worker.gpu.model_runner`, default in vLLM >= 0.22)."""
+    if _STATE["patched_runner_v2"]:
+        return True
+    try:
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner as GPUModelRunnerV2
+    except Exception:
+        return False
+
+    orig_load_model = getattr(GPUModelRunnerV2, "load_model", None)
+    orig_prepare_inputs = getattr(GPUModelRunnerV2, "prepare_inputs", None)
+    orig_finish_requests = getattr(GPUModelRunnerV2, "finish_requests", None)
+    orig_add_requests = getattr(GPUModelRunnerV2, "add_requests", None)
+    orig_execute_model = getattr(GPUModelRunnerV2, "execute_model", None)
+    orig_sample = getattr(GPUModelRunnerV2, "sample", None)
+    orig_sample_tokens = getattr(GPUModelRunnerV2, "sample_tokens", None)
+    if not (callable(orig_load_model) and callable(orig_prepare_inputs)):
+        return False
+
+    _patch_v2_samplers()
+
+    def _wrapped_v2_load_model(self, *args, **kwargs):
+        m_name = _infer_vllm_model_name(self)
+        if m_name:
+            _STATE["model_name"] = m_name
+        _assert_vllm_supported_parallelism(self)
+        res = orig_load_model(self, *args, **kwargs)
+        if not m_name:
+            m_name = _infer_vllm_model_name(self)
+            if m_name:
+                _STATE["model_name"] = m_name
+        path = _active_bga_path(model_name=m_name, strict_map=True)
+        if path and getattr(self, "model", None) is not None:
+            sc = get_or_create_sidecar(self.device, bga_path=path, model_name=m_name)
+            if sc is not None:
+                handles = attach_beryl_to_model(self.model, sc, use_custom_op=True)
+                ver_str = f"v{sc.table.version}" if sc.table is not None else "probe_only"
+                print(
+                    f"[beryl-vllm] Attached {len(handles)} active hooks on {self.device} "
+                    f"(runner=v2, {ver_str}, bop={int(sc.has_bop)}, brl={int(sc.has_lowrank)}, "
+                    f"digest={sc.residual_digest or 'none'}, per_req={env_per_request()})",
+                    flush=True,
+                )
+        return res
+
+    if callable(orig_finish_requests):
+        def _wrapped_v2_finish_requests(self, scheduler_output, *args, **kwargs):
+            res = orig_finish_requests(self, scheduler_output, *args, **kwargs)
+            if env_has_bga_config():
+                sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
+                _cleanup_finished_requests(scheduler_output, sc)
+                if sc is not None and sc.hot_reload:
+                    _try_reload_vllm_sidecar(self, sc)
+            return res
+
+        GPUModelRunnerV2.finish_requests = _wrapped_v2_finish_requests
+
+    if callable(orig_add_requests):
+        def _wrapped_v2_add_requests(self, scheduler_output, *args, **kwargs):
+            res = orig_add_requests(self, scheduler_output, *args, **kwargs)
+            if env_has_bga_config():
+                sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
+                sync_vllm_request_lifecycle(scheduler_output, sc)
+                for req_data in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
+                    rid = getattr(req_data, "req_id", None)
+                    if rid is None:
+                        continue
+                    prefill_ids = getattr(req_data, "prefill_token_ids", None)
+                    if prefill_ids is None:
+                        prefill_ids = getattr(req_data, "prompt_token_ids", None)
+                    if prefill_ids is not None:
+                        _STATE["v2_req_tokens"][str(rid)] = [int(t) for t in prefill_ids]
+            return res
+
+        GPUModelRunnerV2.add_requests = _wrapped_v2_add_requests
+
+    def _wrapped_v2_prepare_inputs(self, scheduler_output, batch_desc, *args, **kwargs):
+        _STATE["bop_applied_for_logits_id"] = None
+        _STATE["kmp_applied_for_output_id"] = None
+        input_batch = orig_prepare_inputs(self, scheduler_output, batch_desc, *args, **kwargs)
+        if not env_has_bga_config():
+            return input_batch
+
+        sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
+        if sc is None:
+            return input_batch
+
+        def_gate = env_default_gate()
+        explicit_env_k = parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
+        fallback_tk = int(explicit_env_k) if explicit_env_k is not None else (1 if sc.has_lowrank else 0)
+        if sc.hot_reload:
+            _try_reload_vllm_sidecar(self, sc)
+
+        _STATE["last_batch_req_ids"] = []
+        _STATE["last_batch_score_rows"] = []
+        _STATE["last_batch_in_think"] = None
+        _STATE["last_batch_sample_valid"] = None
+
+        req_ids = [str(r) for r in getattr(input_batch, "req_ids", [])]
+        rs = getattr(self, "req_states", None)
+        idx_map_np = getattr(input_batch, "idx_mapping_np", None)
+        n_sched_np = getattr(input_batch, "num_scheduled_tokens", None)
+        if req_ids and rs is not None and idx_map_np is not None and n_sched_np is not None:
+            p_arr = getattr(getattr(rs, "prompt_len", None), "np", None)
+            pf_arr = getattr(getattr(rs, "prefill_len", None), "np", None)
+            c_arr = getattr(rs, "num_computed_tokens_np", None)
+            if p_arr is not None and c_arr is not None:
+                n_reqs = len(req_ids)
+                p_list = [int(p_arr[int(idx_map_np[i])]) for i in range(n_reqs)]
+                pf_list = [
+                    int(pf_arr[int(idx_map_np[i])]) if pf_arr is not None else p_list[i]
+                    for i in range(n_reqs)
+                ]
+                c_list = [int(c_arr[int(idx_map_np[i])]) for i in range(n_reqs)]
+                n_sched_list = [int(n_sched_np[i]) for i in range(n_reqs)]
+                tk_list = [int(_STATE["req_tail_k_by_id"].get(r, fallback_tk)) for r in req_ids]
+
+                in_think_flags: list[bool] | None = None
+                t_start: int | None = None
+                t_end: int | None = None
+                t_seq: tuple[int, ...] | None = None
+                req_tok_seqs: list[Sequence[int] | None] | None = None
+                if sc.is_stage_sensitive or sc.has_bop:
+                    t_start, t_end = _resolve_runner_think_ids(self)
+                    t_seq = _resolve_runner_think_close_seq(self)
+                    if t_end is not None or t_seq:
+                        draft_map = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+                        in_think_flags = []
+                        req_tok_seqs = []
+                        for i, rid in enumerate(req_ids):
+                            toks = _STATE["v2_req_tokens"].get(rid)
+                            if toks is not None:
+                                p_len = p_list[i]
+                                in_think_flags.append(
+                                    infer_in_think_reverse(
+                                        toks[:p_len], toks[p_len:], t_start, t_end, t_seq
+                                    )
+                                )
+                                drafts = draft_map.get(rid)
+                                if drafts:
+                                    req_tok_seqs.append(toks + [int(t) for t in drafts])
+                                else:
+                                    req_tok_seqs.append(toks)
+                            else:
+                                in_think_flags.append(False)
+                                req_tok_seqs.append(None)
+
+                tok_gates = build_vllm_token_gates(
+                    req_ids,
+                    n_sched_list,
+                    p_list,
+                    c_list,
+                    req_gates=_STATE["req_gate_by_id"],
+                    default_gate=def_gate,
+                    prefill_tail_tokens=tk_list,
+                    in_think_flags=in_think_flags,
+                    req_token_ids=req_tok_seqs,
+                    think_start_id=t_start,
+                    think_end_id=t_end,
+                    think_close_seq=t_seq,
+                )
+
+                q_loc = getattr(input_batch, "query_start_loc_np", None)
+                score_rows: list[int] = []
+                sample_valid: list[bool] = []
+                cum = 0
+                for i in range(n_reqs):
+                    n_s = n_sched_list[i]
+                    cum += n_s
+                    row_idx = int(q_loc[i + 1]) - 1 if (q_loc is not None and i + 1 < len(q_loc)) else (cum - 1)
+                    score_rows.append(row_idx)
+                    sample_valid.append((c_list[i] + n_s) >= pf_list[i])
+
+                _STATE["last_batch_req_ids"] = req_ids
+                _STATE["last_batch_score_rows"] = score_rows
+                _STATE["last_batch_in_think"] = in_think_flags
+                _STATE["last_batch_sample_valid"] = sample_valid
+
+                pad_to = max(
+                    int(getattr(input_batch, "num_tokens_after_padding", len(tok_gates)) or len(tok_gates)),
+                    len(tok_gates),
+                )
+                if sc.bop is not None:
+                    sc.bop.validate_capacity(pad_to)
+                if pad_to <= 512:
+                    pad_to = max(pad_to, 512)
+                sc.update_token_gate(tok_gates, total_rows=pad_to)
+                if sc.has_lowrank:
+                    brl_rids, brl_bnds = build_vllm_lowrank_rows(
+                        req_ids,
+                        n_sched_list,
+                        p_list,
+                        c_list,
+                        req_gates=_STATE["req_gate_by_id"],
+                        default_gate=def_gate,
+                    )
+                    sc.configure_lowrank_batch(brl_rids, brl_bnds, total_rows=pad_to)
+        return input_batch
+
+    if callable(orig_execute_model):
+        def _wrapped_v2_execute_model(self, scheduler_output, *args, **kwargs):
+            dummy_run = bool(kwargs.get("dummy_run", False))
+            if not dummy_run and len(args) >= 2:
+                dummy_run = bool(args[1])
+            if dummy_run and env_has_bga_config():
+                sc = _STATE["sidecars"].get(str(_canonical_device(self.device)))
+                if sc is not None and not (
+                    torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                ):
+                    n_tok = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
+                    pad_to = max(n_tok, 512)
+                    sc.update_token_gate([0] * pad_to, total_rows=pad_to)
+                    if sc.has_lowrank:
+                        sc.configure_lowrank_batch([None] * pad_to, [False] * pad_to, total_rows=pad_to)
+            return orig_execute_model(self, scheduler_output, *args, **kwargs)
+
+        GPUModelRunnerV2.execute_model = _wrapped_v2_execute_model
+
+    if callable(orig_sample):
+        def _wrapped_v2_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs):
+            prev_runner = _STATE.get("active_v2_runner")
+            _STATE["active_v2_runner"] = self
+            try:
+                out = orig_sample(self, hidden_states, input_batch, grammar_output, *args, **kwargs)
+            finally:
+                _STATE["active_v2_runner"] = prev_runner
+            if isinstance(out, tuple) and len(out) == 3:
+                sampler_output, num_sampled, num_rejected = out
+                before_toks = getattr(sampler_output, "sampled_token_ids", None)
+                is_spec = isinstance(before_toks, torch.Tensor) and before_toks.ndim == 2 and before_toks.shape[1] > 1
+                _maybe_truncate_runner_spec_output(self, sampler_output)
+                if is_spec and isinstance(num_sampled, torch.Tensor) and isinstance(num_rejected, torch.Tensor):
+                    valid_counts = (before_toks >= 0).sum(dim=1).to(dtype=num_sampled.dtype, device=num_sampled.device)
+                    orig_sampled = num_sampled
+                    new_sampled = torch.minimum(orig_sampled, valid_counts)
+                    delta = orig_sampled - new_sampled
+                    if bool((delta > 0).any()):
+                        num_sampled = new_sampled
+                        num_rejected = num_rejected + delta
+                return sampler_output, num_sampled, num_rejected
+            return out
+
+        GPUModelRunnerV2.sample = _wrapped_v2_sample
+
+    if callable(orig_sample_tokens):
+        def _wrapped_v2_sample_tokens(self, grammar_output, *args, **kwargs):
+            res = orig_sample_tokens(self, grammar_output, *args, **kwargs)
+            if env_has_bga_config() and res is not None:
+                req_ids = getattr(res, "req_ids", None)
+                sampled_rows = getattr(res, "sampled_token_ids", None)
+                if isinstance(req_ids, (list, tuple)) and isinstance(sampled_rows, list):
+                    for rid, toks in zip(req_ids, sampled_rows):
+                        key = str(rid)
+                        hist = _STATE["v2_req_tokens"].get(key)
+                        if hist is not None and isinstance(toks, list):
+                            for t in toks:
+                                if int(t) >= 0:
+                                    hist.append(int(t))
+            return res
+
+        GPUModelRunnerV2.sample_tokens = _wrapped_v2_sample_tokens
+
+    GPUModelRunnerV2.load_model = _wrapped_v2_load_model
+    GPUModelRunnerV2.prepare_inputs = _wrapped_v2_prepare_inputs
+    _STATE["patched_runner_v2"] = True
+    return True
+
+
+def _bundle_active_sites_sig(bundle: Any) -> str:
+    """Compute a stable topology signature of hooked sites for vLLM's torch.compile cache key."""
+    n_sites = 2 * int(bundle.n_layers)
+    active: set[int] = set()
+    if bundle.sidecar is not None:
+        for s, is_act in enumerate(bundle.sidecar.active_sites):
+            if is_act:
+                active.add(s)
+    if bundle.bop is not None:
+        for sp in bundle.bop.specs:
+            active.add(2 * int(sp.layer) + int(sp.half))
+    if bundle.lowrank is not None:
+        for blk in bundle.lowrank.blocks:
+            active.add(int(blk.site))
+        rp = bundle.lowrank.route_probe
+        if rp is not None:
+            for s in rp.sites:
+                active.add(int(s))
+    ordered = ",".join(str(s) for s in sorted(active))
+    return f"beryl_v1:{n_sites}:{ordered}"
+
+
+def _active_sites_sig_for_path(bga_path: str | None = None) -> str | None:
+    path = bga_path if bga_path is not None else (_active_bga_path() or "")
+    if not path:
+        return None
+    cached = _STATE["sites_sig_by_path"].get(path)
+    if isinstance(cached, str):
+        return cached
+    try:
+        bundle = load_bundle(path, require_stateless=True)
+    except Exception:
+        return None
+    sig = _bundle_active_sites_sig(bundle)
+    _STATE["sites_sig_by_path"][path] = sig
+    return sig
+
+
+def _patch_vllm_compile_cache_hash() -> bool:
+    """Salt `VllmConfig.compute_hash()` with Beryl's hooked-site topology.
+
+    Prevents vLLM's persistent `~/.cache/vllm/torch_compile_cache` from loading a stale
+    vanilla compiled graph that bypasses `register_forward_hook` (`torch.ops.beryl.apply_site`),
+    and prevents Beryl-compiled graphs from polluting vanilla vLLM runs.
+    """
+    if _STATE["patched_compile_hash"]:
+        return True
+    try:
+        from vllm.config import VllmConfig
+    except Exception:
+        return False
+    orig_compute_hash = getattr(VllmConfig, "compute_hash", None)
+    if not callable(orig_compute_hash):
+        return False
+    if getattr(orig_compute_hash, "_beryl_wrapped", False):
+        _STATE["patched_compile_hash"] = True
+        return True
+
+    def _wrapped_compute_hash(self, *args, **kwargs) -> str:
+        base_hash = orig_compute_hash(self, *args, **kwargs)
+        if not env_has_bga_config():
+            return base_hash
+        m_name = _infer_vllm_model_name(self)
+        path = _active_bga_path(model_name=m_name)
+        sig = _active_sites_sig_for_path(path)
+        if not sig:
+            return base_hash
+        return hashlib.sha256(f"{base_hash}:{sig}".encode("utf-8")).hexdigest()[: len(str(base_hash))]
+
+    _wrapped_compute_hash._beryl_wrapped = True  # type: ignore[attr-defined]
+    VllmConfig.compute_hash = _wrapped_compute_hash
+    _STATE["patched_compile_hash"] = True
+    return True
+
+
 def _patch_prefix_cache_salt() -> bool:
     """Stamp content-hashed `cache_salt` for per-request and prompt-tail KV isolation."""
     digest_now, _, has_lr_now = _load_bundle_meta()
@@ -1562,9 +1965,11 @@ def _patch_prefix_cache_salt() -> bool:
                 pass
         if tok_obj is not None and _STATE["engine_tokenizer"] is None:
             _STATE["engine_tokenizer"] = tok_obj
+        tail_k: int | None = None
         if int(gate) == 0 or not eff_digest:
             salt = compose_cache_salt(gate, digest=None, existing_salt=existing_salt)
         elif not st_sens and not has_lr:
+            tail_k = 0
             salt = compose_cache_salt(
                 gate,
                 digest=eff_digest,
@@ -1588,6 +1993,18 @@ def _patch_prefix_cache_salt() -> bool:
             )
         if hasattr(res, "cache_salt"):
             res.cache_salt = salt
+        # Propagate gate and prefill-tail count through `sampling_params.extra_args` because vLLM v1
+        # Scheduler keeps `cache_salt` for prefix hashing and forwards `sampling_params` (not `cache_salt`)
+        # inside `NewRequestData` to GPUModelRunner workers.
+        sp = getattr(res, "sampling_params", None)
+        if sp is None:
+            sp = getattr(res, "params", None)
+        if sp is not None and hasattr(sp, "extra_args"):
+            extra_copy = dict(sp.extra_args) if isinstance(sp.extra_args, dict) else {}
+            extra_copy["beryl_gate"] = 1 if int(gate) != 0 else 0
+            if tail_k is not None:
+                extra_copy["beryl_tail_k"] = int(tail_k)
+            sp.extra_args = extra_copy
         return res
 
     InputProcessor.process_inputs = _wrapped_process_inputs
@@ -1599,24 +2016,48 @@ def _patch_api_server() -> bool:
     """Attach fail-closed HTTP gate middleware to vLLM's OpenAI FastAPI app when available."""
     if _STATE["patched_api_server"] or not env_per_request():
         return False
+    targets: list[Any] = []
     try:
         import vllm.entrypoints.openai.api_server as api_srv
-    except Exception:
-        return False
-    orig_build_app = getattr(api_srv, "build_app", None)
-    if callable(orig_build_app) and not getattr(orig_build_app, "_beryl_wrapped", False):
-        def _wrapped_build_app(*args, **kwargs):
-            app = orig_build_app(*args, **kwargs)
-            if app is not None and hasattr(app, "add_middleware") and not getattr(app, "_beryl_mw", False):
-                app.add_middleware(BerylVLLMAsgiMiddleware)
-                app._beryl_mw = True
-            return app
 
-        _wrapped_build_app._beryl_wrapped = True
-        api_srv.build_app = _wrapped_build_app
+        targets.append(api_srv)
+    except Exception:
+        pass
+    # Also patch `__main__` when launched via `python -m vllm.entrypoints.openai.api_server`,
+    # where `api_server.py` executes as `__main__` rather than `sys.modules["vllm.entrypoints.openai.api_server"]`.
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and main_mod not in targets:
+        main_file = str(getattr(main_mod, "__file__", "") or "")
+        if main_file.endswith("api_server.py") and callable(getattr(main_mod, "build_app", None)):
+            targets.append(main_mod)
+
+    patched_any = False
+    for mod in targets:
+        orig_build_app = getattr(mod, "build_app", None)
+        if callable(orig_build_app) and not getattr(orig_build_app, "_beryl_wrapped", False):
+            def _make_wrapped_build_app(_orig=orig_build_app):
+                def _wrapped_build_app(*args, **kwargs):
+                    app = _orig(*args, **kwargs)
+                    if app is not None and hasattr(app, "add_middleware") and not getattr(app, "_beryl_mw", False):
+                        # Newer vLLM builds eagerly materialize `app.middleware_stack` inside `build_app()`,
+                        # which causes Starlette's `add_middleware()` to raise unless cleared and rebuilt.
+                        was_built = getattr(app, "middleware_stack", None) is not None
+                        if was_built:
+                            app.middleware_stack = None
+                        app.add_middleware(BerylVLLMAsgiMiddleware)
+                        if was_built and callable(getattr(app, "build_middleware_stack", None)):
+                            app.middleware_stack = app.build_middleware_stack()
+                        app._beryl_mw = True
+                    return app
+
+                _wrapped_build_app._beryl_wrapped = True  # type: ignore[attr-defined]
+                return _wrapped_build_app
+
+            mod.build_app = _make_wrapped_build_app()
+            patched_any = True
+    if patched_any:
         _STATE["patched_api_server"] = True
-        return True
-    return False
+    return patched_any
 
 
 def register() -> None:
@@ -1672,7 +2113,10 @@ def register() -> None:
     parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
     _STATE["registered"] = True
     _ensure_custom_op_registered()
-    ok_runner = _patch_gpu_model_runner()
+    _patch_vllm_compile_cache_hash()
+    ok_runner_v1 = _patch_gpu_model_runner()
+    ok_runner_v2 = _patch_gpu_model_runner_v2()
+    ok_runner = ok_runner_v1 or ok_runner_v2
     ok_proc = _patch_prefix_cache_salt()
     _patch_api_server()
     import importlib.util

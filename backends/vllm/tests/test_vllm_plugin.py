@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import types
+from typing import Any
 import unittest
 
 import numpy as np
@@ -798,6 +799,310 @@ class TestVLLMPlugin(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Encoder-decoder"):
                     discover_decoder_layers(_EncDecVLLM())
                 self.assertEqual(discover_decoder_layers(_VisionOnlyVLLM()), [])
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            vplug._STATE.clear()
+            vplug._STATE.update(saved_state)
+
+    def test_gpu_model_runner_v2_compile_hash_and_extra_args_propagation(self) -> None:
+        import types
+
+        import numpy as np
+
+        import beryl_vllm.plugin as vplug
+        from beryl.bundle import save_bundle
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+
+        saved_state = {
+            k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+            for k, v in vplug._STATE.items()
+        }
+        saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "BERYL_BGA_PATH",
+                "BERYL_BGA_MAP",
+                "BERYL_PER_REQUEST",
+                "BERYL_MODE",
+                "BERYL_DEFAULT_GATE",
+                "BERYL_BGA_HOT_RELOAD",
+            )
+        }
+        mod_names = (
+            "vllm",
+            "vllm.config",
+            "vllm.v1",
+            "vllm.v1.engine",
+            "vllm.v1.engine.input_processor",
+            "vllm.v1.worker",
+            "vllm.v1.worker.gpu",
+            "vllm.v1.worker.gpu.model_runner",
+            "vllm.v1.worker.gpu.sample",
+            "vllm.v1.worker.gpu.sample.sampler",
+        )
+        saved_mods = {m: sys.modules.get(m) for m in mod_names}
+
+        try:
+            vplug._STATE["registered"] = False
+            vplug._STATE["sidecars"] = {}
+            vplug._STATE["model_name"] = None
+            vplug._STATE["bound_bga_path"] = None
+            vplug._STATE["digest_by_path"] = {}
+            vplug._STATE["meta_by_path"] = {}
+            vplug._STATE["sites_sig_by_path"] = {}
+            vplug._STATE["req_gate_by_id"] = {}
+            vplug._STATE["req_tail_k_by_id"] = {}
+            vplug._STATE["kmp_matched_by_req"] = {}
+            vplug._STATE["v2_req_tokens"] = {}
+            vplug._STATE["active_v2_runner"] = None
+            vplug._STATE["patched_runner_v2"] = False
+            vplug._STATE["patched_compile_hash"] = False
+            vplug._STATE["patched_processor"] = False
+            vplug._STATE["resolved_think_ids"] = None
+            vplug._STATE["resolved_think_close_seq"] = None
+
+            n_embd = 16
+            tok_start, tok_end = 10, 11
+
+            class _FakeVllmConfig:
+                def __init__(self, model_name: str) -> None:
+                    self.model_config = types.SimpleNamespace(model=model_name, served_model_name=model_name)
+
+                def compute_hash(self) -> str:
+                    return "abcdef0123"
+
+            class _FakeSamplerV2:
+                def __init__(self) -> None:
+                    self.seen_logits: list[torch.Tensor] = []
+
+                def __call__(self, logits: torch.Tensor, input_batch: Any) -> Any:
+                    self.seen_logits.append(logits.clone())
+                    return types.SimpleNamespace(
+                        sampled_token_ids=torch.tensor([[12], [13]], dtype=torch.int64)
+                    )
+
+            class _FakeSub(nn.Module):
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return x.clone()
+
+            class _FakeLayer(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.self_attn = _FakeSub()
+                    self.mlp = _FakeSub()
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.mlp(self.self_attn(x))
+
+            class _FakeV2Model(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.model = types.SimpleNamespace(layers=nn.ModuleList([_FakeLayer(), _FakeLayer()]))
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    for lyr in self.model.layers:
+                        x = lyr(x)
+                    return x
+
+                def compute_logits(self, h: torch.Tensor) -> torch.Tensor:
+                    return torch.zeros((h.shape[0], 16), dtype=torch.float32)
+
+            class _FakeReqStatesV2:
+                def __init__(self) -> None:
+                    self.req_id_to_index: dict[str, int] = {}
+                    self.prompt_len = types.SimpleNamespace(np=np.zeros(8, dtype=np.int32))
+                    self.prefill_len = types.SimpleNamespace(np=np.zeros(8, dtype=np.int32))
+                    self.num_computed_tokens_np = np.zeros(8, dtype=np.int32)
+
+            class _FakeGPUModelRunnerV2:
+                def __init__(self) -> None:
+                    self.device = torch.device("cpu")
+                    self.model_config = types.SimpleNamespace(model="Qwen3-V2", served_model_name="Qwen3-V2")
+                    self.tokenizer = types.SimpleNamespace(
+                        convert_tokens_to_ids=lambda s: tok_start if s == "<think>" else (tok_end if s == "</think>" else -1),
+                        unk_token_id=-1,
+                    )
+                    self.req_states = _FakeReqStatesV2()
+                    self.sampler = _FakeSamplerV2()
+                    self.model: nn.Module | None = None
+
+                def load_model(self) -> None:
+                    self.model = _FakeV2Model()
+
+                def add_requests(self, sched_out: Any) -> None:
+                    for idx, req in enumerate(sched_out.scheduled_new_reqs):
+                        self.req_states.req_id_to_index[req.req_id] = idx
+                        self.req_states.prompt_len.np[idx] = len(req.prompt_token_ids)
+                        self.req_states.prefill_len.np[idx] = len(req.prefill_token_ids)
+                        self.req_states.num_computed_tokens_np[idx] = req.num_computed_tokens
+
+                def finish_requests(self, sched_out: Any) -> None:
+                    for rid in getattr(sched_out, "finished_req_ids", []):
+                        self.req_states.req_id_to_index.pop(rid, None)
+
+                def prepare_inputs(self, sched_out: Any, batch_desc: Any) -> Any:
+                    rids = list(sched_out.num_scheduled_tokens.keys())
+                    n_sched = np.array([sched_out.num_scheduled_tokens[r] for r in rids], dtype=np.int32)
+                    idx_map = np.array([self.req_states.req_id_to_index[r] for r in rids], dtype=np.int32)
+                    q_loc = np.concatenate([[0], np.cumsum(n_sched)])
+                    return types.SimpleNamespace(
+                        req_ids=rids,
+                        idx_mapping_np=idx_map,
+                        num_scheduled_tokens=n_sched,
+                        query_start_loc_np=q_loc,
+                        num_tokens_after_padding=int(q_loc[-1]),
+                        logits_indices=torch.tensor([int(q_loc[i + 1]) - 1 for i in range(len(rids))]),
+                    )
+
+                def sample(self, hidden_states: torch.Tensor, input_batch: Any, grammar_output: Any):
+                    logits = self.model.compute_logits(hidden_states[input_batch.logits_indices])  # type: ignore[union-attr]
+                    so = self.sampler(logits, input_batch)
+                    return so, torch.ones(len(input_batch.req_ids), dtype=torch.int32), torch.zeros(len(input_batch.req_ids), dtype=torch.int32)
+
+                def sample_tokens(self, grammar_output: Any) -> Any:
+                    return types.SimpleNamespace(req_ids=["r0", "r1"], sampled_token_ids=[[tok_end], [13]])
+
+            class _FakeInputProcessor:
+                def __init__(self) -> None:
+                    self.model_config = types.SimpleNamespace(model="Qwen3-V2", served_model_name="Qwen3-V2")
+                    self.tokenizer = None
+
+                def process_inputs(self, request_id, prompt, params, *args, **kwargs):
+                    sp = types.SimpleNamespace(extra_args=dict(getattr(params, "extra_args", None) or {}))
+                    return types.SimpleNamespace(
+                        request_id=request_id,
+                        prompt_token_ids=[1, 2, tok_start],
+                        cache_salt=None,
+                        sampling_params=sp,
+                    )
+
+            for name in mod_names:
+                sys.modules[name] = types.ModuleType(name)
+            sys.modules["vllm.config"].VllmConfig = _FakeVllmConfig  # type: ignore[attr-defined]
+            sys.modules["vllm.v1.engine.input_processor"].InputProcessor = _FakeInputProcessor  # type: ignore[attr-defined]
+            sys.modules["vllm.v1.worker.gpu.model_runner"].GPUModelRunner = _FakeGPUModelRunnerV2  # type: ignore[attr-defined]
+            sys.modules["vllm.v1.worker.gpu.sample.sampler"].Sampler = _FakeSamplerV2  # type: ignore[attr-defined]
+
+            with tempfile.TemporaryDirectory() as td:
+                bga_path = Path(td) / "v2_test.bga"
+                p4 = np.zeros((4, 1, 4), dtype=np.float32)
+                dv = np.zeros((4, 1, n_embd), dtype=np.float32)
+                dt = np.zeros((4, 1, n_embd), dtype=np.float32)
+                p4[0, 0] = [0.5, 0.0, 0.0, 0.5]
+                dv[0, 0, 0] = dt[0, 0, 0] = 1.0
+                sc_bga = BGASidecar(
+                    version=3,
+                    n_layers=2,
+                    n_embd=n_embd,
+                    params4=p4,
+                    dir_v=dv,
+                    det_v=dt,
+                    axis_modes=[AxisMode.LINEAR_THINK_ONLY],
+                    axis_stage_masks=[StageMask.THINK],
+                )
+                bop = OverthinkProbe(
+                    n_layers=2,
+                    n_embd=n_embd,
+                    specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+                    vecs=np.eye(1, n_embd, dtype=np.float32),
+                    cfg=OverthinkConfig(
+                        ema_alpha=1.0,
+                        thresh=1.0,
+                        k_consec=1.0,
+                        min_think_toks=1.0,
+                        bias_init=4.0,
+                        bias_step=0.5,
+                        max_bias=10.0,
+                        decay_rate=1.0,
+                    ),
+                )
+                save_bundle(bga_path, sidecar=sc_bga, bop=bop)
+
+                os.environ["BERYL_BGA_PATH"] = str(bga_path)
+                os.environ["BERYL_PER_REQUEST"] = "1"
+                os.environ["BERYL_MODE"] = "opt_in"
+                os.environ.pop("BERYL_BGA_MAP", None)
+                os.environ.pop("BERYL_DEFAULT_GATE", None)
+
+                # 1. VllmConfig.compute_hash must be salted when Beryl is active so compile cache never collides with stock.
+                self.assertTrue(vplug._patch_vllm_compile_cache_hash())
+                cfg = _FakeVllmConfig("Qwen3-V2")
+                salted_hash = cfg.compute_hash()
+                self.assertEqual(len(salted_hash), 10)
+                self.assertNotEqual(salted_hash, "abcdef0123")
+
+                # 2. InputProcessor propagates gate + tail_k into sampling_params.extra_args for NewRequestData IPC.
+                self.assertTrue(vplug._patch_prefix_cache_salt())
+                proc = _FakeInputProcessor()
+                tok_g1 = vplug._CURRENT_REQ_GATE.set(1)
+                try:
+                    ec_req_1 = proc.process_inputs("r0", {"prompt_token_ids": [1, 2, tok_start]}, types.SimpleNamespace(extra_args=None))
+                finally:
+                    vplug._CURRENT_REQ_GATE.reset(tok_g1)
+                self.assertEqual(ec_req_1.sampling_params.extra_args["beryl_gate"], 1)
+                self.assertIn("__beryl_gate:1:", ec_req_1.cache_salt)
+
+                tok_g0 = vplug._CURRENT_REQ_GATE.set(0)
+                try:
+                    ec_req_0 = proc.process_inputs("r1", {"prompt_token_ids": [1, 2, tok_start]}, types.SimpleNamespace(extra_args=None))
+                finally:
+                    vplug._CURRENT_REQ_GATE.reset(tok_g0)
+                self.assertEqual(ec_req_0.sampling_params.extra_args["beryl_gate"], 0)
+
+                # 3. GPUModelRunnerV2 attaches hooks, tracks per-request gates from NewRequestData.sampling_params,
+                #    and applies BOP1 strictly to gate=1 row r0 (0-ULP on gate=0 row r1).
+                self.assertTrue(vplug._patch_gpu_model_runner_v2())
+                runner = _FakeGPUModelRunnerV2()
+                runner.load_model()
+
+                # NewRequestData intentionally omits `cache_salt` (matching real vLLM v1 >= 0.22)!
+                new_r0 = types.SimpleNamespace(
+                    req_id="r0",
+                    prompt_token_ids=[1, 2, tok_start],
+                    prefill_token_ids=[1, 2, tok_start],
+                    num_computed_tokens=0,
+                    sampling_params=ec_req_1.sampling_params,
+                )
+                new_r1 = types.SimpleNamespace(
+                    req_id="r1",
+                    prompt_token_ids=[1, 2, tok_start],
+                    prefill_token_ids=[1, 2, tok_start],
+                    num_computed_tokens=0,
+                    sampling_params=ec_req_0.sampling_params,
+                )
+                sched_out = types.SimpleNamespace(
+                    scheduled_new_reqs=[new_r0, new_r1],
+                    finished_req_ids=[],
+                    num_scheduled_tokens={"r0": 3, "r1": 3},
+                    total_num_scheduled_tokens=6,
+                )
+                runner.add_requests(sched_out)
+                ib = runner.prepare_inputs(sched_out, types.SimpleNamespace(num_tokens=6))
+                x = torch.zeros((6, n_embd), dtype=torch.float32)
+                x[2, 0] = 3.0  # r0 boundary in <think> (gate=1)
+                x[5, 0] = 3.0  # r1 boundary in <think> (gate=0 -> must remain 0-ULP!)
+                assert runner.model is not None
+                h = runner.model(x)
+                runner.sample(h, ib, None)
+                seen = runner.sampler.seen_logits[-1]
+                self.assertAlmostEqual(float(seen[0, tok_end].item()), 4.0, places=5)
+                self.assertEqual(float(seen[1, tok_end].item()), 0.0)
+
+                # sample_tokens updates v2_req_tokens mirror and finish_requests cleans up state.
+                runner.sample_tokens(None)
+                self.assertEqual(vplug._STATE["v2_req_tokens"]["r0"][-1], tok_end)
+                runner.finish_requests(types.SimpleNamespace(finished_req_ids=["r0", "r1"]))
+                self.assertNotIn("r0", vplug._STATE["v2_req_tokens"])
+                self.assertNotIn("r0", vplug._STATE["req_gate_by_id"])
         finally:
             for k, v in saved_mods.items():
                 if v is None:
