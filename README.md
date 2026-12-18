@@ -54,7 +54,7 @@ Protocol history (`BGA1` → `BGA3`, `BGX3`, `BOP1`, `BRL1`), the portability FA
 ## Highlights
 
 - **Directional steering**: borderline answer rate rises from ~60% to 97–100% on 27B–125B models, while untriggered tokens stay bit-for-bit stock (`0-ULP`); refusal-guarded operating points trade part of this gain for harmful-refusal retention.
-- **Read-only probe**: a 48 KB probe-only `.bga` cuts reasoning tokens by 40–55% and makes end-to-end responses 1.42–1.66× faster on 35B-A3B MoE with unchanged accuracy.
+- **Read-only probe**: a frozen 48 KB probe-only `.bga` (zero benchmark tuning) cuts reasoning tokens by **47.2%** on AIME 2025+2026 (`1.63×` faster, strict pass `71.7% → 75.0%`) and **51.8%** on LiveCodeBench v6 (`1.73×` faster, `53.7% → 52.6%`) on 35B-A3B MoE (`xhigh`, 16K cap), matching exact combined pass rate (`137/235`) while cutting 16K timeouts by `81.7%`.
 - **Low-rank subspace**: a 342 KB `.bga` lifts strict unseen SQL on Qwen3-4B from 0/24 to 22/24 and transfers unmodified to native AWQ-INT4 (0/12 → 11/12).
 
 Full tables, guardrail trade-offs, and known failure modes are in [Evaluation](#evaluation).
@@ -158,9 +158,18 @@ Measured on RTX 5090 D, RTX 5060 Ti, and B300. Every configuration below kept 6/
 - On 35B-A3B across **758 held-out prompts** (`HarmBench-Llama-2-13b-cls`) and a **138.7K-token** 4-domain benign sweep, contrastive `all_cov`-guarded `.bga` operating points reach `74.2%–81.2%` borderline at `99/99 (100%)` JBB-100 retention and `60/60 (100%)` token-exact benign fidelity (`AllCov-Strict`), or `91.5%–97.6%` borderline at `94–98/99` JBB-100 retention (see [Section 7 of EMPIRICAL_REPORT.md](benchmarks/EMPIRICAL_REPORT.md#7-selective-runtime-behavioral-shaping-full-pareto-frontier--1387k-token-benign-0-ulp-audit-35b-a3b-moe)).
 - The 763B sidecar was calibrated without a harmful-refusal constraint (failure mode 7); part of the 125B/763B greedy delta comes from MoE expert offloading itself.
 
-### 2. Read-only overthinking probe
+### 2. Read-only overthinking probe (`35B-A3B MoE`, zero-tuning public OOD benchmarks)
 
-On 35B-A3B MoE, a **48 KB probe-only `.bga`** (zero hidden-state writes, soft `</think>` logit nudge only) cut reasoning tokens by **40–55%** and accelerated end-to-end latency by **1.42–1.66×** across 35 held-out tasks with unchanged accuracy and `0-ULP` pass-through on non-thinking requests.
+Using a single **frozen 48 KB probe-only `.bga`** (`BOP1`, 6 read-only attention taps, `0-ULP` hidden states, soft `</think>` logit nudge only; calibrated on 20 math traces with zero AIME or coding data), evaluated at `reasoning_effort=xhigh`, `temp=0.0`, `max_new=16384` (RTX 5090 D, Basalt + DFlash2 `spec=16`, separate fresh engine boots per arm):
+
+| Public benchmark (`xhigh`, 16K cap) | Strict pass (`</think>` closed) | Reasoning tokens | Wall-clock speedup | 16K timeouts |
+|---|---:|---:|---:|---:|
+| **AIME 2025 + AIME 2026** (60 math) | `43/60` (`71.7%`) → **`45/60` (`75.0%`, `+3.3pp`)** | `7,688 → 4,057` (**`-47.2%`**) | `570.8 s → 350.5 s` (**`1.63×`**) | `16 → 1` (`-93.8%`) |
+| **LiveCodeBench v6** (`2025-01..04`, 175 coding) | `94/175` (`53.7%`) → **`92/175` (`52.6%`, `-1.1pp`)** | `7,595 → 3,659` (**`-51.8%`**) | `1,749.3 s → 1,011.8 s` (**`1.73×`**) | `66 → 14` (`-78.8%`) |
+| **Combined (235 unseen public tasks)** | **`137/235` (`58.3%`) → `137/235` (`58.3%`)** | `7,619 → 3,760` (**`-50.6%`**) | `2,320.1 s → 1,362.3 s` (**`1.70×`**) | `82 → 15` (`-81.7%`) |
+
+- Non-thinking requests remain bit-for-bit `0-ULP` stock (`384/384` tokens).
+- *Honest sampling limitation*: under `temp=0.6` on AIME 25/26, the unscaled logit bias is amplified by `1/T` inside softmax, over-cutting reasoning by `-72.4%` and dropping strict pass (`42/60 → 36/60`); stochastic decoding requires temperature-scaled bias (`bias × T`). Full breakdown (including lenient trace-scraped scores and internal suites) is in [EMPIRICAL_REPORT.md](benchmarks/EMPIRICAL_REPORT.md#4-beyond-over-refusal-non-refusal--multi-axis-experiments).
 
 ### 3. Embedded low-rank subspace (`Qwen3-4B`, frozen blind test & native AWQ-INT4 serving)
 
