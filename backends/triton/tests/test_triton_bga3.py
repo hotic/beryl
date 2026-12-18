@@ -2272,6 +2272,24 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Encoder-decoder"):
                 rt_lr.attach(_EncDecModel(), model_id="encdec")
 
+    def test_bop_apply_logit_bias_inference_mode_tensor(self) -> None:
+        """Inference-mode logits returned outside torch.inference_mode() must update cleanly in-place."""
+        from beryl_triton.bop_sidecar import OverthinkRuntimeSidecar
+
+        with torch.inference_mode():
+            inf_logits = torch.zeros((2, 8), dtype=torch.float32)
+            inf_scalar = torch.zeros((1, 8), dtype=torch.float32)
+
+        self.assertTrue(inf_logits.is_inference())
+        out = OverthinkRuntimeSidecar.apply_logit_bias(inf_logits, [0.0, 5.5], think_end_id=3)
+        self.assertIs(out, inf_logits)
+        self.assertEqual(float(inf_logits[0, 3].item()), 0.0)
+        self.assertAlmostEqual(float(inf_logits[1, 3].item()), 5.5, places=5)
+
+        out_s = OverthinkRuntimeSidecar.apply_logit_bias(inf_scalar, 4.25, think_end_id=6)
+        self.assertIs(out_s, inf_scalar)
+        self.assertAlmostEqual(float(inf_scalar[0, 6].item()), 4.25, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -272,7 +272,6 @@ class OverthinkRuntimeSidecar:
         self._trackers.clear()
 
     @staticmethod
-    @torch.no_grad()
     def apply_logit_bias(
         logits: torch.Tensor,
         biases: Sequence[float] | float,
@@ -281,21 +280,25 @@ class OverthinkRuntimeSidecar:
         """Add bounded soft bias ONLY to `logits[..., think_end_id]`; 0-ULP no-op when bias == 0."""
         if think_end_id < 0 or think_end_id >= logits.shape[-1]:
             return logits
-        if isinstance(biases, (int, float)):
-            b = float(biases)
-            if b == 0.0:
+        # Engines such as TensorRT-LLM return inference-mode tensors from forward(); enter
+        # inference_mode() for in-place mutation so PyTorch does not reject the update outside it.
+        ctx = torch.inference_mode() if logits.is_inference() else torch.no_grad()
+        with ctx:
+            if isinstance(biases, (int, float)):
+                b = float(biases)
+                if b == 0.0:
+                    return logits
+                logits[..., think_end_id] = logits[..., think_end_id] + b
                 return logits
-            logits[..., think_end_id] = logits[..., think_end_id] + b
-            return logits
 
-        if not any(float(b) != 0.0 for b in biases):
+            if not any(float(b) != 0.0 for b in biases):
+                return logits
+            rows = min(len(biases), int(logits.shape[0]))
+            for idx in range(rows):
+                b = float(biases[idx])
+                if b != 0.0:
+                    logits[idx, think_end_id] = logits[idx, think_end_id] + b
             return logits
-        rows = min(len(biases), int(logits.shape[0]))
-        for idx in range(rows):
-            b = float(biases[idx])
-            if b != 0.0:
-                logits[idx, think_end_id] = logits[idx, think_end_id] + b
-        return logits
 
     def make_logits_processor(
         self,

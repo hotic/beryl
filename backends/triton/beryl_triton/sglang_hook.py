@@ -660,7 +660,9 @@ def _stamp_forward_batch(fb: Any, batch: Any, model_runner: Any) -> None:
     in_ids = getattr(fb, "input_ids", None)
     total_tok = int(in_ids.shape[0]) if isinstance(in_ids, torch.Tensor) else None
     def_g = 0 if env_per_request() else env_default_gate()
-    tokenizer = getattr(model_runner, "tokenizer", None) or _STATE.get("engine_tokenizer")
+    tokenizer = getattr(model_runner, "tokenizer", None)
+    if tokenizer is None:
+        tokenizer = _STATE.get("engine_tokenizer")
     reqs = getattr(batch, "reqs", None) or []
     t_start, t_end = resolve_think_token_ids(tokenizer)
     t_close_seq = resolve_think_close_seq(tokenizer)
@@ -1121,7 +1123,9 @@ def _patch_model_runner(mod: Any) -> None:
                     logits = extract_next_token_logits(out)
                     think_end_id = getattr(forward_batch, "_beryl_think_end_id", None)
                     if think_end_id is None:
-                        tok = getattr(self, "tokenizer", None) or _STATE.get("engine_tokenizer")
+                        tok = getattr(self, "tokenizer", None)
+                        if tok is None:
+                            tok = _STATE.get("engine_tokenizer")
                         _, think_end_id = resolve_think_token_ids(tok)
                     if isinstance(logits, torch.Tensor) and think_end_id is not None and logits.ndim == 2:
                         is_decode = bool(
