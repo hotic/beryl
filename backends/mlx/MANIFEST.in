@@ -1,0 +1,3 @@
+include beryl_mlx_autoload.pth
+include sitecustomize.py
+include README.md

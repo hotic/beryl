@@ -11,6 +11,13 @@ from .hooks import (
     resolve_sidecar_for_model,
 )
 from .kernel import apply_site, apply_site_metal, apply_site_pure_mlx
+from .lowrank import (
+    MLXLowRankSidecar,
+    apply_lowrank_silu_metal,
+    apply_lowrank_silu_pure,
+    apply_ortho_rot_metal,
+    apply_ortho_rot_pure,
+)
 from .omlx_integration import (
     BerylOMLXMiddleware,
     bootstrap_from_env,
@@ -35,7 +42,12 @@ from .sidecar import (
 __all__ = [
     "BerylOMLXMiddleware",
     "MLXBgaSidecar",
+    "MLXLowRankSidecar",
     "MLXOverthinkSidecar",
+    "apply_lowrank_silu_metal",
+    "apply_lowrank_silu_pure",
+    "apply_ortho_rot_metal",
+    "apply_ortho_rot_pure",
     "apply_site",
     "apply_site_metal",
     "apply_site_pure_mlx",

@@ -147,22 +147,32 @@ class MLXOverthinkSidecar:
     def finish_request(self, req_id: str) -> None:
         self._trackers.pop(req_id, None)
 
+    def active_request_ids(self) -> set[str]:
+        return set(self._trackers.keys())
+
     @staticmethod
     def apply_logit_bias(
         logits: mx.array,
         biases: Sequence[float] | float,
         think_end_id: int,
     ) -> mx.array:
-        """Add soft bias ONLY to `logits[..., think_end_id]`; returns `logits` untouched when 0."""
+        """Add soft bias ONLY to the last-token `</think>` logit; strict 0-ULP elsewhere."""
         vocab = int(logits.shape[-1])
         if think_end_id < 0 or think_end_id >= vocab:
             return logits
+        col_nz = mx.arange(vocab, dtype=mx.int32) == think_end_id
+
         if isinstance(biases, (int, float)):
             b = float(biases)
             if b == 0.0:
                 return logits
-            mask = (mx.arange(vocab, dtype=mx.int32) == think_end_id).astype(logits.dtype)
-            return logits + mask * mx.array(b, dtype=logits.dtype)
+            b_val = mx.array(b, dtype=logits.dtype)
+            if logits.ndim == 3:
+                seqlen = int(logits.shape[1])
+                pos_nz = mx.arange(seqlen, dtype=mx.int32) == (seqlen - 1)
+                edit_mask = pos_nz[None, :, None] & col_nz[None, None, :]
+                return mx.where(edit_mask, logits + b_val, logits)
+            return mx.where(col_nz, logits + b_val, logits)
 
         if not any(float(b) != 0.0 for b in biases):
             return logits
@@ -170,12 +180,16 @@ class MLXOverthinkSidecar:
         b_arr = np.zeros((rows,), dtype=np.float32)
         for i in range(min(rows, len(biases))):
             b_arr[i] = float(biases[i])
+        row_nz = mx.array(b_arr != 0.0)
         b_mx = mx.array(b_arr, dtype=logits.dtype)
-        col_mask = (mx.arange(vocab, dtype=mx.int32) == think_end_id).astype(logits.dtype)
         if logits.ndim == 2:
-            return logits + b_mx[:, None] * col_mask[None, :]
+            edit_mask = row_nz[:, None] & col_nz[None, :]
+            return mx.where(edit_mask, logits + b_mx[:, None], logits)
         if logits.ndim == 3:
-            return logits + b_mx[:, None, None] * col_mask[None, None, :]
+            seqlen = int(logits.shape[1])
+            pos_nz = mx.arange(seqlen, dtype=mx.int32) == (seqlen - 1)
+            edit_mask = row_nz[:, None, None] & pos_nz[None, :, None] & col_nz[None, None, :]
+            return mx.where(edit_mask, logits + b_mx[:, None, None], logits)
         return logits
 
     def make_logits_processor(

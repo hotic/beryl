@@ -1,0 +1,1 @@
+import os; (os.environ.get("BERYL_BGA_PATH") or os.environ.get("BERYL_BGA_MAP") or os.environ.get("BERYL_PER_REQUEST", "").strip().lower() in ("1", "true", "yes", "on") or (os.environ.get("BERYL_MODE", "").strip().lower() not in ("", "0", "false", "off", "disabled", "none"))) and __import__("beryl_mlx.omlx_integration", fromlist=["bootstrap_from_env"]).bootstrap_from_env()

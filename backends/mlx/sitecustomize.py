@@ -23,7 +23,12 @@ for _entry in list(sys.path):
                 _spec.loader.exec_module(_mod)
             break
 
-if os.environ.get("BERYL_BGA_PATH") or os.environ.get("BERYL_BGA_MAP"):
+if (
+    os.environ.get("BERYL_BGA_PATH")
+    or os.environ.get("BERYL_BGA_MAP")
+    or os.environ.get("BERYL_PER_REQUEST", "").strip().lower() in ("1", "true", "yes", "on")
+    or os.environ.get("BERYL_MODE", "").strip().lower() not in ("", "0", "false", "off", "disabled", "none")
+):
     from beryl_mlx.omlx_integration import bootstrap_from_env
 
     bootstrap_from_env()

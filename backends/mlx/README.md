@@ -1,8 +1,8 @@
 # Apple Silicon MLX Backend (`mlx-lm`, `mlx-vlm`, and `oMLX`)
 
-Zero-fork Apple Silicon MLX backend executing Beryl **BGA v1 / v2 / v3 (`BGX3`)** sidecars natively on Apple Silicon GPU via a fused `mx.fast.metal_kernel` (with pure `mlx.core` fallback for CPU / verification).
+Zero-fork Apple Silicon MLX backend executing Beryl **BGA v1 / v2 / v3 (`BGX3`)**, embedded read-only **`BOP1`**, and embedded low-rank **`BRL1`** sidecars natively on Apple Silicon GPU via fused `mx.fast.metal_kernel` kernels (with pure `mlx.core` fallback for CPU / verification).
 
-Supports **`mlx-lm`** (`mlx_lm.server`, `mlx_lm.generate`), **`mlx-vlm`**, and **`oMLX`** (`jundot/omlx`) — including multi-model routing and **RAM/SSD Paged Prefix-Cache isolation** (`~/.omlx/cache`).
+Supports **`mlx-lm`** (`mlx_lm.server`, `mlx_lm.generate`), **`mlx-vlm`** (`mlx_vlm.generate`), and **`oMLX`** (`jundot/omlx`) — including wheel `.pth` zero-config autoload, multi-model routing, continuous-batching `BOP1` logit nudging & `BRL1` AutoRoute, and **RAM/SSD Paged Prefix-Cache isolation** (`~/.omlx/cache`).
 
 ## Key Properties
 
@@ -22,18 +22,15 @@ Supports **`mlx-lm`** (`mlx_lm.server`, `mlx_lm.generate`), **`mlx-vlm`**, and *
 ```bash
 pip install -e . -e backends/mlx
 
-# 1. mlx-lm server (zero-fork)
-PYTHONPATH=/path/to/beryl/backends/mlx:/path/to/beryl/python \
+# 1. mlx-lm server (zero-fork, auto-activated via installed .pth hook)
 BERYL_BGA_PATH=/path/to/model.bga \
 mlx_lm.server --model mlx-community/Qwen3-4B-Instruct-2507-4bit
 
-# 2. oMLX single-model server (RAM + SSD prefix cache automatically salted)
-PYTHONPATH=/path/to/beryl/backends/mlx:/path/to/beryl/python \
+# 2. oMLX single-model server (BGA3 + BOP1 + BRL1, RAM + SSD prefix cache automatically salted)
 BERYL_BGA_PATH=/path/to/model.bga \
 omlx serve
 
 # 3. oMLX multi-model server with per-request 0/1 gate
-PYTHONPATH=/path/to/beryl/backends/mlx:/path/to/beryl/python \
 BERYL_BGA_MAP='Qwen3-8B=/sidecars/qwen3-8b.bga,Llama-3.3-70B=/sidecars/llama-70b.bga' \
 BERYL_PER_REQUEST=1 \
 BERYL_DEFAULT_GATE=0 \

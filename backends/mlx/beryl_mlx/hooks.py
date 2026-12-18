@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import dataclasses
+import inspect
 import io
 import json
 import logging
@@ -17,17 +20,26 @@ from beryl.bundle import probe_artifact_geometry
 from beryl.http_gate import GateProtocolError, resolve_http_gate
 from .bop_sidecar import infer_mlx_in_think
 from .sidecar import (
+    ForwardStepContext,
     MLXBgaSidecar,
+    _REQUEST_IN_THINK,
     env_bool,
     get_batch_row_in_think,
     get_forward_context_resolver,
     get_request_gate,
+    is_bop_logits_processor_active,
     reset_batch_row_gates,
     reset_batch_row_in_think,
+    reset_bop_logits_processor_active,
+    reset_forward_context_resolver,
+    reset_forward_fail_closed,
     reset_request_gate,
     reset_request_in_think,
     set_batch_row_gates,
     set_batch_row_in_think,
+    set_bop_logits_processor_active,
+    set_forward_context_resolver,
+    set_forward_fail_closed,
     set_request_gate,
     set_request_in_think,
 )
@@ -47,6 +59,13 @@ _ATTN_ATTRS = ("self_attn", "linear_attn", "attn", "attention", "mixer", "ssm")
 _FFN_ATTRS = ("mlp", "block_sparse_moe", "moe", "feed_forward", "ffn")
 _INT_DTYPES = frozenset(
     {mx.int8, mx.uint8, mx.int16, mx.uint16, mx.int32, mx.uint32, mx.int64, mx.uint64}
+)
+_FLOAT_DTYPES = frozenset({mx.float16, mx.bfloat16, mx.float32})
+# Re-entrancy guard for VLM wrappers where `model(...)` delegates to `model.language_model(...)`.
+_IN_MODEL_ROOT_CALL: ContextVar[bool] = ContextVar("beryl_mlx_in_model_root_call", default=False)
+# Mutable box capturing expanded VLM `inputs_embeds` total length from `get_input_embeddings()`.
+_VLM_EMBED_TOTAL_BOX: ContextVar[Optional[list[Optional[int]]]] = ContextVar(
+    "beryl_mlx_vlm_embed_total_box", default=None
 )
 # Bounded fallback map for slotted cache objects that forbid `setattr`.
 _SLOT_CACHE_HIST: dict[int, list[list[tuple[int, bool]]]] = {}
@@ -249,9 +268,6 @@ def _update_cache_and_resolve_in_think(
         return (row_out[0] if bsz == 1 else any(row_out)), (None if bsz == 1 else tuple(row_out)), base0
 
     prev_rows = get_batch_row_in_think()
-    prev_single = bool(sidecar and False)
-    from .sidecar import _REQUEST_IN_THINK
-
     prev_single = bool(_REQUEST_IN_THINK.get())
     row_out = []
     for bi in range(bsz):
@@ -271,48 +287,257 @@ def _update_cache_and_resolve_in_think(
     return (row_out[0] if bsz == 1 else any(row_out)), (None if bsz == 1 else tuple(row_out)), prev_single
 
 
-def _model_root_call(self, *args, **kwargs):
-    sidecar: Optional[MLXBgaSidecar] = getattr(self, "_beryl_sidecar", None)
-    inp = args[0] if args else kwargs.get("inputs")
-    resolver = get_forward_context_resolver()
-    if resolver is not None:
-        resolved = resolver(inp)
-        if resolved is not None:
-            req_g, row_gs, req_th, row_ths = resolved
-            tg = set_request_gate(req_g)
-            tbg = set_batch_row_gates(row_gs)
-            tth = set_request_in_think(req_th)
-            tbth = set_batch_row_in_think(row_ths)
-            try:
-                return super(type(self), self).__call__(*args, **kwargs)
-            finally:
-                reset_batch_row_in_think(tbth)
-                reset_request_in_think(tth)
-                reset_batch_row_gates(tbg)
-                reset_request_gate(tg)
+def _resolve_ctx_row_gate(ctx: ForwardStepContext, bi: int, sidecar: MLXBgaSidecar) -> int:
+    if not sidecar.per_request:
+        if ctx.request_gate is not None:
+            return 1 if ctx.request_gate else 0
+        return 1 if sidecar.default_enabled else 0
+    if ctx.batch_row_gates is not None:
+        if bi < len(ctx.batch_row_gates):
+            return 1 if ctx.batch_row_gates[bi] else 0
+        return 0
+    if ctx.request_gate is not None:
+        return 1 if ctx.request_gate else 0
+    return sidecar.effective_gate()
 
-    if (
-        sidecar is not None
-        and sidecar.is_stage_sensitive
-        and isinstance(inp, mx.array)
-        and inp.dtype in _INT_DTYPES
-        and inp.ndim in (1, 2)
-    ):
+
+def _resolve_ctx_row_in_think(ctx: ForwardStepContext, bi: int) -> bool:
+    if ctx.batch_row_in_think is not None and bi < len(ctx.batch_row_in_think):
+        return bool(ctx.batch_row_in_think[bi])
+    if ctx.request_in_think is not None:
+        return bool(ctx.request_in_think)
+    row_ths = get_batch_row_in_think()
+    if row_ths is not None and bi < len(row_ths):
+        return bool(row_ths[bi])
+    return bool(_REQUEST_IN_THINK.get())
+
+
+def _extract_output_logits(out: Any) -> tuple[Optional[mx.array], str]:
+    if isinstance(out, mx.array):
+        return out, "array"
+    if isinstance(out, tuple) and len(out) > 0 and isinstance(out[0], mx.array):
+        return out[0], "tuple"
+    logits_attr = getattr(out, "logits", None)
+    if isinstance(logits_attr, mx.array):
+        return logits_attr, "attr"
+    return None, "none"
+
+
+def _replace_output_logits(out: Any, kind: str, new_logits: mx.array) -> Any:
+    if kind == "array":
+        return new_logits
+    if kind == "tuple":
+        return (new_logits,) + out[1:]
+    if kind == "attr":
+        try:
+            setattr(out, "logits", new_logits)
+            return out
+        except Exception:
+            if dataclasses.is_dataclass(out) and not isinstance(out, type):
+                return dataclasses.replace(out, logits=new_logits)
+    return out
+
+
+def _apply_bop_to_model_output(out: Any, sidecar: MLXBgaSidecar, ctx: ForwardStepContext) -> Any:
+    """Step BOP1 trackers and apply bounded `</think>` logit bias to valid batch items."""
+    if ctx.fail_closed or sidecar.bop is None or ctx.batch_req_ids is None:
+        return out
+    think_end_id = sidecar.think_token_ids[1]
+    if think_end_id is None:
+        return out
+    logits, kind = _extract_output_logits(out)
+    if logits is None or logits.ndim not in (2, 3) or logits.dtype not in _FLOAT_DTYPES:
+        return out
+    vocab = int(logits.shape[-1])
+    if think_end_id < 0 or think_end_id >= vocab:
+        return out
+    bsz = int(logits.shape[0])
+    if bsz <= 0 or len(ctx.batch_req_ids) != bsz:
+        return out
+    seqlen = int(logits.shape[1]) if logits.ndim == 3 else 1
+    if seqlen <= 0:
+        return out
+
+    active_rows: list[tuple[int, str]] = []
+    for bi in range(bsz):
+        sample_ok = (
+            True
+            if ctx.batch_sample_valid is None
+            else (bi < len(ctx.batch_sample_valid) and bool(ctx.batch_sample_valid[bi]))
+        )
+        if not sample_ok:
+            continue
+        if _resolve_ctx_row_gate(ctx, bi, sidecar) == 0:
+            continue
+        if not _resolve_ctx_row_in_think(ctx, bi):
+            continue
+        active_rows.append((bi, ctx.batch_req_ids[bi]))
+
+    if not active_rows:
+        return out
+
+    scores = sidecar.bop.last_scores()
+    if scores.size == bsz * seqlen:
+        stride = seqlen
+        tail_off = seqlen - 1
+    elif logits.ndim == 2 and scores.size >= bsz and (scores.size % bsz) == 0:
+        stride = scores.size // bsz
+        tail_off = stride - 1
+    elif scores.size == bsz:
+        stride = 1
+        tail_off = 0
+    else:
+        return out
+
+    biases = [0.0] * bsz
+    for bi, rid in active_rows:
+        score_i = float(scores[bi * stride + tail_off])
+        biases[bi] = sidecar.bop.step_request(rid, score_i, in_think=True)
+
+    new_logits = sidecar.bop.apply_logit_bias(logits, biases, think_end_id)
+    if new_logits is logits:
+        return out
+    return _replace_output_logits(out, kind, new_logits)
+
+
+def _configure_lowrank_for_ctx(
+    sidecar: MLXBgaSidecar,
+    ctx: ForwardStepContext,
+    shape_src: Any,
+) -> bool:
+    if not sidecar.has_lowrank:
+        return False
+    shape = getattr(shape_src, "shape", None)
+    if isinstance(shape, (tuple, list)) and len(shape) >= 2:
+        bsz, seqlen = int(shape[0]), int(shape[1])
+    elif isinstance(shape, (tuple, list)) and len(shape) == 1:
+        bsz, seqlen = 1, int(shape[0])
+    elif ctx.batch_req_ids is not None:
+        bsz, seqlen = len(ctx.batch_req_ids), 1
+    else:
+        return False
+    if bsz <= 0 or seqlen <= 0:
+        return False
+    if ctx.fail_closed or ctx.batch_req_ids is None or len(ctx.batch_req_ids) != bsz:
+        sidecar.configure_lowrank_batch([None] * (bsz * seqlen), [False] * (bsz * seqlen))
+        return True
+
+    row_rids: list[Optional[str]] = []
+    row_bnds: list[bool] = []
+    is_pre = bool(ctx.is_prefill) or seqlen > 1
+    for bi in range(bsz):
+        g_i = _resolve_ctx_row_gate(ctx, bi, sidecar)
+        rid_i = ctx.batch_req_ids[bi] if g_i != 0 else None
+        is_bnd_i = (
+            bool(ctx.batch_is_prompt_boundary[bi])
+            if (ctx.batch_is_prompt_boundary is not None and bi < len(ctx.batch_is_prompt_boundary))
+            else False
+        )
+        if rid_i is None:
+            row_rids.extend([None] * seqlen)
+            row_bnds.extend([False] * seqlen)
+        elif is_pre:
+            if not is_bnd_i:
+                row_rids.extend([None] * seqlen)
+                row_bnds.extend([False] * seqlen)
+            else:
+                if seqlen > 1:
+                    row_rids.extend([None] * (seqlen - 1))
+                    row_bnds.extend([False] * (seqlen - 1))
+                row_rids.append(rid_i)
+                row_bnds.append(True)
+        else:
+            row_rids.extend([rid_i] * seqlen)
+            # Preserve per-row prompt boundary on seqlen == 1 (e.g., oMLX last_token inserted into BatchGenerator).
+            if seqlen == 1:
+                row_bnds.append(is_bnd_i)
+            else:
+                row_bnds.extend([False] * seqlen)
+
+    sidecar.configure_lowrank_batch(row_rids, row_bnds)
+    return True
+
+
+def _model_root_call(self, *args, **kwargs):
+    if _IN_MODEL_ROOT_CALL.get():
+        return super(type(self), self).__call__(*args, **kwargs)
+
+    tok_root = _IN_MODEL_ROOT_CALL.set(True)
+    resets: list[tuple[Callable[[Any], None], Any]] = []
+    brl_configured = False
+    sidecar: Optional[MLXBgaSidecar] = getattr(self, "_beryl_sidecar", None)
+    try:
+        if args:
+            inp = args[0]
+        else:
+            inp = kwargs.get("inputs")
+            if inp is None:
+                inp = kwargs.get("input_ids")
+        inputs_embeds = kwargs.get("inputs_embeds")
+        shape_src = inputs_embeds if inputs_embeds is not None else inp
         cache = kwargs.get("cache")
         if cache is None and len(args) >= 2 and isinstance(args[1], (list, tuple)):
             cache = args[1]
-        req_th, row_ths, base_th0 = _update_cache_and_resolve_in_think(sidecar, inp, cache)
-        if req_th is not None:
-            setattr(self, "_beryl_cache_base_in_think", base_th0)
-            tth = set_request_in_think(req_th)
-            tbth = set_batch_row_in_think(row_ths)
-            try:
-                return super(type(self), self).__call__(*args, **kwargs)
-            finally:
-                reset_batch_row_in_think(tbth)
-                reset_request_in_think(tth)
 
-    return super(type(self), self).__call__(*args, **kwargs)
+        ctx: Optional[ForwardStepContext] = None
+        resolver = get_forward_context_resolver()
+        if resolver is not None:
+            if getattr(resolver, "_beryl_accepts_embeds", False):
+                raw = resolver(inp, cache, inputs_embeds)
+            elif getattr(resolver, "_beryl_accepts_cache", False):
+                raw = resolver(shape_src, cache)
+            else:
+                raw = resolver(shape_src)
+            if isinstance(raw, ForwardStepContext):
+                ctx = raw
+            elif raw is not None:
+                ctx = ForwardStepContext(raw[0], raw[1], raw[2], raw[3])
+
+        if ctx is not None:
+            if ctx.fail_closed:
+                resets.append((reset_forward_fail_closed, set_forward_fail_closed(True)))
+            if ctx.request_gate is not None:
+                resets.append((reset_request_gate, set_request_gate(ctx.request_gate)))
+            if ctx.batch_row_gates is not None or ctx.request_gate is not None:
+                resets.append((reset_batch_row_gates, set_batch_row_gates(ctx.batch_row_gates)))
+            if ctx.request_in_think is not None:
+                resets.append((reset_request_in_think, set_request_in_think(ctx.request_in_think)))
+                resets.append((reset_batch_row_in_think, set_batch_row_in_think(ctx.batch_row_in_think)))
+
+        if (
+            (ctx is None or (not ctx.fail_closed and ctx.request_in_think is None))
+            and sidecar is not None
+            and sidecar.is_stage_sensitive
+            and isinstance(inp, mx.array)
+            and inp.dtype in _INT_DTYPES
+            and inp.ndim in (1, 2)
+        ):
+            req_th, row_ths, base_th0 = _update_cache_and_resolve_in_think(sidecar, inp, cache)
+            if req_th is not None:
+                setattr(self, "_beryl_cache_base_in_think", base_th0)
+                resets.append((reset_request_in_think, set_request_in_think(req_th)))
+                resets.append((reset_batch_row_in_think, set_batch_row_in_think(row_ths)))
+
+        if sidecar is not None and ctx is not None:
+            brl_configured = _configure_lowrank_for_ctx(sidecar, ctx, shape_src)
+
+        out = super(type(self), self).__call__(*args, **kwargs)
+
+        if (
+            sidecar is not None
+            and sidecar.bop is not None
+            and ctx is not None
+            and not ctx.fail_closed
+            and not is_bop_logits_processor_active()
+        ):
+            out = _apply_bop_to_model_output(out, sidecar, ctx)
+        return out
+    finally:
+        if brl_configured and sidecar is not None:
+            sidecar.clear_lowrank_batch()
+        for reset_fn, tok in reversed(resets):
+            reset_fn(tok)
+        _IN_MODEL_ROOT_CALL.reset(tok_root)
 
 
 def _layer0_call(self, *args, **kwargs):
@@ -365,6 +590,32 @@ def attach_mlx_model(
     _wrap_instance_class(model, "model_root", _model_root_call)
     hooked_mods.append(model)
 
+    # For VLMs (`mlx_vlm`), decode often calls `model.language_model(...)` directly; wrap it too.
+    lm = getattr(model, "language_model", None)
+    if lm is not None and lm is not model and find_decoder_layers(lm) is layers:
+        setattr(lm, "_beryl_sidecar", sidecar)
+        _wrap_instance_class(lm, "model_root", _model_root_call)
+        hooked_mods.append(lm)
+
+    # Intercept VLM `get_input_embeddings` to capture exact expanded vision+text embedding length.
+    orig_get_emb = getattr(model, "get_input_embeddings", None)
+    if callable(orig_get_emb) and not getattr(orig_get_emb, "_beryl_emb_wrapped", False):
+        def _wrapped_get_emb(*e_args, _orig=orig_get_emb, **e_kwargs):
+            res = _orig(*e_args, **e_kwargs)
+            box = _VLM_EMBED_TOTAL_BOX.get()
+            if box is not None:
+                emb = getattr(res, "inputs_embeds", None)
+                if emb is None and isinstance(res, mx.array):
+                    emb = res
+                shape = getattr(emb, "shape", None)
+                if isinstance(shape, (tuple, list)) and len(shape) >= 2 and int(shape[1]) > 0:
+                    box[0] = int(shape[1])
+            return res
+
+        _wrapped_get_emb._beryl_emb_wrapped = True
+        setattr(model, "_beryl_orig_get_input_embeddings", orig_get_emb)
+        setattr(model, "get_input_embeddings", _wrapped_get_emb)
+
     # Wrap layer 0 to reset cross-layer BGX3 consensus state at the start of every forward pass.
     l0 = layers[0]
     setattr(l0, "_beryl_l0_sidecar", sidecar)
@@ -406,11 +657,13 @@ def attach_mlx_model(
     _LAST_SIDECAR = sidecar
 
     logger.info(
-        "beryl-mlx: attached v%d sidecar (%dL x %dD, %d axes, %d/%d active sites) to %s",
+        "beryl-mlx: attached v%d sidecar (%dL x %dD, %d axes, bop=%d, brl=%d, %d/%d active sites) to %s",
         sidecar.version,
         sidecar.n_layers,
         sidecar.n_embd,
         sidecar.n_axes,
+        int(sidecar.has_bop),
+        int(sidecar.has_lowrank),
         n_sites_hooked,
         sidecar.n_sites,
         model_name or type(model).__name__,
@@ -438,6 +691,13 @@ def detach_mlx_model(model: Any) -> None:
                 if hasattr(mod, attr):
                     delattr(mod, attr)
         delattr(model, "_beryl_hooked_modules")
+    if hasattr(model, "_beryl_orig_get_input_embeddings"):
+        orig_emb = getattr(model, "_beryl_orig_get_input_embeddings")
+        delattr(model, "_beryl_orig_get_input_embeddings")
+        if "get_input_embeddings" in getattr(model, "__dict__", {}):
+            delattr(model, "get_input_embeddings")
+        elif callable(orig_emb):
+            setattr(model, "get_input_embeddings", orig_emb)
     if hasattr(model, "_beryl_sidecar"):
         delattr(model, "_beryl_sidecar")
     _ATTACHED_SIDECARS.pop(id(model), None)
@@ -687,7 +947,7 @@ def wrap_mlx_lm_response_generator(rg_cls: Any) -> bool:
         def _beryl_is_batchable(self, *b_args, **b_kwargs):
             if env_bool("BERYL_PER_REQUEST", False):
                 return False
-            if any(sc.per_request or sc.has_bop for sc in _ATTACHED_SIDECARS.values()):
+            if any(sc.per_request or sc.has_bop or sc.has_lowrank for sc in _ATTACHED_SIDECARS.values()):
                 return False
             return orig_is_batchable(self, *b_args, **b_kwargs)
 
@@ -698,8 +958,44 @@ def wrap_mlx_lm_response_generator(rg_cls: Any) -> bool:
     return True
 
 
+def _fn_accepts_kwarg(fn: Callable, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def _fn_default_int_param(fn: Callable, name: str) -> Optional[int]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    param = sig.parameters.get(name)
+    if param is not None and isinstance(param.default, int) and not isinstance(param.default, bool):
+        return int(param.default)
+    return None
+
+
+def _extract_generate_step_prompt_and_model(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[Any, Any]:
+    if len(args) >= 2:
+        return args[0], args[1]
+    if len(args) == 1:
+        return args[0], kwargs.get("model")
+    prompt = kwargs.get("prompt")
+    if prompt is None:
+        prompt = kwargs.get("input_ids")
+    return prompt, kwargs.get("model")
+
+
 def patch_mlx_lm_generate(mod: Any) -> list[str]:
-    """Wrap `mlx_lm.generate.generate_step` (and guard `BatchGenerator` on `BOP1`) for `<think>` & `BOP1`."""
+    """Wrap `mlx_lm.generate` / `mlx_vlm.generate` `generate_step` for `<think>`, `BOP1`, and `BRL1`."""
+    mod_name = getattr(mod, "__name__", "mlx_lm.generate")
     patched: list[str] = []
     batch_gen_cls = getattr(mod, "BatchGenerator", None)
     if batch_gen_cls is not None and not getattr(batch_gen_cls, "_beryl_bg_wrapped", False):
@@ -716,50 +1012,196 @@ def patch_mlx_lm_generate(mod: Any) -> list[str]:
 
             batch_gen_cls.__init__ = _beryl_bg_init
             batch_gen_cls._beryl_bg_wrapped = True
-            patched.append(f"{getattr(mod, '__name__', 'mlx_lm.generate')}.BatchGenerator")
+            patched.append(f"{mod_name}.BatchGenerator")
 
     orig_gen_step = getattr(mod, "generate_step", None)
     if not callable(orig_gen_step) or getattr(orig_gen_step, "_beryl_wrapped", False):
         return patched
 
-    def _beryl_generate_step(prompt, model, *args, **kwargs):
-        sidecar: Optional[MLXBgaSidecar] = getattr(model, "_beryl_sidecar", None)
+    accepts_lp = _fn_accepts_kwarg(orig_gen_step, "logits_processors")
+    default_prefill_step = _fn_default_int_param(orig_gen_step, "prefill_step_size")
+
+    def _beryl_generate_step(*args, **kwargs):
+        prompt, model = _extract_generate_step_prompt_and_model(args, kwargs)
+        lm = getattr(model, "language_model", None) if model is not None else None
+        sidecar: Optional[MLXBgaSidecar] = (
+            getattr(model, "_beryl_sidecar", None)
+            if model is not None
+            else None
+        )
+        if sidecar is None and lm is not None:
+            sidecar = getattr(lm, "_beryl_sidecar", None)
         if sidecar is None or sidecar.effective_gate() == 0:
-            yield from orig_gen_step(prompt, model, *args, **kwargs)
+            yield from orig_gen_step(*args, **kwargs)
             return
 
-        setattr(model, "_beryl_cache_base_in_think", False)
+        if model is not None:
+            setattr(model, "_beryl_cache_base_in_think", False)
+        if lm is not None:
+            setattr(lm, "_beryl_cache_base_in_think", False)
+
         t_start, t_end = sidecar.think_token_ids
         req_id = f"mlx_{uuid.uuid4().hex[:12]}"
-        if sidecar.bop is not None and t_end is not None:
+        use_bop_lp = False
+        if sidecar.bop is not None and t_end is not None and accepts_lp:
             procs = list(kwargs.get("logits_processors") or ())
             procs.append(
                 sidecar.bop.make_logits_processor(
                     t_end,
                     req_id=req_id,
                     think_start_id=t_start,
-                    assume_in_think=lambda: bool(getattr(model, "_beryl_cache_base_in_think", False)),
+                    assume_in_think=lambda: bool(
+                        (model is not None and getattr(model, "_beryl_cache_base_in_think", False))
+                        or (lm is not None and getattr(lm, "_beryl_cache_base_in_think", False))
+                    ),
                 )
             )
             kwargs = dict(kwargs)
             kwargs["logits_processors"] = procs
+            use_bop_lp = True
 
-        prompt_list = prompt.tolist() if hasattr(prompt, "tolist") else list(prompt)
-        if prompt_list and isinstance(prompt_list[0], list):
-            prompt_list = prompt_list[0]
+        prompt_list: list[int] = []
+        if prompt is not None:
+            raw_p = prompt.tolist() if hasattr(prompt, "tolist") else list(prompt)
+            if raw_p and isinstance(raw_p[0], list):
+                raw_p = raw_p[0]
+            prompt_list = [int(v) for v in raw_p]
+        prompt_len = len(prompt_list)
         cur_in_think = infer_mlx_in_think(prompt_list, t_start, t_end, assume_in_think=False)
 
-        gen_iter = orig_gen_step(prompt, model, *args, **kwargs)
+        raw_step = kwargs.get("prefill_step_size", default_prefill_step)
+        prefill_step_size: Optional[int] = (
+            int(raw_step) if (isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step > 0) else None
+        )
+        init_embeds = kwargs.get("inputs_embeds")
+        vlm_embed_box: list[Optional[int]] = [None]
+        if init_embeds is not None:
+            e_shape = getattr(init_embeds, "shape", None)
+            if isinstance(e_shape, (tuple, list)) and len(e_shape) >= 2 and int(e_shape[1]) > 0:
+                vlm_embed_box[0] = int(e_shape[1])
+
+        need_step_resolver = sidecar.has_lowrank or (
+            sidecar.bop is not None and t_end is not None and not use_bop_lp
+        )
+        prefill_consumed = [0]
+        emb_consumed = [0]
+        init_cache_off: list[Optional[int]] = [None]
+        first_fwd = [True]
+        prefill_done = [False]
+        yielded_any = [False]
+
+        def _gen_step_resolver(
+            inp: Any,
+            cache: Any = None,
+            inputs_embeds: Any = None,
+        ) -> ForwardStepContext:
+            is_embed_call = inputs_embeds is not None
+            shape_src = inputs_embeds if is_embed_call else inp
+            shape = getattr(shape_src, "shape", None)
+            seqlen = 1
+            if isinstance(shape, (tuple, list)):
+                if len(shape) >= 2:
+                    seqlen = int(shape[1])
+                elif len(shape) == 1:
+                    seqlen = int(shape[0])
+
+            cache_off: Optional[int] = None
+            if cache is not None:
+                c0 = cache[0] if (isinstance(cache, (list, tuple)) and len(cache) > 0) else cache
+                if c0 is not None and hasattr(c0, "offset"):
+                    cache_off = _extract_row_offsets(c0, 1)[0]
+            if first_fwd[0]:
+                init_cache_off[0] = cache_off
+                first_fwd[0] = False
+
+            if yielded_any[0] or prefill_done[0]:
+                return ForwardStepContext(
+                    request_gate=None,
+                    batch_row_gates=None,
+                    request_in_think=None,
+                    batch_row_in_think=None,
+                    batch_req_ids=(req_id,),
+                    batch_is_prompt_boundary=(False,),
+                    batch_sample_valid=(True,),
+                    is_prefill=False,
+                )
+
+            total_emb = vlm_embed_box[0]
+            vision_expanded = is_embed_call or (prompt_len > 0 and seqlen > prompt_len)
+            if total_emb is not None and total_emb > 0:
+                # Exact expanded embedding length is known (via `get_input_embeddings` or explicit `inputs_embeds`).
+                cache_delta = (
+                    max(0, cache_off - init_cache_off[0])
+                    if (cache_off is not None and init_cache_off[0] is not None)
+                    else 0
+                )
+                consumed_before = max(cache_delta, emb_consumed[0])
+                is_bnd = (consumed_before + seqlen) >= total_emb
+                emb_consumed[0] = consumed_before + max(1, seqlen)
+                if is_bnd:
+                    prefill_done[0] = True
+            elif vision_expanded:
+                # Vision-expanded chunk without known total length: never compare against raw text `prompt_len`!
+                cache_delta = (
+                    max(0, cache_off - init_cache_off[0])
+                    if (cache_off is not None and init_cache_off[0] is not None)
+                    else 0
+                )
+                emb_consumed[0] = max(cache_delta, emb_consumed[0]) + max(1, seqlen)
+                if prefill_step_size is not None:
+                    # Intermediate chunks have `seqlen >= prefill_step_size`; only tail chunk `< prefill_step_size` is final.
+                    is_bnd = seqlen < prefill_step_size
+                    if is_bnd:
+                        prefill_done[0] = True
+                else:
+                    # Cannot confirm non-intermediate chunk -> fail closed on boundary to prevent premature latch.
+                    is_bnd = False
+            else:
+                if prompt_len <= 0 or prefill_consumed[0] + seqlen >= prompt_len:
+                    prefill_done[0] = True
+                    is_bnd = True
+                else:
+                    is_bnd = False
+                prefill_consumed[0] += max(1, seqlen)
+
+            return ForwardStepContext(
+                request_gate=None,
+                batch_row_gates=None,
+                request_in_think=None,
+                batch_row_in_think=None,
+                batch_req_ids=(req_id,),
+                batch_is_prompt_boundary=(is_bnd,),
+                batch_sample_valid=(is_bnd,),
+                is_prefill=True,
+            )
+
+        _gen_step_resolver._beryl_accepts_cache = True  # type: ignore[attr-defined]
+        _gen_step_resolver._beryl_accepts_embeds = True  # type: ignore[attr-defined]
+
+        gen_iter = orig_gen_step(*args, **kwargs)
         try:
             while True:
                 tok_th = set_request_in_think(cur_in_think)
+                tok_emb = _VLM_EMBED_TOTAL_BOX.set(vlm_embed_box)
+                tok_lp = set_bop_logits_processor_active(use_bop_lp) if use_bop_lp else None
+                tok_res = (
+                    set_forward_context_resolver(_gen_step_resolver)
+                    if (need_step_resolver and get_forward_context_resolver() is None)
+                    else None
+                )
                 try:
                     item = next(gen_iter)
                 except StopIteration:
                     break
                 finally:
+                    if tok_res is not None:
+                        reset_forward_context_resolver(tok_res)
+                    if tok_lp is not None:
+                        reset_bop_logits_processor_active(tok_lp)
+                    _VLM_EMBED_TOTAL_BOX.reset(tok_emb)
                     reset_request_in_think(tok_th)
 
+                yielded_any[0] = True
                 tok_val = item[0] if isinstance(item, tuple) else item
                 tid = int(tok_val.item()) if hasattr(tok_val, "item") else int(tok_val)
                 if t_end is not None and tid == t_end:
@@ -768,14 +1210,17 @@ def patch_mlx_lm_generate(mod: Any) -> list[str]:
                     cur_in_think = True
                 yield item
         finally:
-            if sidecar.bop is not None:
-                sidecar.bop.finish_request(req_id)
+            sidecar.clear_lowrank_batch()
+            sidecar.finish_request(req_id)
 
     _beryl_generate_step._beryl_wrapped = True
     _beryl_generate_step._beryl_orig = orig_gen_step
     mod.generate_step = _beryl_generate_step
-    patched.append(f"{getattr(mod, '__name__', 'mlx_lm.generate')}.generate_step")
+    patched.append(f"{mod_name}.generate_step")
     return patched
+
+
+patch_mlx_vlm_generate = patch_mlx_lm_generate
 
 
 def install_mlx_hooks() -> list[str]:
@@ -798,7 +1243,7 @@ def install_mlx_hooks() -> list[str]:
                 setattr(mod, attr, _wrap_loader_fn(fn))
                 installed.append(f"{mod_name}.{attr}")
 
-    for gen_mod_name in ("mlx_lm.generate",):
+    for gen_mod_name in ("mlx_lm.generate", "mlx_vlm.generate"):
         try:
             gen_mod = __import__(gen_mod_name, fromlist=["*"])
             installed.extend(patch_mlx_lm_generate(gen_mod))
