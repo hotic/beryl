@@ -128,17 +128,18 @@ beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sq
 
 ## 支持的引擎与能力矩阵
 
-所有后端共用同一个 `.bga` 容器格式与 [backends/README.md](backends/README.md) 中的 `0-ULP` 及缓存隔离契约；遇到当前后端尚未实现的内部区块（如原生后端上的低秩区块）时严格 fail-closed 报错，绝不静默忽略：
+所有后端共用同一个 `.bga` 容器格式与 [backends/README.md](backends/README.md) 中的 `0-ULP` 及缓存隔离契约，对损坏、几何不匹配或未支持能力均严格 fail-closed 报错：
 
 | 引擎 | 后端 | 接入方式 | 方向校准 (`BGA1-3/BGX3`) | 只读探针 (`BOP1`) | 低秩微调 (`BRL1`) |
 |---|---|---|:---:|:---:|:---:|
-| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | 支持 | 支持 | 支持（连续批处理） |
-| SGLang | [backends/triton](backends/triton/README.md) | `PYTHONPATH` 注入 `sitecustomize`，融合 Triton 内核 | 支持 | 支持 | 支持（连续批处理） |
-| HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | `attach_hf_layers()` / `LowRankRuntime` | 支持 | 支持 | 支持 |
-| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `PYTHONPATH` 注入 `sitecustomize`，`mx.fast.metal_kernel` | 支持 | 支持 | 预留（fail-closed） |
-| Basalt CUDA | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`，图安全热重载 | 支持 | 支持 | 预留（fail-closed） |
-| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`，自动识别 `ggml_cgraph` | 支持 | 预留（fail-closed） | 预留（fail-closed） |
-| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 独立 MSL 内核与 C++20 加载器 | 支持 | 预留（fail-closed） | 预留（fail-closed） |
+| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op`（支持热重载） | 支持 | 支持 | 支持（连续批处理） |
+| SGLang | [backends/triton](backends/triton/README.md) | Wheel `.pth` 自动激活 / `PYTHONPATH`，融合 Triton 内核（支持热重载） | 支持 | 支持 | 支持（连续批处理） |
+| TensorRT-LLM (PyTorch) | [backends/trtllm](backends/trtllm/README.md) | Wheel `.pth` 自动激活 + `torch.library.custom_op`（`PyTorchModelEngine`） | 支持 | 支持 | 支持（连续批处理） |
+| HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | 统一 `attach_hf_model()`（自动接管 `generate()` 生命周期） / `LowRankRuntime` | 支持 | 支持 | 支持 |
+| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | Wheel `.pth` 自动激活，融合 `mx.fast.metal_kernel`（RAM/SSD 缓存隔离） | 支持 | 支持 | 支持（连续批处理） |
+| Basalt / 独立 CUDA | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`（FP32 / BF16 / FP16，CUDA Graph 安全） | 支持 | 支持 | 支持（连续批处理） |
+| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / 静态 CMake（`ggml_cgraph` + CUDA 零拷贝） | 支持 | 支持 | 支持 |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 原生 MSL 3.1+ 内核 + `libberyl_metal_runtime` C++20 静态库 | 支持 | 支持 | 支持 |
 
 ## 实测结果
 

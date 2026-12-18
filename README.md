@@ -128,17 +128,18 @@ beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sq
 
 ## Engines & capability matrix
 
-Every backend consumes the same `.bga` container and follows [backends/README.md](backends/README.md). Backends that do not yet implement an embedded chunk (such as `BRL1` on native C++/Metal/MLX backends) **fail closed** with an explicit error rather than silently ignoring it:
+Every backend consumes the same `.bga` container and follows [backends/README.md](backends/README.md), failing closed on corrupt, mismatched, or unsupported capabilities:
 
 | Engine | Backend | How it attaches | Directional (`BGA1-3/BGX3`) | Read-only probe (`BOP1`) | Low-rank (`BRL1`) |
 |---|---|---|:---:|:---:|:---:|
-| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` | Yes | Yes | Yes (continuous batching) |
-| SGLang | [backends/triton](backends/triton/README.md) | `sitecustomize` on `PYTHONPATH`, fused Triton kernels | Yes | Yes | Yes (continuous batching) |
-| HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | `attach_hf_layers()` / `LowRankRuntime` | Yes | Yes | Yes |
-| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | `sitecustomize` on `PYTHONPATH`, `mx.fast.metal_kernel` | Yes | Yes | Planned (fail-closed) |
-| Basalt CUDA | [backends/cuda](backends/cuda/README.md) | linked `libberyl_cuda`, graph-safe hot reload | Yes | Yes | Planned (fail-closed) |
-| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`, `ggml_cgraph` discovery | Yes | Planned (fail-closed) | Planned (fail-closed) |
-| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Standalone MSL kernels and C++20 loader | Yes | Planned (fail-closed) | Planned (fail-closed) |
+| vLLM v1 | [backends/vllm](backends/vllm/README.md) | `vllm.general_plugins` + `torch.library.custom_op` (hot-reload safe) | Yes | Yes | Yes (continuous batching) |
+| SGLang | [backends/triton](backends/triton/README.md) | Wheel `.pth` autoload / `PYTHONPATH`, fused Triton kernels (hot-reload safe) | Yes | Yes | Yes (continuous batching) |
+| TensorRT-LLM (PyTorch) | [backends/trtllm](backends/trtllm/README.md) | Wheel `.pth` autoload + `torch.library.custom_op` (`PyTorchModelEngine`) | Yes | Yes | Yes (continuous batching) |
+| HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | Unified `attach_hf_model()` (`generate()` lifecycle) / `LowRankRuntime` | Yes | Yes | Yes |
+| mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | Wheel `.pth` autoload, fused `mx.fast.metal_kernel` (RAM/SSD cache salt) | Yes | Yes | Yes (continuous batching) |
+| Basalt / Standalone CUDA | [backends/cuda](backends/cuda/README.md) | Linked `libberyl_cuda` (FP32 / BF16 / FP16, CUDA Graph safe) | Yes | Yes | Yes (continuous batching) |
+| llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / static CMake (`ggml_cgraph` + CUDA zero-copy) | Yes | Yes | Yes |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Native MSL 3.1+ kernels + `libberyl_metal_runtime` C++20 library | Yes | Yes | Yes |
 
 ## Evaluation
 
