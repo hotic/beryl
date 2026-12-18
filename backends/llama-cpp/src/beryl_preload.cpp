@@ -45,7 +45,7 @@ int run_interposed(struct ggml_backend_sched* sched, struct ggml_cgraph* graph,
 
     g_in_interposed_compute = true;
     int status = 0;
-    if (rt.prepare_graph_eval(graph, g_eval_state)) {
+    if (rt.prepare_graph_eval(graph, g_eval_state, sched)) {
         HostCbEntry prev{};
         {
             std::lock_guard<std::mutex> lk(g_cb_mu);
@@ -58,14 +58,16 @@ int run_interposed(struct ggml_backend_sched* sched, struct ggml_cgraph* graph,
         real_set_cb(sched, &beryl::llama::RuntimeEngine::eval_callback, &g_eval_state);
         status = real_fn(sched, graph);
         real_set_cb(sched, prev.cb, prev.user_data);
+        rt.finish_graph_eval(g_eval_state);
 
         if (g_eval_state.trace) {
             std::fprintf(stderr,
-                         "[beryl-llama] graph eval: active_sites=%zu applied=%llu cuda=%llu rows_mod=%llu\n",
+                         "[beryl-llama] graph eval: active_sites=%zu applied=%llu cuda=%llu rows_mod=%llu bop_bias=%llu\n",
                          g_eval_state.active_tensors.size(),
                          static_cast<unsigned long long>(g_eval_state.sites_applied),
                          static_cast<unsigned long long>(g_eval_state.cuda_applied),
-                         static_cast<unsigned long long>(g_eval_state.rows_modified));
+                         static_cast<unsigned long long>(g_eval_state.rows_modified),
+                         static_cast<unsigned long long>(g_eval_state.bop_biases_applied));
         }
     } else {
         status = real_fn(sched, graph);

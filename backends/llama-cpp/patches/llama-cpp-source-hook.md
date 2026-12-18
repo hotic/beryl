@@ -24,7 +24,7 @@ At the graph execution call site inside `llama_context::graph_compute` (`ggml_ba
 thread_local beryl::llama::RuntimeEngine::ActiveEvalState beryl_state;
 auto & beryl_rt = beryl::llama::RuntimeEngine::instance();
 beryl_rt.init_from_env();
-const bool beryl_active = beryl_rt.prepare_graph_eval(gf, beryl_state);
+const bool beryl_active = beryl_rt.prepare_graph_eval(gf, beryl_state, sched.get());
 if (beryl_active) {
     beryl_state.chained_cb = cparams.cb_eval;
     beryl_state.chained_user_data = cparams.cb_eval_user_data;
@@ -33,6 +33,7 @@ if (beryl_active) {
 const auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
 if (beryl_active) {
     ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    beryl_rt.finish_graph_eval(beryl_state);
 }
 ```
 
