@@ -1,0 +1,1 @@
+import os; (os.environ.get("BERYL_BGA_PATH", "").strip() or os.environ.get("BERYL_BGA_MAP", "").strip() or os.environ.get("BERYL_PER_REQUEST", "").strip().lower() in ("1", "true", "yes", "on") or os.environ.get("BERYL_MODE", "").strip().lower() in ("per_request", "per-request", "request")) and __import__("beryl_trtllm").install_trtllm_hooks_from_pth()

@@ -1,0 +1,2 @@
+include beryl_trtllm_autoload.pth
+include sitecustomize.py
