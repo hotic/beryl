@@ -41,6 +41,7 @@ for _p in (
     _ROOT / "backends" / "triton",
     _ROOT / "backends" / "vllm",
     _ROOT / "backends" / "mlx",
+    _ROOT / "backends" / "trtllm",
 ):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -225,6 +226,7 @@ class TestArchitectureAxioms(unittest.TestCase):
             ("beryl_triton", _ROOT / "backends" / "triton" / "beryl_triton"),
             ("beryl_vllm", _ROOT / "backends" / "vllm" / "beryl_vllm"),
             ("beryl_mlx", _ROOT / "backends" / "mlx" / "beryl_mlx"),
+            ("beryl_trtllm", _ROOT / "backends" / "trtllm" / "beryl_trtllm"),
         ]
         mod_paths: dict[str, Path] = {}
         for pkg, base in roots:
@@ -307,19 +309,37 @@ class TestArchitectureAxioms(unittest.TestCase):
         triton_toml = _ROOT / "backends" / "triton" / "pyproject.toml"
         vllm_toml = _ROOT / "backends" / "vllm" / "pyproject.toml"
         mlx_toml = _ROOT / "backends" / "mlx" / "pyproject.toml"
+        trtllm_toml = _ROOT / "backends" / "trtllm" / "pyproject.toml"
         self.assertTrue(triton_toml.is_file(), "backends/triton/pyproject.toml must exist")
+        self.assertTrue(trtllm_toml.is_file(), "backends/trtllm/pyproject.toml must exist")
 
         t_cfg = tomllib.loads(triton_toml.read_text(encoding="utf-8"))
         v_cfg = tomllib.loads(vllm_toml.read_text(encoding="utf-8"))
         m_cfg = tomllib.loads(mlx_toml.read_text(encoding="utf-8"))
+        tr_cfg = tomllib.loads(trtllm_toml.read_text(encoding="utf-8"))
 
         t_deps = " ".join(t_cfg["project"]["dependencies"])
         v_deps = " ".join(v_cfg["project"]["dependencies"])
         m_deps = " ".join(m_cfg["project"]["dependencies"])
+        tr_deps = " ".join(tr_cfg["project"]["dependencies"])
         self.assertIn("beryl", t_deps)
         self.assertIn("beryl", v_deps)
         self.assertIn("beryl-triton", v_deps)
         self.assertIn("beryl", m_deps)
+        self.assertIn("beryl", tr_deps)
+        self.assertIn("beryl-triton", tr_deps)
+
+        for rel_pth in (
+            "backends/triton/beryl_triton_autoload.pth",
+            "backends/mlx/beryl_mlx_autoload.pth",
+            "backends/trtllm/beryl_trtllm_autoload.pth",
+        ):
+            pth_file = _ROOT / rel_pth
+            self.assertTrue(pth_file.is_file(), f"Missing autoload .pth file: {rel_pth}")
+            lines = [ln.strip() for ln in pth_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1, f"{rel_pth} must be a single executable line")
+            self.assertTrue(lines[0].startswith("import "), f"{rel_pth} must start with 'import '")
+            compile(lines[0], rel_pth, "exec")
 
     def test_bop_canonical_interleaved_cuda_wire_layout(self) -> None:
         bop = _make_sample_bop(n_layers=4, n_embd=16)

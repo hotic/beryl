@@ -35,6 +35,7 @@ jobs:
               "backends/triton/pyproject.toml",
               "backends/vllm/pyproject.toml",
               "backends/mlx/pyproject.toml",
+              "backends/trtllm/pyproject.toml",
           ):
               ver = tomllib.loads(Path(rel).read_text(encoding="utf-8"))["project"]["version"]
               assert ver == expected, f"{rel} version {ver!r} != tag {expected!r}"
@@ -49,8 +50,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]" build
           ruff check python calibration benchmarks backends tests
-          pytest -v tests/ backends/triton/tests/ backends/vllm/tests/ backends/mlx/tests/
-          python -m compileall -q python calibration benchmarks backends/triton backends/vllm backends/mlx
+          pytest -v tests/ \
+            backends/triton/tests/ \
+            backends/vllm/tests/ \
+            backends/mlx/tests/ \
+            backends/trtllm/tests/
+          python -m compileall -q python calibration benchmarks \
+            backends/triton backends/vllm backends/mlx backends/trtllm
           cmake -S backends/llama-cpp -B build/llama-cpp -DCMAKE_BUILD_TYPE=Release
           cmake --build build/llama-cpp -j
           ctest --test-dir build/llama-cpp --output-on-failure
@@ -63,9 +69,34 @@ jobs:
           rm -rf dist stage
           mkdir -p dist
 
-          for pkg in . backends/triton backends/vllm backends/mlx; do
+          for pkg in . backends/triton backends/vllm backends/mlx backends/trtllm; do
             python -m build --outdir dist "$pkg"
           done
+
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          pkg_dirs = {
+              "beryl": Path("."),
+              "beryl_triton": Path("backends/triton"),
+              "beryl_vllm": Path("backends/vllm"),
+              "beryl_mlx": Path("backends/mlx"),
+              "beryl_trtllm": Path("backends/trtllm"),
+          }
+          always_require_pth = {"beryl_triton", "beryl_mlx", "beryl_trtllm"}
+          for dist_prefix, src_dir in pkg_dirs.items():
+              whls = sorted(Path("dist").glob(f"{dist_prefix}-*.whl"))
+              assert len(whls) == 1, f"Expected 1 wheel for {dist_prefix}, got {whls}"
+              src_pths = sorted(p.name for p in src_dir.glob("*.pth"))
+              if dist_prefix in always_require_pth or src_pths:
+                  with zipfile.ZipFile(whls[0]) as zf:
+                      root_pths = [n for n in zf.namelist() if "/" not in n and n.endswith(".pth")]
+                      assert root_pths, f"{whls[0].name} missing root-level .pth file"
+                      for pth_name in src_pths:
+                          assert pth_name in root_pths, f"{whls[0].name} missing {pth_name} at wheel root"
+                      print(f"Verified {whls[0].name} root_pths={root_pths}")
+          PY
 
           BUNDLE="beryl-llama-preload-${VERSION}-linux-x86_64"
           mkdir -p "stage/${BUNDLE}"
@@ -84,6 +115,124 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-python-linux
+          path: dist/*
+          if-no-files-found: error
+
+  build-linux-cuda-preload:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install CMake >= 3.26, binutils, and C++20 toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils build-essential g++ python3-pip
+          rm -rf /var/lib/apt/lists/*
+          pip3 install --no-cache-dir "cmake>=3.26,<4"
+          cmake --version
+          nvcc --version
+          g++ --version
+
+      - name: Build CUDA 12.4 zero-copy llama.cpp/Ollama preload library
+        run: |
+          cmake -S backends/llama-cpp -B build/llama-cpp-cuda \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Static \
+            -DBERYL_LLAMA_ENABLE_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
+          cmake --build build/llama-cpp-cuda -j --target beryl_llama_preload test_beryl_ggml
+          ctest --test-dir build/llama-cpp-cuda -R test_beryl_ggml --output-on-failure
+
+      - name: Audit ELF dependencies and package Linux x86_64 CUDA zero-copy preload bundle
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          rm -rf dist stage
+          mkdir -p dist
+
+          BUNDLE="beryl-llama-preload-cuda-${VERSION}-linux-x86_64"
+          mkdir -p "stage/${BUNDLE}"
+          SO="stage/${BUNDLE}/libberyl_llama_preload.so"
+          cp build/llama-cpp-cuda/libberyl_llama_preload.so "${SO}"
+          strip --strip-unneeded "${SO}"
+          cp backends/llama-cpp/scripts/ollama-beryl.sh "stage/${BUNDLE}/"
+          chmod +x "stage/${BUNDLE}/ollama-beryl.sh"
+          cp backends/llama-cpp/README.md "stage/${BUNDLE}/"
+          cp LICENSE "stage/${BUNDLE}/"
+
+          SO_PATH="${SO}" BUNDLE_DIR="stage/${BUNDLE}" python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          so_path = os.environ["SO_PATH"]
+          bundle_dir = Path(os.environ["BUNDLE_DIR"])
+
+          dyn = subprocess.check_output(["readelf", "-d", so_path], text=True)
+          ldd_out = subprocess.check_output(["ldd", so_path], text=True)
+          ver_out = subprocess.check_output(["readelf", "--version-info", so_path], text=True)
+
+          print("=== readelf -d ===\n" + dyn)
+          print("=== ldd ===\n" + ldd_out)
+
+          assert "not found" not in ldd_out, f"Unresolved dynamic library dependency:\n{ldd_out}"
+
+          needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+          runpaths = re.findall(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path:\s+\[([^\]]+)\]", dyn)
+          allowed_needed = {
+              "libc.so.6",
+              "libstdc++.so.6",
+              "libgcc_s.so.1",
+              "libm.so.6",
+              "libdl.so.2",
+              "libpthread.so.0",
+              "librt.so.1",
+              "libcudart.so.12",
+              "ld-linux-x86-64.so.2",
+          }
+          unexpected = [lib for lib in needed if lib not in allowed_needed]
+          assert not unexpected, f"Unexpected DT_NEEDED libraries: {unexpected} (all={needed})"
+
+          glibc_vers = sorted(
+              {
+                  tuple(int(p) for p in m.split("."))
+                  for m in re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", ver_out)
+              }
+          )
+          max_glibc = ".".join(str(x) for x in glibc_vers[-1]) if glibc_vers else "unknown"
+          cudart_mode = (
+              "dynamic (libcudart.so.12 required on host)"
+              if "libcudart.so.12" in needed
+              else "static (libcudart embedded; only NVIDIA driver libcuda.so.1 required)"
+          )
+
+          report = (
+              f"Artifact: {Path(so_path).name}\n"
+              f"Build Container: nvidia/cuda:12.4.1-devel-ubuntu22.04\n"
+              f"CUDA Architectures: sm_75, sm_80, sm_86, sm_89, sm_90 (+ compute_90 PTX)\n"
+              f"CUDA Runtime Linkage: {cudart_mode}\n"
+              f"Max GLIBC Symbol Version: {max_glibc}\n"
+              f"DT_NEEDED: {', '.join(needed)}\n"
+              f"DT_RUNPATH/RPATH: {', '.join(runpaths) if runpaths else 'none'}\n\n"
+              f"--- ldd ---\n{ldd_out}"
+          )
+          (bundle_dir / "RUNTIME-DEPS.txt").write_text(report, encoding="utf-8")
+          print(report)
+          PY
+
+          tar -C stage -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+          ls -la dist
+
+      - name: Upload Linux CUDA zero-copy preload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-cuda-preload
           path: dist/*
           if-no-files-found: error
 
@@ -132,7 +281,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [build-python-and-linux, build-macos-native]
+    needs: [build-python-and-linux, build-linux-cuda-preload, build-macos-native]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -194,15 +343,17 @@ jobs:
           matrix_block = textwrap.dedent(f"""\
               ## Release Artifacts & Engine Matrix
 
-              | Artifact | Target Inference Engines | Included Capabilities |
+              | Artifact | Target Inference Engines | Included Capabilities & Runtime Requirements |
               |---|---|---|
               | `beryl-{ver}-py3-none-any.whl` | Core Python library & `beryl` CLI (`calibrate`, `calibrate-probe`, `pack`, `unpack`, `inspect`, `verify`) | `.bga` codec, FP32 reference ops, calibration pipelines |
-              | `beryl_triton-{ver}-py3-none-any.whl` | **SGLang** (zero-fork `sitecustomize` hook) & **HuggingFace Transformers / PyTorch** | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching) |
+              | `beryl_triton-{ver}-py3-none-any.whl` | **SGLang** (zero-fork `.pth` autoload hook) & **HuggingFace Transformers / PyTorch** | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching) |
               | `beryl_vllm-{ver}-py3-none-any.whl` | **vLLM v1** (`vllm.general_plugins`, depends on `beryl` + `beryl_triton`) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching) |
-              | `beryl_mlx-{ver}-py3-none-any.whl` | **mlx-lm**, **mlx-vlm**, and **oMLX** (Apple Silicon) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`) |
-              | `beryl-llama-preload-{ver}-linux-x86_64.tar.gz` | **llama.cpp** (`llama-server` / `llama-cli` / `llama-cpp-python`) & **Ollama** (Linux `x86_64`) | Prebuilt `libberyl_llama_preload.so` (`LD_PRELOAD`) + `ollama-beryl.sh` (`BGA1-3/BGX3`, CPU / universal 0-ULP fallback) |
+              | `beryl_trtllm-{ver}-py3-none-any.whl` | **TensorRT-LLM (PyTorch Backend)** (zero-fork `.pth` autoload hook, depends on `beryl` + `beryl_triton`) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1` continuous batching), KV `cache_salt` & ASGI gate |
+              | `beryl_mlx-{ver}-py3-none-any.whl` | **mlx-lm**, **mlx-vlm**, and **oMLX** (Apple Silicon, zero-fork `.pth` autoload hook) | Directional (`BGA1-3/BGX3`), Read-only probe (`BOP1`), Low-rank (`BRL1`) |
+              | `beryl-llama-preload-{ver}-linux-x86_64.tar.gz` | **llama.cpp** (`llama-server` / `llama-cli` / `llama-cpp-python`) & **Ollama** (Linux `x86_64`, **CPU / universal**) | Prebuilt `libberyl_llama_preload.so` (`LD_PRELOAD`) + `ollama-beryl.sh` (`BGA1-3/BGX3`, zero CUDA runtime dependency, universal 0-ULP fallback) |
+              | `beryl-llama-preload-cuda-{ver}-linux-x86_64.tar.gz` | **llama.cpp** & **Ollama** (Linux `x86_64`, **NVIDIA CUDA 12.4 zero-copy GPU**) | Prebuilt `libberyl_llama_preload.so` linked with `libberyl_cuda` (`sm_75/80/86/89/90` + compute_90 PTX, Ubuntu 22.04 / glibc >= 2.35; see bundled `RUNTIME-DEPS.txt` for `libcudart.so.12` & `DT_NEEDED` audit) |
               | `beryl-llama-preload-{ver}-macos-arm64.tar.gz` | **llama.cpp** (Homebrew / self-built) & **Ollama** (macOS Apple Silicon) | Prebuilt `libberyl_llama_preload.dylib` (`DYLD_INSERT_LIBRARIES`) + `ollama-beryl.sh` (`BGA1-3/BGX3`) |
-              | Source archive (`backends/cuda`, `backends/metal`, `backends/llama-cpp`) | **Basalt / standalone CUDA** (`libberyl_cuda`), **Apple Metal (MSL 3.1+)**, and CUDA zero-copy `llama.cpp` | Build from source (`-DBERYL_LLAMA_ENABLE_CUDA=ON` for zero-copy `ggml-cuda` execution) |
+              | Source archive (`backends/cuda`, `backends/metal`, `backends/llama-cpp`) | **Basalt / standalone CUDA** (`libberyl_cuda`), **Apple Metal (MSL 3.1+)**, and custom native builds | Build from source (`-DBERYL_LLAMA_ENABLE_CUDA=ON` for custom CUDA toolkits / architectures) |
 
               ### Quick Install Examples
 
@@ -213,13 +364,22 @@ jobs:
               # vLLM v1
               pip install beryl-{ver}-py3-none-any.whl beryl_triton-{ver}-py3-none-any.whl beryl_vllm-{ver}-py3-none-any.whl
 
+              # TensorRT-LLM (PyTorch Backend)
+              pip install beryl-{ver}-py3-none-any.whl beryl_triton-{ver}-py3-none-any.whl beryl_trtllm-{ver}-py3-none-any.whl
+
               # Apple Silicon MLX (mlx-lm / mlx-vlm / oMLX)
               pip install beryl-{ver}-py3-none-any.whl beryl_mlx-{ver}-py3-none-any.whl
 
-              # llama.cpp / Ollama (Linux x86_64)
+              # llama.cpp / Ollama (Linux x86_64 — CPU / universal package)
               tar -xzf beryl-llama-preload-{ver}-linux-x86_64.tar.gz
               ./beryl-llama-preload-{ver}-linux-x86_64/ollama-beryl.sh serve \\
                 --lib ./beryl-llama-preload-{ver}-linux-x86_64/libberyl_llama_preload.so \\
+                --bga /path/to/model.bga
+
+              # llama.cpp / Ollama (Linux x86_64 — NVIDIA CUDA 12.4 zero-copy GPU package)
+              tar -xzf beryl-llama-preload-cuda-{ver}-linux-x86_64.tar.gz
+              ./beryl-llama-preload-cuda-{ver}-linux-x86_64/ollama-beryl.sh serve \\
+                --lib ./beryl-llama-preload-cuda-{ver}-linux-x86_64/libberyl_llama_preload.so \\
                 --bga /path/to/model.bga
               ```
 

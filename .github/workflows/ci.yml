@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
 
 jobs:
   python-and-cpp-linux:
@@ -18,17 +21,259 @@ jobs:
       - name: Install Beryl core and dev tools
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" build
 
       - name: Lint Python codebase with Ruff
         run: ruff check python calibration benchmarks backends tests
 
       - name: Run core, calibration, and backend test suites
-        run: pytest -v tests/ backends/triton/tests/ backends/vllm/tests/ backends/mlx/tests/
+        run: |
+          pytest -v tests/ \
+            backends/triton/tests/ \
+            backends/vllm/tests/ \
+            backends/mlx/tests/ \
+            backends/trtllm/tests/
 
       - name: Compile-check all Python backends and tools
         run: |
-          python -m compileall -q python calibration benchmarks backends/triton backends/vllm backends/mlx
+          python -m compileall -q python calibration benchmarks \
+            backends/triton backends/vllm backends/mlx backends/trtllm
+
+      - name: Verify wheels and .pth autoload packaging
+        id: verify-wheels-and-pth
+        run: |
+          rm -rf dist-ci
+          mkdir -p dist-ci
+          for pkg in . backends/triton backends/vllm backends/mlx backends/trtllm; do
+            python -m build --wheel --outdir dist-ci "$pkg"
+          done
+          python - <<'PY'
+          import email
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          import venv
+          import zipfile
+          from pathlib import Path
+
+          import numpy as np
+
+          from beryl.format import AxisMode, BGASidecar, StageMask, save_bga
+
+          expected_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          pkg_dirs = {
+              "beryl": Path("."),
+              "beryl_triton": Path("backends/triton"),
+              "beryl_vllm": Path("backends/vllm"),
+              "beryl_mlx": Path("backends/mlx"),
+              "beryl_trtllm": Path("backends/trtllm"),
+          }
+          always_require_pth = {"beryl_triton", "beryl_mlx", "beryl_trtllm"}
+
+          whls = sorted(Path("dist-ci").glob("*.whl"))
+          by_dist: dict[str, Path] = {}
+          for whl in whls:
+              dist_prefix = whl.name.split("-")[0]
+              by_dist[dist_prefix] = whl
+
+          missing = sorted(set(pkg_dirs) - set(by_dist))
+          assert not missing, f"Missing built wheels: {missing}"
+
+          for dist_name, src_dir in pkg_dirs.items():
+              toml_ver = tomllib.loads((src_dir / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+              assert toml_ver == expected_ver, f"{src_dir}/pyproject.toml version {toml_ver!r} != {expected_ver!r}"
+
+              whl = by_dist[dist_name]
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+                  assert len(meta_names) == 1, f"{whl.name}: expected 1 METADATA, got {meta_names}"
+                  meta = email.message_from_bytes(zf.read(meta_names[0]))
+                  whl_ver = meta["Version"]
+                  assert whl_ver == expected_ver, f"{whl.name}: METADATA Version {whl_ver!r} != {expected_ver!r}"
+
+                  root_pths = [n for n in names if "/" not in n and n.endswith(".pth")]
+                  src_pths = sorted(p.name for p in src_dir.glob("*.pth"))
+                  if dist_name in always_require_pth or src_pths:
+                      assert root_pths, f"{whl.name}: missing root-level .pth autoload file"
+                      for pth_name in src_pths:
+                          assert pth_name in root_pths, f"{whl.name}: source {pth_name} not packaged at wheel root"
+                      for pth_name in root_pths:
+                          lines = [
+                              ln.strip()
+                              for ln in zf.read(pth_name).decode("utf-8").splitlines()
+                              if ln.strip()
+                          ]
+                          assert len(lines) == 1 and lines[0].startswith("import "), (
+                              f"{whl.name}:{pth_name} must be a single-line 'import ...' statement"
+                          )
+                          compile(lines[0], pth_name, "exec")
+
+                  if dist_name == "beryl_vllm":
+                      ep_names = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+                      assert ep_names, f"{whl.name}: missing entry_points.txt"
+                      ep_txt = zf.read(ep_names[0]).decode("utf-8")
+                      assert "vllm.general_plugins" in ep_txt, f"{whl.name}: missing vllm.general_plugins entry point"
+
+              print(f"Verified {whl.name} (version={whl_ver}, root_pths={root_pths})")
+
+          # End-to-end clean-venv .pth activation and fail-closed smoke tests.
+          def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+              env = {k: v for k, v in os.environ.items() if not k.startswith("BERYL_")}
+              env.pop("PYTHONPATH", None)
+              if extra:
+                  env.update(extra)
+              return env
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              bga_file = root / "smoke.bga"
+              p4 = np.zeros((4, 1, 4), dtype=np.float32)
+              dv = np.zeros((4, 1, 16), dtype=np.float32)
+              dt = np.zeros((4, 1, 16), dtype=np.float32)
+              p4[0, 0] = [1.0, 0.0, 0.0, 0.5]
+              dv[0, 0, 0] = 1.0
+              dt[0, 0, 0] = 1.0
+              save_bga(
+                  bga_file,
+                  BGASidecar(
+                      version=3,
+                      n_layers=2,
+                      n_embd=16,
+                      params4=p4,
+                      dir_v=dv,
+                      det_v=dt,
+                      axis_modes=[AxisMode.LINEAR],
+                      axis_stage_masks=[StageMask.ALL],
+                  ),
+              )
+
+              # 1. Clean venv with beryl + beryl_triton + beryl_trtllm + beryl_mlx (zero-overhead check).
+              v_all = root / "venv-all"
+              venv.create(v_all, with_pip=True)
+              py_all = str(v_all / "bin" / "python")
+              subprocess.check_call(
+                  [
+                      py_all,
+                      "-m",
+                      "pip",
+                      "install",
+                      "-q",
+                      "--no-deps",
+                      str(by_dist["beryl"]),
+                      str(by_dist["beryl_triton"]),
+                      str(by_dist["beryl_trtllm"]),
+                      str(by_dist["beryl_mlx"]),
+                  ]
+              )
+              subprocess.check_call(
+                  [
+                      py_all,
+                      "-c",
+                      (
+                          "import sys; "
+                          "assert 'beryl_triton' not in sys.modules; "
+                          "assert 'beryl_trtllm' not in sys.modules; "
+                          "assert 'beryl_mlx' not in sys.modules; "
+                          "assert not any('Beryl' in type(f).__name__ for f in sys.meta_path)"
+                      ),
+                  ],
+                  env=_clean_env(),
+              )
+
+              # 2. beryl_trtllm .pth live activation and BERYL_PER_REQUEST=1 fail-closed block.
+              subprocess.check_call([py_all, "-m", "pip", "install", "-q", "numpy"])
+              subprocess.check_call(
+                  [
+                      py_all,
+                      "-c",
+                      (
+                          "import sys, beryl_trtllm; "
+                          "diag = beryl_trtllm.get_trtllm_hook_diagnostics(); "
+                          "assert diag['installed'] is True, diag; "
+                          "assert any(type(f).__name__ == '_BerylTRTLLMFinder' for f in sys.meta_path)"
+                      ),
+                  ],
+                  env=_clean_env({"BERYL_BGA_PATH": str(bga_file)}),
+              )
+              subprocess.check_call(
+                  [
+                      py_all,
+                      "-c",
+                      (
+                          "import importlib, beryl_trtllm\n"
+                          "diag = beryl_trtllm.get_trtllm_hook_diagnostics()\n"
+                          "assert diag['startup_error'], diag\n"
+                          "try:\n"
+                          "    importlib.import_module('tensorrt_llm')\n"
+                          "except RuntimeError as exc:\n"
+                          "    assert 'Fail-closed startup block' in str(exc), exc\n"
+                          "else:\n"
+                          "    raise AssertionError('Expected fail-closed RuntimeError on import tensorrt_llm')\n"
+                      ),
+                  ],
+                  env=_clean_env({"BERYL_PER_REQUEST": "1"}),
+              )
+
+              # 3. beryl_mlx .pth activation smoke in isolated venv with minimal mlx.core stub.
+              v_mlx = root / "venv-mlx"
+              venv.create(v_mlx, with_pip=True)
+              py_mlx = str(v_mlx / "bin" / "python")
+              subprocess.check_call(
+                  [
+                      py_mlx,
+                      "-m",
+                      "pip",
+                      "install",
+                      "-q",
+                      "numpy",
+                  ]
+              )
+              subprocess.check_call(
+                  [
+                      py_mlx,
+                      "-m",
+                      "pip",
+                      "install",
+                      "-q",
+                      "--no-deps",
+                      str(by_dist["beryl"]),
+                      str(by_dist["beryl_mlx"]),
+                  ]
+              )
+              site_dir = Path(
+                  subprocess.check_output(
+                      [py_mlx, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                      text=True,
+                  ).strip()
+              )
+              (site_dir / "mlx").mkdir(exist_ok=True)
+              (site_dir / "mlx" / "__init__.py").write_text("", encoding="utf-8")
+              (site_dir / "mlx" / "core.py").write_text(
+                  "class array:\n"
+                  "    def __init__(self, *args, **kwargs):\n"
+                  "        pass\n"
+                  "def __getattr__(name):\n"
+                  "    return name\n",
+                  encoding="utf-8",
+              )
+              subprocess.check_call(
+                  [
+                      py_mlx,
+                      "-c",
+                      (
+                          "import sys; "
+                          "assert 'beryl_mlx' in sys.modules; "
+                          "assert any(type(f).__name__ == '_BerylImportHook' for f in sys.meta_path)"
+                      ),
+                  ],
+                  env=_clean_env({"BERYL_BGA_PATH": str(bga_file)}),
+              )
+              print("Clean-venv .pth zero-overhead, autoload activation, and fail-closed checks passed.")
+          PY
+          rm -rf dist-ci
 
       - name: Build and test llama.cpp / ggml C++20 backend (and shared bga_wire.hpp)
         run: |
@@ -50,7 +295,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
           ruff check python calibration benchmarks backends tests
-          pytest -v tests/ backends/triton/tests/ backends/vllm/tests/ backends/mlx/tests/
+          pytest -v tests/ \
+            backends/triton/tests/ \
+            backends/vllm/tests/ \
+            backends/mlx/tests/ \
+            backends/trtllm/tests/
 
       - name: Build and test llama.cpp / ggml C++20 backend on macOS
         run: |
@@ -63,3 +312,150 @@ jobs:
           cmake -S backends/metal -B build/metal -DCMAKE_BUILD_TYPE=Release
           cmake --build build/metal -j
           ctest --test-dir build/metal --output-on-failure
+
+  upstream-contract-smoke:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and serving backend packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev]" -e backends/triton -e backends/vllm -e backends/trtllm
+
+      - name: Verify live .bga activation, .pth autoload, and contract diagnostics
+        run: |
+          rm -rf dist-smoke
+          mkdir -p dist-smoke
+          for pkg in . backends/triton backends/vllm backends/trtllm; do
+            python -m build --wheel --outdir dist-smoke "$pkg"
+          done
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          import numpy as np
+
+          import beryl_triton.sglang_hook as sg_hook
+          import beryl_trtllm
+          import beryl_vllm
+          from beryl.format import AxisMode, BGASidecar, StageMask, save_bga
+
+          # 1. Unconfigured calls must remain zero-overhead no-ops.
+          assert sg_hook.install_sglang_hooks() is False
+          assert beryl_trtllm.install_trtllm_hooks() is False
+          beryl_vllm.register()
+
+          # 2. Live .bga activation across SGLang, vLLM, and TensorRT-LLM (including real wheel .pth).
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              bga_file = root / "contract_smoke.bga"
+              p4 = np.zeros((4, 1, 4), dtype=np.float32)
+              dv = np.zeros((4, 1, 16), dtype=np.float32)
+              dt = np.zeros((4, 1, 16), dtype=np.float32)
+              p4[0, 0] = [1.0, 0.0, 0.0, 0.5]
+              dv[0, 0, 0] = 1.0
+              dt[0, 0, 0] = 1.0
+              save_bga(
+                  bga_file,
+                  BGASidecar(
+                      version=3,
+                      n_layers=2,
+                      n_embd=16,
+                      params4=p4,
+                      dir_v=dv,
+                      det_v=dt,
+                      axis_modes=[AxisMode.LINEAR],
+                      axis_stage_masks=[StageMask.ALL],
+                  ),
+              )
+
+              os.environ["BERYL_BGA_PATH"] = str(bga_file)
+              assert sg_hook.install_sglang_hooks() is True
+              assert beryl_trtllm.install_trtllm_hooks() is True
+              beryl_vllm.register()
+
+              sg_diag = sg_hook.get_sglang_hook_diagnostics()
+              assert sg_diag["installed"] is True, sg_diag
+              assert sg_diag["drift_warnings"] == [], sg_diag
+              assert sg_diag["registered_targets"], sg_diag
+
+              trt_diag = beryl_trtllm.get_trtllm_hook_diagnostics()
+              assert trt_diag["installed"] is True, trt_diag
+              assert trt_diag["drift_warnings"] == [], trt_diag
+              assert trt_diag["registered_targets"], trt_diag
+
+              # 3. Real installed-wheel .pth activation for beryl_triton + beryl_trtllm with PyTorch.
+              # Install built wheels directly into this job's Python site-packages (alongside CPU torch & numpy)
+              # so .pth files execute with their real dependencies already on sys.path.
+              whls = sorted(Path("dist-smoke").glob("*.whl"))
+              subprocess.check_call(
+                  [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", *[str(w) for w in whls]]
+              )
+              base_env = {k: v for k, v in os.environ.items() if not k.startswith("BERYL_")}
+              base_env.pop("PYTHONPATH", None)
+              subprocess.check_call(
+                  [
+                      sys.executable,
+                      "-c",
+                      (
+                          "import sys; "
+                          "assert 'beryl_triton' not in sys.modules; "
+                          "assert 'beryl_trtllm' not in sys.modules; "
+                          "assert not any('Beryl' in type(f).__name__ for f in sys.meta_path)"
+                      ),
+                  ],
+                  env=base_env,
+              )
+              active_env = dict(base_env, BERYL_BGA_PATH=str(bga_file))
+              subprocess.check_call(
+                  [
+                      sys.executable,
+                      "-c",
+                      (
+                          "import sys, beryl_trtllm; "
+                          "from beryl_triton.sglang_hook import get_sglang_hook_diagnostics; "
+                          "assert get_sglang_hook_diagnostics()['installed'] is True; "
+                          "assert beryl_trtllm.get_trtllm_hook_diagnostics()['installed'] is True; "
+                          "assert any(type(f).__name__ == '_BerylSglangFinder' for f in sys.meta_path); "
+                          "assert any(type(f).__name__ == '_BerylTRTLLMFinder' for f in sys.meta_path)"
+                      ),
+                  ],
+                  env=active_env,
+              )
+              fail_env = dict(base_env, BERYL_PER_REQUEST="1")
+              subprocess.check_call(
+                  [
+                      sys.executable,
+                      "-c",
+                      (
+                          "import importlib, beryl_trtllm\n"
+                          "assert beryl_trtllm.get_trtllm_hook_diagnostics()['startup_error']\n"
+                          "for mod_name in ('tensorrt_llm', 'sglang'):\n"
+                          "    try:\n"
+                          "        importlib.import_module(mod_name)\n"
+                          "    except RuntimeError:\n"
+                          "        pass\n"
+                          "    else:\n"
+                          "        raise AssertionError(f'Expected fail-closed RuntimeError on import {mod_name}')\n"
+                      ),
+                  ],
+                  env=fail_env,
+              )
+              print("SGLang diagnostics:", sg_diag)
+              print("TRT-LLM diagnostics:", trt_diag)
+          PY
+          rm -rf dist-smoke
+
+      - name: Run PyTorch plugin contract suites (vLLM and TensorRT-LLM)
+        run: pytest -v backends/vllm/tests/ backends/trtllm/tests/
