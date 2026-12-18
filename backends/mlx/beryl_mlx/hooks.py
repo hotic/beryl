@@ -48,7 +48,10 @@ logger = logging.getLogger("beryl.mlx")
 
 # Global registry: id(model) / model_name -> attached MLXBgaSidecar (used by oMLX cache salt).
 # Note: mlx.nn.Module subclasses dict and is unhashable, so we key by id(model) + weakref.finalize.
+# Hooked module lists MUST stay out of mlx.nn.Module attributes because Module.__setattr__ stores any
+# list/dict/tuple directly in the parameter tree dict, creating a self-reference cycle in tree_reduce().
 _ATTACHED_SIDECARS: dict[int, MLXBgaSidecar] = {}
+_HOOKED_MODULES: dict[int, list[Any]] = {}
 _SIDECARS_BY_NAME: dict[str, MLXBgaSidecar] = {}
 _LAST_SIDECAR: Optional[MLXBgaSidecar] = None
 
@@ -643,12 +646,13 @@ def attach_mlx_model(
             hooked_mods.append(mod)
             n_sites_hooked += 1
 
-    setattr(model, "_beryl_hooked_modules", hooked_mods)
     setattr(model, "_beryl_sidecar", sidecar)
     mid = id(model)
     _ATTACHED_SIDECARS[mid] = sidecar
+    _HOOKED_MODULES[mid] = hooked_mods
     try:
         weakref.finalize(model, _ATTACHED_SIDECARS.pop, mid, None)
+        weakref.finalize(model, _HOOKED_MODULES.pop, mid, None)
     except TypeError:
         pass
     if model_name:
@@ -675,7 +679,11 @@ def detach_mlx_model(model: Any) -> None:
     """Restore original MLX module classes and remove attached Beryl sidecar state."""
     global _LAST_SIDECAR
     detached_sc = getattr(model, "_beryl_sidecar", None)
-    hooked = getattr(model, "_beryl_hooked_modules", None)
+    mid = id(model)
+    hooked = _HOOKED_MODULES.pop(mid, None)
+    if hooked is None and hasattr(model, "_beryl_hooked_modules"):
+        hooked = getattr(model, "_beryl_hooked_modules", None)
+        delattr(model, "_beryl_hooked_modules")
     if hooked:
         for mod in hooked:
             orig_cls = getattr(type(mod), "_beryl_orig_cls", None)
@@ -690,7 +698,6 @@ def detach_mlx_model(model: Any) -> None:
             ):
                 if hasattr(mod, attr):
                     delattr(mod, attr)
-        delattr(model, "_beryl_hooked_modules")
     if hasattr(model, "_beryl_orig_get_input_embeddings"):
         orig_emb = getattr(model, "_beryl_orig_get_input_embeddings")
         delattr(model, "_beryl_orig_get_input_embeddings")

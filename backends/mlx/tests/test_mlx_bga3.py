@@ -2394,6 +2394,62 @@ class TestMLXBga3(unittest.TestCase):
         sc_lr.configure_batch(["req-ok", "req-ok"], [False, True])
         sc_lr.finish_request("req-ok")
 
+    def test_attach_mlx_nn_module_preserves_acyclic_parameter_tree(self) -> None:
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten, tree_reduce
+
+        hidden = 16
+
+        class _Sub(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(hidden, hidden, bias=False)
+
+            def __call__(self, x):
+                return self.proj(x)
+
+        class _Layer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Sub()
+                self.mlp = _Sub()
+
+            def __call__(self, x):
+                return x + self.mlp(x + self.self_attn(x))
+
+        class _Root(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.args = types.SimpleNamespace(hidden_size=hidden)
+                self.layers = [_Layer(), _Layer()]
+
+            def __call__(self, x):
+                for lyr in self.layers:
+                    x = lyr(x)
+                return x
+
+        model = _Root()
+        before_keys = [k for k, _ in tree_flatten(model.parameters())]
+        before_bytes = tree_reduce(lambda acc, x: acc + x.nbytes, model.parameters(), 0)
+
+        sc_ref = _make_bgx3_sidecar(n_layers=2, hidden=hidden)
+        with tempfile.TemporaryDirectory() as td:
+            bga_path = Path(td) / "tree.bga"
+            save_bga(bga_path, sc_ref)
+            mlx_sc = MLXBgaSidecar.from_file(bga_path)
+            n_hooked = attach_mlx_model(model, mlx_sc, model_name="tree-test")
+            try:
+                self.assertGreater(n_hooked, 0)
+                # Must not introduce cyclic dict entries into mlx.nn.Module parameter trees
+                # (regression for mlx_lm.generate wired_limit tree_reduce RecursionError).
+                after_keys = [k for k, _ in tree_flatten(model.parameters())]
+                after_bytes = tree_reduce(lambda acc, x: acc + x.nbytes, model.parameters(), 0)
+                self.assertEqual(after_keys, before_keys)
+                self.assertEqual(after_bytes, before_bytes)
+            finally:
+                detach_mlx_model(model)
+            self.assertEqual([k for k, _ in tree_flatten(model.parameters())], before_keys)
+
 
 if __name__ == "__main__":
     unittest.main()
