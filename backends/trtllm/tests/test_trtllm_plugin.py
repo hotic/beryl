@@ -1171,6 +1171,68 @@ class TestTRTLLMPluginTorch(unittest.TestCase):
                 else:
                     sys.modules[name] = orig
 
+    def test_cache_salt_id_multiprocess_ipc_and_tokenizer_without_len(self) -> None:
+        # 1. Bit-packed cache_salt_id carries (gate, tail_k) across RPC/MPI worker boundaries.
+        salt_g0 = "__beryl_gate:0__"
+        salt_g1 = "__beryl_gate:1:deadbeef1234:tk4:ph001122334455__"
+        id_g0 = trt_plugin.encode_beryl_cache_salt_id(salt_g0, 0x123456789ABCDEF0)
+        id_g1 = trt_plugin.encode_beryl_cache_salt_id(salt_g1, 0x123456789ABCDEF0)
+        self.assertNotEqual(id_g0, id_g1)
+        self.assertEqual(trt_plugin.decode_beryl_cache_salt_id(id_g0), (0, None))
+        self.assertEqual(trt_plugin.decode_beryl_cache_salt_id(id_g1), (1, 4))
+
+        # Plain user salt colliding on the top 16 bits avoids the Beryl magic tag cleanly.
+        colliding_plain = trt_plugin.encode_beryl_cache_salt_id("tenant-a", 0xBE47_0000_0000_0001)
+        self.assertIsNone(trt_plugin.decode_beryl_cache_salt_id(colliding_plain))
+
+        # _req_gate_from_obj decodes gate directly from LlmRequest.cache_salt_id when req_id isn't local,
+        # and prefers authoritative cache_salt_id over stale warmup IDs in _STATE["req_gate_by_id"].
+        req_warmup = types.SimpleNamespace(request_id="9", cache_salt_id=None, orig_prompt_len=4)
+        trt_plugin._extract_scheduled_batch_meta(
+            types.SimpleNamespace(context_requests=[req_warmup], generation_requests=[]),
+            default_gate=0,
+            fallback_tk=0,
+            think_start_id=None,
+            think_end_id=None,
+        )
+        self.assertNotIn("9", _STATE["req_gate_by_id"])
+
+        # Even if a stale entry existed in _STATE["req_gate_by_id"], authoritative cache_salt_id wins.
+        _STATE["req_gate_by_id"]["9"] = 0
+        req_g1 = types.SimpleNamespace(request_id="9", cache_salt_id=id_g1, orig_prompt_len=4)
+        req_g0 = types.SimpleNamespace(request_id="remote-0", cache_salt_id=id_g0, orig_prompt_len=4)
+        self.assertEqual(trt_plugin._req_gate_from_obj(req_g1, "9", default_gate=0), (1, True))
+        self.assertEqual(trt_plugin._req_gate_from_obj(req_g0, "remote-0", default_gate=1), (0, True))
+        meta_real = trt_plugin._extract_scheduled_batch_meta(
+            types.SimpleNamespace(context_requests=[req_g1], generation_requests=[]),
+            default_gate=0,
+            fallback_tk=0,
+            think_start_id=None,
+            think_end_id=None,
+        )
+        self.assertEqual(meta_real["req_gates"]["9"], 1)
+        self.assertEqual(meta_real["tail_ks"], [4])
+
+        # _infer_model_name resolves PyTorchModelEngine.llm_args.model instead of class name fallback.
+        eng_with_args = types.SimpleNamespace(
+            llm_args=types.SimpleNamespace(model="/models/Qwen3-0.6B"),
+        )
+        self.assertEqual(trt_plugin._infer_model_name(eng_with_args), "/models/Qwen3-0.6B")
+
+        # 2. Tokenizer subclasses raising NotImplementedError on __len__() (HF PreTrainedTokenizerBase)
+        #    must never crash _resolve_engine_think_ids or _wrap_llm_generate_async.
+        class _NoLenTokenizer:
+            unk_token_id = 0
+
+            def __len__(self) -> int:
+                raise NotImplementedError()
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return {"<think>": 151667, "</think>": 151668}.get(tok, -1)
+
+        engine_stub = types.SimpleNamespace(tokenizer=_NoLenTokenizer())
+        self.assertEqual(trt_plugin._resolve_engine_think_ids(engine_stub), (151667, 151668))
+
 
 if __name__ == "__main__":
     unittest.main()

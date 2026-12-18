@@ -442,12 +442,19 @@ def _infer_model_dims(model: Any) -> tuple[int | None, int | None]:
 def _infer_model_name(engine_or_model: Any) -> str:
     if engine_or_model is None:
         return ""
+    inner_model = getattr(engine_or_model, "model", None)
+    inner_mcfg = getattr(inner_model, "model_config", None) if inner_model is not None else None
     for holder in (
         engine_or_model,
+        getattr(engine_or_model, "llm_args", None),
         getattr(engine_or_model, "model_config", None),
         getattr(engine_or_model, "config", None),
         getattr(engine_or_model, "pretrained_config", None),
         getattr(getattr(engine_or_model, "model_config", None), "pretrained_config", None),
+        inner_model,
+        inner_mcfg,
+        getattr(inner_model, "config", None) if inner_model is not None else None,
+        getattr(inner_mcfg, "pretrained_config", None) if inner_mcfg is not None else None,
     ):
         if holder is None:
             continue
@@ -1510,21 +1517,88 @@ def _req_is_finished(req: Any) -> bool:
     return False
 
 
-def _req_gate_from_obj(req: Any, rid: str, default_gate: int) -> int:
-    if rid in _STATE["req_gate_by_id"]:
-        return int(_STATE["req_gate_by_id"][rid])
+_BERYL_SALT_ID_MAGIC = 0xBE47
+_BERYL_SALT_ID_LOW_MASK = (1 << 40) - 1
+
+
+def encode_beryl_cache_salt_id(cache_salt: str, base_hash: int) -> int:
+    """Bit-pack `(gate, tail_k)` into TensorRT-LLM's 64-bit `cache_salt_id` for multi-process IPC.
+
+    Layout for Beryl-composed salts (`"__beryl_gate:" in cache_salt`):
+      - bits [63:48] = 0xBE47 (magic tag)
+      - bit  [47]    = gate (0 or 1)
+      - bits [46:40] = prefill_tail_tokens (0..126, or 127 when unspecified)
+      - bits [39:0]  = low 40 bits of TensorRT-LLM's upstream hash (1.1T distinct KV buckets)
+
+    Plain non-Beryl salts avoid the `0xBE47` top-16-bit prefix so decoding never false-positives.
+    """
+    raw = int(base_hash) & ((1 << 64) - 1)
+    if isinstance(cache_salt, str) and "__beryl_gate:" in cache_salt:
+        gate = parse_cache_salt_gate(cache_salt, default_gate=0)
+        tk = parse_cache_salt_tail_tokens(cache_salt)
+        tk_bits = 127 if tk is None else min(126, max(0, int(tk)))
+        return (
+            (_BERYL_SALT_ID_MAGIC << 48)
+            | ((1 if gate else 0) << 47)
+            | (tk_bits << 40)
+            | (raw & _BERYL_SALT_ID_LOW_MASK)
+        )
+    if (raw >> 48) == _BERYL_SALT_ID_MAGIC:
+        raw ^= 1 << 48
+    return raw
+
+
+def decode_beryl_cache_salt_id(salt_id: Any) -> tuple[int, int | None] | None:
+    """Decode `(gate, tail_k)` from a Beryl-tagged 64-bit TensorRT-LLM `cache_salt_id`."""
+    if not isinstance(salt_id, int) or isinstance(salt_id, bool) or salt_id < 0:
+        return None
+    if (salt_id >> 48) != _BERYL_SALT_ID_MAGIC:
+        return None
+    gate = (salt_id >> 47) & 1
+    tk_bits = (salt_id >> 40) & 0x7F
+    tail_k = None if tk_bits == 127 else int(tk_bits)
+    return int(gate), tail_k
+
+
+def _req_is_dummy(req: Any) -> bool:
+    for attr in ("is_dummy", "is_dummy_request"):
+        val = getattr(req, attr, None)
+        if callable(val):
+            try:
+                if bool(val()):
+                    return True
+            except Exception:
+                pass
+        elif bool(val):
+            return True
+    return False
+
+
+def _req_gate_from_obj(req: Any, rid: str, default_gate: int) -> tuple[int, bool]:
+    """Return `(gate, is_explicit)` preferring authoritative per-request fields over fallback cache.
+
+    Checking authoritative fields (`beryl_gate`, `cache_salt`, `cache_salt_id`) before the
+    process-local `_STATE["req_gate_by_id"]` fallback prevents TensorRT-LLM's warmup/profiling
+    dummy requests (which reuse low integer `request_id` values like `0..16` with no salt)
+    from poisoning subsequent real HTTP requests.
+    """
     raw_g = getattr(req, "beryl_gate", None)
     if raw_g is not None:
-        return 1 if int(raw_g) != 0 else 0
+        return (1 if int(raw_g) != 0 else 0), True
     sp = getattr(req, "sampling_params", None)
     if sp is not None:
         sp_g = getattr(sp, "beryl_gate", None)
         if sp_g is not None:
-            return 1 if int(sp_g) != 0 else 0
+            return (1 if int(sp_g) != 0 else 0), True
     salt = getattr(req, "cache_salt", None)
     if isinstance(salt, str):
-        return parse_cache_salt_gate(salt, default_gate=default_gate)
-    return int(default_gate)
+        return parse_cache_salt_gate(salt, default_gate=default_gate), True
+    decoded = decode_beryl_cache_salt_id(getattr(req, "cache_salt_id", None))
+    if decoded is not None:
+        return int(decoded[0]), True
+    if rid in _STATE["req_gate_by_id"]:
+        return int(_STATE["req_gate_by_id"][rid]), False
+    return int(default_gate), False
 
 
 def _req_tokens_of(req: Any) -> list[int] | None:
@@ -1558,6 +1632,11 @@ def _extract_scheduled_batch_meta(
     think_end_id: int | None,
 ) -> dict[str, Any]:
     ctx_reqs = list(getattr(scheduled_requests, "context_requests", None) or ())
+    if not ctx_reqs:
+        chunking = list(getattr(scheduled_requests, "context_requests_chunking", None) or ())
+        last_ch = list(getattr(scheduled_requests, "context_requests_last_chunk", None) or ())
+        if chunking or last_ch:
+            ctx_reqs = chunking + last_ch
     gen_reqs = list(getattr(scheduled_requests, "generation_requests", None) or ())
     if not ctx_reqs and not gen_reqs:
         generic = getattr(scheduled_requests, "requests", None)
@@ -1584,14 +1663,26 @@ def _extract_scheduled_batch_meta(
     for idx, (req, is_ctx) in enumerate(ordered):
         rid = _req_id_of(req, idx)
         assert rid is not None
-        gate = _req_gate_from_obj(req, rid, default_gate)
-        _STATE["req_gate_by_id"][rid] = gate
+        is_dummy = _req_is_dummy(req)
+        gate, has_explicit_gate = _req_gate_from_obj(req, rid, default_gate)
+        if is_dummy:
+            gate = 0
+        elif has_explicit_gate:
+            _STATE["req_gate_by_id"][rid] = gate
         req_gates[rid] = gate
 
         frozen_k = parse_cache_salt_tail_tokens(getattr(req, "cache_salt", None))
-        if frozen_k is not None:
+        if frozen_k is None:
+            decoded_salt = decode_beryl_cache_salt_id(getattr(req, "cache_salt_id", None))
+            if decoded_salt is not None and decoded_salt[1] is not None:
+                frozen_k = int(decoded_salt[1])
+        if frozen_k is not None and not is_dummy:
             _STATE["req_tail_k_by_id"][rid] = int(frozen_k)
-        tail_k = int(_STATE["req_tail_k_by_id"].get(rid, fallback_tk))
+        tail_k = (
+            int(frozen_k)
+            if frozen_k is not None
+            else int(_STATE["req_tail_k_by_id"].get(rid, fallback_tk))
+        )
 
         seq = _req_tokens_of(req)
         p_len = getattr(req, "orig_prompt_len", None)
@@ -1659,7 +1750,7 @@ def _extract_scheduled_batch_meta(
         in_think.append(in_th)
         token_seqs.append(seq)
         score_rows.append(cum - 1)
-        sample_valid.append(s_valid)
+        sample_valid.append(False if is_dummy else s_valid)
 
     return {
         "req_ids": req_ids,
@@ -1820,13 +1911,42 @@ def _infer_engine_device(engine: Any) -> Any:
 
 
 def _resolve_engine_think_ids(engine: Any) -> tuple[int | None, int | None]:
-    tok = getattr(engine, "tokenizer", None) or _STATE.get("engine_tokenizer")
+    tok = getattr(engine, "tokenizer", None)
+    if tok is None:
+        tok = _STATE.get("engine_tokenizer")
     t_start, t_end = resolve_think_token_ids(tok)
     if t_end is not None:
         return t_start, t_end
     cached = _STATE.get("resolved_think_ids")
     if cached is not None:
         return cached
+
+    candidates: list[str] = []
+    llm_args = getattr(engine, "llm_args", None)
+    if llm_args is not None:
+        for attr in ("postprocess_tokenizer_dir", "tokenizer", "model"):
+            val = getattr(llm_args, attr, None)
+            if isinstance(val, (str, Path)) and str(val).strip():
+                candidates.append(str(val).strip())
+    m_name = _infer_model_name(engine)
+    if m_name and m_name != type(engine).__name__:
+        candidates.append(m_name)
+    for attr in ("checkpoint_dir", "model_path"):
+        cand = getattr(engine, attr, None)
+        if isinstance(cand, (str, Path)) and str(cand).strip():
+            candidates.append(str(cand).strip())
+
+    for cand in dict.fromkeys(candidates):
+        try:
+            from transformers import AutoTokenizer  # type: ignore[import-untyped]
+
+            loaded = AutoTokenizer.from_pretrained(cand, local_files_only=True)
+            _STATE["engine_tokenizer"] = loaded
+            res = resolve_think_token_ids(loaded)
+            _STATE["resolved_think_ids"] = res
+            return res
+        except Exception:
+            continue
     _STATE["resolved_think_ids"] = (t_start, t_end)
     return t_start, t_end
 
@@ -2130,7 +2250,9 @@ def _wrap_llm_generate_async(gen_obj: Any) -> bool:
         ctx_gate = _CURRENT_REQ_GATE.get()
         prov = _CURRENT_REQ_PROVENANCE.get()
         gate = env_default_gate() if ctx_gate is None else int(ctx_gate)
-        tok = getattr(gen_obj, "tokenizer", None) or _STATE.get("engine_tokenizer")
+        tok = getattr(gen_obj, "tokenizer", None)
+        if tok is None:
+            tok = _STATE.get("engine_tokenizer")
         if tok is not None and _STATE["engine_tokenizer"] is None:
             _STATE["engine_tokenizer"] = tok
 
@@ -2226,7 +2348,12 @@ def _patch_openai_server(mod: Any) -> None:
             app_hooked = False
             if app is not None and hasattr(app, "add_middleware"):
                 if not getattr(app, "_beryl_mw", False):
+                    was_built = getattr(app, "middleware_stack", None) is not None
+                    if was_built:
+                        app.middleware_stack = None
                     app.add_middleware(BerylTRTLLMAsgiMiddleware)
+                    if was_built and callable(getattr(app, "build_middleware_stack", None)):
+                        app.middleware_stack = app.build_middleware_stack()
                     app._beryl_mw = True
                 app_hooked = True
 
@@ -2319,10 +2446,25 @@ def _patch_py_executor(mod: Any) -> None:
         _STATE["patched_mods"].add("py_executor")
 
 
+def _patch_cache_salt_id_module(mod: Any) -> None:
+    """Wrap `get_cache_salt_id` so Beryl gate & tail_k survive multi-process RPC/MPI IPC."""
+    orig_fn = getattr(mod, "get_cache_salt_id", None)
+    if not callable(orig_fn) or getattr(orig_fn, "_beryl_wrapped", False):
+        return
+
+    def _wrapped_get_cache_salt_id(cache_salt: str) -> int:
+        return encode_beryl_cache_salt_id(cache_salt, orig_fn(cache_salt))
+
+    _wrapped_get_cache_salt_id._beryl_wrapped = True  # type: ignore[attr-defined]
+    mod.get_cache_salt_id = _wrapped_get_cache_salt_id
+
+
 _TARGET_PATCHERS: dict[str, Callable[[Any], None]] = {
     "tensorrt_llm._torch.pyexecutor.model_engine": _patch_model_engine,
     "tensorrt_llm.serve.openai_server": _patch_openai_server,
     "tensorrt_llm._torch.pyexecutor.py_executor": _patch_py_executor,
+    "tensorrt_llm.inputs.utils": _patch_cache_salt_id_module,
+    "tensorrt_llm.llmapi.llm": _patch_cache_salt_id_module,
 }
 
 
