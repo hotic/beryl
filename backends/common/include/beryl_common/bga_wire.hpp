@@ -50,6 +50,13 @@ constexpr uint64_t kBrlCapOrthoRot = 1ull << 1;
 constexpr uint64_t kBrlCapAutoRoute = 1ull << 2;
 constexpr uint64_t kBrlSupportedCaps = kBrlCapLowrankSilu | kBrlCapOrthoRot | kBrlCapAutoRoute;
 
+constexpr uint16_t kBrlDtypeFp16 = 0u;
+constexpr uint16_t kBrlDtypeBf16 = 1u;
+constexpr uint16_t kBrlDtypeFp32 = 2u;
+
+constexpr uint8_t kBrlOpLowrankSilu = 0u;
+constexpr uint8_t kBrlOpOrthoRot = 1u;
+
 constexpr uint32_t kBgaAxisLinear = 0u;
 constexpr uint32_t kBgaAxisSpherical = 1u;
 constexpr uint32_t kBgaAxisLinearThinkOnly = 2u;
@@ -809,6 +816,406 @@ inline bool resolve_bundle_path(const std::string& path_str, ResolvedBundleBytes
         out.brl_source = p.string() + "#BRL1";
         out.brl_bytes = std::move(parsed.brl_chunk);
     }
+    return true;
+}
+
+struct ParsedBop1ProbeSpec {
+    int32_t layer = 0;
+    int32_t half = 0;
+    float mu = 0.0f;
+    float inv_sd = 1.0f;
+
+    [[nodiscard]] uint32_t site() const noexcept {
+        return 2u * static_cast<uint32_t>(layer) + static_cast<uint32_t>(half);
+    }
+};
+
+struct ParsedBop1Config {
+    float ema_alpha = 0.10f;
+    float thresh = 2.20f;
+    float k_consec = 32.0f;
+    float min_think_toks = 384.0f;
+    float bias_init = 2.0f;
+    float bias_step = 0.08f;
+    float max_bias = 12.0f;
+    float decay_rate = 2.0f;
+};
+
+struct ParsedBop1 {
+    uint32_t version = 1u;
+    uint32_t n_layers = 0u;
+    uint32_t n_embd = 0u;
+    uint32_t n_probes = 0u;
+    uint32_t gen = 1u;
+    ParsedBop1Config cfg{};
+    std::vector<ParsedBop1ProbeSpec> specs;
+    std::vector<float> vecs; // [n_probes, n_embd] row-major FP32
+};
+
+struct OverthinkTrackerState {
+    int32_t think_toks = 0;
+    float ema = 0.0f;
+    int32_t streak = 0;
+    int32_t excess = 0;
+
+    void reset() noexcept {
+        think_toks = 0;
+        ema = 0.0f;
+        streak = 0;
+        excess = 0;
+    }
+
+    // Matches Python `beryl.probes.OverthinkTracker.step` and CUDA `overthink_step`.
+    float step(float z_score, const ParsedBop1Config& cfg) noexcept {
+        if (!std::isfinite(z_score)) return 0.0f;
+        ++think_toks;
+        const float alpha = std::isfinite(cfg.ema_alpha)
+                                ? std::min(1.0f, std::max(0.01f, cfg.ema_alpha))
+                                : 0.15f;
+        if (think_toks == 1) {
+            ema = z_score;
+        } else {
+            ema = (1.0f - alpha) * ema + alpha * z_score;
+        }
+        if (!std::isfinite(cfg.min_think_toks) || static_cast<float>(think_toks) < cfg.min_think_toks) {
+            return 0.0f;
+        }
+        if (!std::isfinite(cfg.thresh) || !std::isfinite(cfg.max_bias)) {
+            return 0.0f;
+        }
+        const float k_clamped = std::isfinite(cfg.k_consec)
+                                    ? std::min(1000000.0f, std::max(1.0f, cfg.k_consec))
+                                    : 1.0f;
+        const float d_clamped = std::isfinite(cfg.decay_rate)
+                                    ? std::min(1000000.0f, std::max(1.0f, cfg.decay_rate))
+                                    : 1.0f;
+        const int32_t k_req = std::max<int32_t>(1, std::min<int32_t>(1000000, static_cast<int32_t>(std::lround(k_clamped))));
+        const int32_t dec = std::max<int32_t>(1, std::min<int32_t>(1000000, static_cast<int32_t>(std::lround(d_clamped))));
+        if (ema > cfg.thresh) {
+            ++streak;
+            if (streak >= k_req) {
+                ++excess;
+            }
+        } else {
+            streak = std::max<int32_t>(0, streak - dec);
+            excess = std::max<int32_t>(0, excess - 1);
+        }
+        if (excess <= 0 || cfg.max_bias <= 0.0f) {
+            return 0.0f;
+        }
+        const float bi = std::isfinite(cfg.bias_init) ? std::max(0.0f, cfg.bias_init) : 0.0f;
+        const float bs = std::isfinite(cfg.bias_step) ? std::max(0.0f, cfg.bias_step) : 0.0f;
+        return std::min(cfg.max_bias, bi + bs * static_cast<float>(excess - 1));
+    }
+};
+
+struct ParsedBrl1Block {
+    uint32_t site = 0u;
+    uint16_t rank = 0u;
+    uint8_t op_kind = kBrlOpLowrankSilu;
+    std::vector<float> mat_a; // LOWRANK_SILU: B [rank, n_embd]; ORTHO_ROT: Q_T [rank, n_embd]
+    std::vector<float> aux;   // LOWRANK_SILU: b [rank]; ORTHO_ROT: M [rank, rank]
+    std::vector<float> mat_b; // LOWRANK_SILU: U_T [rank, n_embd]; ORTHO_ROT: empty
+};
+
+struct ParsedBrl1RouteProbe {
+    float thresh = 0.0f;
+    std::vector<uint32_t> sites;
+    std::vector<float> vecs;    // [n_route, n_embd] row-major FP32
+    std::vector<float> mus;     // [n_route]
+    std::vector<float> inv_sds; // [n_route]
+};
+
+struct ParsedBrl1 {
+    uint16_t version = kBrlVersion;
+    uint16_t dtype_code = kBrlDtypeFp16;
+    uint32_t n_layers = 0u;
+    uint32_t n_embd = 0u;
+    uint64_t required_caps = 0ull;
+    uint8_t model_fingerprint[24] = {};
+    std::vector<ParsedBrl1Block> blocks;
+    bool has_route_probe = false;
+    ParsedBrl1RouteProbe route_probe;
+};
+
+namespace detail {
+
+inline float wire_bf16_to_f32(uint16_t h) noexcept {
+    const uint32_t u = static_cast<uint32_t>(h) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline float wire_fp16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            u = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        u = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline bool decode_brl_matrix_f32(const uint8_t* data, size_t size, size_t& pos,
+                                  size_t count, uint16_t dtype_code, std::vector<float>& out) noexcept {
+    const size_t elem_bytes = (dtype_code == kBrlDtypeFp32) ? 4u : 2u;
+    if (pos > size || (size - pos) / elem_bytes < count) return false;
+    out.resize(count);
+    if (dtype_code == kBrlDtypeFp32) {
+        std::memcpy(out.data(), data + pos, count * 4u);
+    } else if (dtype_code == kBrlDtypeFp16) {
+        for (size_t i = 0u; i < count; ++i) {
+            uint16_t u = 0u;
+            std::memcpy(&u, data + pos + i * 2u, 2u);
+            out[i] = wire_fp16_to_f32(u);
+        }
+    } else if (dtype_code == kBrlDtypeBf16) {
+        for (size_t i = 0u; i < count; ++i) {
+            uint16_t u = 0u;
+            std::memcpy(&u, data + pos + i * 2u, 2u);
+            out[i] = wire_bf16_to_f32(u);
+        }
+    } else {
+        return false;
+    }
+    pos += count * elem_bytes;
+    return all_finite(out);
+}
+
+} // namespace detail
+
+inline bool parse_bop1_bytes(const uint8_t* data, size_t size, ParsedBop1& out, std::string& err,
+                             uint32_t expected_layers = 0u, uint32_t expected_embd = 0u,
+                             const std::string& source_label = {}) {
+    if (!data || size < 64u) {
+        err = detail::with_source("BOP1 chunk too small (< 64 bytes)", source_label);
+        return false;
+    }
+    uint32_t hdr[8]{};
+    std::memcpy(hdr, data, sizeof(hdr));
+    if (hdr[0] != kBopMagic || hdr[1] != 1u) {
+        err = detail::with_source("invalid BOP1 magic or version", source_label);
+        return false;
+    }
+    const uint32_t n_layers = hdr[2];
+    const uint32_t n_embd = hdr[3];
+    const uint32_t n_probes = hdr[4];
+    const uint32_t gen = hdr[5];
+    if (n_layers == 0u || n_layers > (std::numeric_limits<uint32_t>::max() / 2u) ||
+        n_embd == 0u || n_probes == 0u || n_probes > kBopMaxProbes) {
+        err = detail::with_source("invalid BOP1 geometry or probe count", source_label);
+        return false;
+    }
+    if ((expected_layers != 0u && n_layers != expected_layers) ||
+        (expected_embd != 0u && n_embd != expected_embd)) {
+        err = detail::with_source("BOP1 model shape mismatch", source_label);
+        return false;
+    }
+    const uint64_t expected_bytes = uint64_t{64u} + uint64_t{n_probes} * (uint64_t{16u} + uint64_t{n_embd} * 4u);
+    if (static_cast<uint64_t>(size) < expected_bytes) {
+        err = detail::with_source("truncated BOP1 chunk payload", source_label);
+        return false;
+    }
+
+    float cfg_f[8]{};
+    std::memcpy(cfg_f, data + 32u, sizeof(cfg_f));
+    for (float v : cfg_f) {
+        if (!std::isfinite(v)) {
+            err = detail::with_source("non-finite value in BOP1 config", source_label);
+            return false;
+        }
+    }
+
+    ParsedBop1 parsed;
+    parsed.version = hdr[1];
+    parsed.n_layers = n_layers;
+    parsed.n_embd = n_embd;
+    parsed.n_probes = n_probes;
+    parsed.gen = gen;
+    parsed.cfg.ema_alpha = cfg_f[0];
+    parsed.cfg.thresh = cfg_f[1];
+    parsed.cfg.k_consec = cfg_f[2];
+    parsed.cfg.min_think_toks = cfg_f[3];
+    parsed.cfg.bias_init = cfg_f[4];
+    parsed.cfg.bias_step = cfg_f[5];
+    parsed.cfg.max_bias = cfg_f[6];
+    parsed.cfg.decay_rate = cfg_f[7];
+    parsed.specs.resize(n_probes);
+    parsed.vecs.resize(static_cast<size_t>(n_probes) * static_cast<size_t>(n_embd));
+
+    size_t pos = 64u;
+    for (uint32_t i = 0u; i < n_probes; ++i) {
+        ParsedBop1ProbeSpec sp{};
+        if (!detail::read_pod(data, size, pos, sp.layer) ||
+            !detail::read_pod(data, size, pos, sp.half) ||
+            !detail::read_pod(data, size, pos, sp.mu) ||
+            !detail::read_pod(data, size, pos, sp.inv_sd)) {
+            err = detail::with_source("truncated BOP1 probe spec", source_label);
+            return false;
+        }
+        if (sp.layer < 0 || static_cast<uint32_t>(sp.layer) >= n_layers || (sp.half != 0 && sp.half != 1) ||
+            !std::isfinite(sp.mu) || !std::isfinite(sp.inv_sd)) {
+            err = detail::with_source("invalid BOP1 probe site or stats", source_label);
+            return false;
+        }
+        parsed.specs[i] = sp;
+        const size_t v_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+        std::memcpy(parsed.vecs.data() + static_cast<size_t>(i) * static_cast<size_t>(n_embd), data + pos, v_bytes);
+        pos += v_bytes;
+    }
+    if (!detail::all_finite(parsed.vecs)) {
+        err = detail::with_source("non-finite value in BOP1 probe vectors", source_label);
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+inline bool parse_brl1_bytes(const uint8_t* data, size_t size, ParsedBrl1& out, std::string& err,
+                             uint32_t expected_layers = 0u, uint32_t expected_embd = 0u,
+                             const std::string& source_label = {}) {
+    if (!data || size < 64u) {
+        err = detail::with_source("BRL1 chunk too small (< 64 bytes)", source_label);
+        return false;
+    }
+    uint32_t hdr_layers = 0u;
+    uint32_t hdr_embd = 0u;
+    std::memcpy(&hdr_layers, data + 8u, sizeof(hdr_layers));
+    std::memcpy(&hdr_embd, data + 12u, sizeof(hdr_embd));
+    if (hdr_layers == 0u || hdr_layers > (std::numeric_limits<uint32_t>::max() / 2u) || hdr_embd == 0u) {
+        err = detail::with_source("invalid BRL1 geometry", source_label);
+        return false;
+    }
+    if ((expected_layers != 0u && hdr_layers != expected_layers) ||
+        (expected_embd != 0u && hdr_embd != expected_embd)) {
+        err = detail::with_source("BRL1 model shape mismatch", source_label);
+        return false;
+    }
+
+    size_t chunk_len = 0u;
+    if (!detail::measure_brl1_chunk(data, size, 0u, hdr_layers, hdr_embd, chunk_len, err, source_label)) {
+        return false;
+    }
+
+    size_t pos = 0u;
+    uint32_t magic = 0u;
+    uint16_t ver = 0u, dtype_code = 0u;
+    uint32_t n_layers = 0u, n_embd = 0u;
+    uint16_t n_write = 0u, n_route = 0u, bk = 0u, cflags = 0u;
+    uint64_t req_caps = 0ull;
+    uint32_t crc32 = 0u, resv = 0u;
+    if (!detail::read_pod(data, chunk_len, pos, magic) ||
+        !detail::read_pod(data, chunk_len, pos, ver) ||
+        !detail::read_pod(data, chunk_len, pos, dtype_code) ||
+        !detail::read_pod(data, chunk_len, pos, n_layers) ||
+        !detail::read_pod(data, chunk_len, pos, n_embd) ||
+        !detail::read_pod(data, chunk_len, pos, n_write) ||
+        !detail::read_pod(data, chunk_len, pos, n_route) ||
+        !detail::read_pod(data, chunk_len, pos, bk) ||
+        !detail::read_pod(data, chunk_len, pos, cflags) ||
+        !detail::read_pod(data, chunk_len, pos, req_caps) ||
+        !detail::read_pod(data, chunk_len, pos, crc32) ||
+        !detail::read_pod(data, chunk_len, pos, resv)) {
+        err = detail::with_source("truncated BRL1 header", source_label);
+        return false;
+    }
+    (void) magic;
+    (void) bk;
+    (void) cflags;
+    (void) crc32;
+    (void) resv;
+
+    ParsedBrl1 parsed;
+    parsed.version = ver;
+    parsed.dtype_code = dtype_code;
+    parsed.n_layers = n_layers;
+    parsed.n_embd = n_embd;
+    parsed.required_caps = req_caps;
+    std::memcpy(parsed.model_fingerprint, data + pos, 24u);
+    pos += 24u;
+
+    parsed.blocks.reserve(n_write);
+    for (uint16_t i = 0u; i < n_write; ++i) {
+        uint32_t site = 0u;
+        uint16_t rank = 0u;
+        uint8_t op_kind = 0u, blk_resv = 0u;
+        if (!detail::read_pod(data, chunk_len, pos, site) ||
+            !detail::read_pod(data, chunk_len, pos, rank) ||
+            !detail::read_pod(data, chunk_len, pos, op_kind) ||
+            !detail::read_pod(data, chunk_len, pos, blk_resv)) {
+            err = detail::with_source("truncated BRL1 block header", source_label);
+            return false;
+        }
+        (void) blk_resv;
+        ParsedBrl1Block blk;
+        blk.site = site;
+        blk.rank = rank;
+        blk.op_kind = op_kind;
+        const size_t mat_elems = static_cast<size_t>(rank) * static_cast<size_t>(n_embd);
+        if (op_kind == kBrlOpLowrankSilu) {
+            if (!detail::decode_brl_matrix_f32(data, chunk_len, pos, mat_elems, dtype_code, blk.mat_a) ||
+                !detail::decode_brl_matrix_f32(data, chunk_len, pos, rank, kBrlDtypeFp32, blk.aux) ||
+                !detail::decode_brl_matrix_f32(data, chunk_len, pos, mat_elems, dtype_code, blk.mat_b)) {
+                err = detail::with_source("failed to decode BRL1 LOWRANK_SILU block", source_label);
+                return false;
+            }
+        } else if (op_kind == kBrlOpOrthoRot) {
+            const size_t m_elems = static_cast<size_t>(rank) * static_cast<size_t>(rank);
+            if (!detail::decode_brl_matrix_f32(data, chunk_len, pos, mat_elems, dtype_code, blk.mat_a) ||
+                !detail::decode_brl_matrix_f32(data, chunk_len, pos, m_elems, kBrlDtypeFp32, blk.aux)) {
+                err = detail::with_source("failed to decode BRL1 ORTHO_ROT block", source_label);
+                return false;
+            }
+        } else {
+            err = detail::with_source("unsupported BRL1 op_kind", source_label);
+            return false;
+        }
+        parsed.blocks.push_back(std::move(blk));
+    }
+
+    if (n_route > 0u) {
+        parsed.has_route_probe = true;
+        auto& rp = parsed.route_probe;
+        if (!detail::read_pod(data, chunk_len, pos, rp.thresh)) {
+            err = detail::with_source("truncated BRL1 route threshold", source_label);
+            return false;
+        }
+        rp.sites.resize(n_route);
+        for (uint16_t i = 0u; i < n_route; ++i) {
+            if (!detail::read_pod(data, chunk_len, pos, rp.sites[i])) {
+                err = detail::with_source("truncated BRL1 route sites", source_label);
+                return false;
+            }
+        }
+        const size_t vec_elems = static_cast<size_t>(n_route) * static_cast<size_t>(n_embd);
+        if (!detail::decode_brl_matrix_f32(data, chunk_len, pos, vec_elems, dtype_code, rp.vecs) ||
+            !detail::decode_brl_matrix_f32(data, chunk_len, pos, n_route, kBrlDtypeFp32, rp.mus) ||
+            !detail::decode_brl_matrix_f32(data, chunk_len, pos, n_route, kBrlDtypeFp32, rp.inv_sds)) {
+            err = detail::with_source("failed to decode BRL1 AutoRoute payload", source_label);
+            return false;
+        }
+    }
+
+    out = std::move(parsed);
     return true;
 }
 

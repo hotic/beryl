@@ -542,7 +542,15 @@ def apply_lowrank_block(y: np.ndarray, blk: LowRankWriteBlock, *, req_enabled: b
     if blk.op_kind == BRL_OP_LOWRANK_SILU:
         assert blk.B is not None and blk.b is not None and blk.U_T is not None
         z = yf @ blk.B.T + blk.b
-        z = z / (1.0 + np.exp(-np.clip(z, -60.0, 60.0)))
+        # Numerically stable exact SiLU matching PyTorch/Triton/CUDA/Metal (exact 0 for z < -88).
+        z_pos = np.where(z >= 0.0, z, 0.0)
+        z_neg = np.where((z < 0.0) & (z >= -88.0), z, 0.0)
+        ez_neg = np.exp(z_neg)
+        z = np.where(
+            z >= 0.0,
+            z / (1.0 + np.exp(-z_pos)),
+            np.where(z < -88.0, 0.0, (z * ez_neg) / (1.0 + ez_neg)),
+        ).astype(np.float32)
         delta = z @ blk.U_T
         return (yf + delta).astype(y.dtype)
     if blk.op_kind == BRL_OP_ORTHO_ROT:
