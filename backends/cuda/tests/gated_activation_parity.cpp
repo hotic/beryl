@@ -1,7 +1,9 @@
 // tests/kernels/gated_ablation_parity.cpp - unit test for runtime-gated Fisher-LDA ablation kernel.
 #include "beryl/gated_activation.hpp"
+#include <beryl_common/bga_wire.hpp>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -991,6 +993,313 @@ int main() {
               "BGX3 site 1: genuine 2-site consensus row fires cleanly");
         cudaFree(d_g);
         cudaFree(d_y);
+    }
+
+    // 11. FP16 gated_ablation_bo_f16 parity (vec4 + generic N=257 + 8-axis + BGX3 + -0.0 0-ULP canaries)
+    {
+        auto f32_to_f16_bits = [](float f) -> uint16_t { return __half_as_ushort(__float2half_rn(f)); };
+        auto f16_bits_to_f32 = [](uint16_t u) -> float { return __half2float(__ushort_as_half(u)); };
+        constexpr uint16_t kNegZeroF16 = 0x8000u;
+
+        // 11a) Vec4 path (N=2048): 8 axes, mixed Linear + Spherical + ThinkOnly + BGX3 StageMask + consensus
+        k::gated_ablation_reset();
+        constexpr int64_t FL = 2, FN = 2048, FA = 8, FT = 6;
+        const size_t f_sites = (size_t) (2 * FL);
+        const size_t f_entries = f_sites * (size_t) FA;
+        std::vector<float> fp4(f_entries * 4, 0.0f);
+        std::vector<float> fdir(f_entries * (size_t) FN, 0.0f);
+        std::vector<float> fdet(f_entries * (size_t) FN, 0.0f);
+        std::vector<float> fagg(f_entries * 4, 0.0f);
+
+        std::vector<float> u0(FN, 0.0f), u7d(FN, 0.0f), u7r(FN, 0.0f);
+        for (int64_t j = 0; j < 256; ++j) u0[(size_t) j] = 1.0f / std::sqrt(256.0f);
+        for (int64_t j = 256; j < 512; ++j) u7d[(size_t) j] = 1.0f / std::sqrt(256.0f);
+        for (int64_t j = 512; j < 768; ++j) u7r[(size_t) j] = 1.0f / std::sqrt(256.0f);
+
+        // Axis 0: Linear on sites 0 & 1 with 2-of-2 vote consensus (agg_thresh=1.5), DECODE_ONLY.
+        for (size_t s : {size_t{0}, size_t{1}}) {
+            const size_t idx0 = s * (size_t) FA + 0;
+            std::copy(u0.begin(), u0.end(), fdir.begin() + idx0 * (size_t) FN);
+            std::copy(u0.begin(), u0.end(), fdet.begin() + idx0 * (size_t) FN);
+            fp4[idx0 * 4 + 0] = 1.5f;
+            fp4[idx0 * 4 + 1] = 0.25f;
+            fp4[idx0 * 4 + 2] = 0.0f;
+            fp4[idx0 * 4 + 3] = 1.0f;
+            fagg[idx0 * 4 + 0] = (float) (beryl::common::kBgaAggIsTap | beryl::common::kBgaAggReqCons |
+                                          (s == 0 ? beryl::common::kBgaAggIsFirst : 0u));
+            fagg[idx0 * 4 + 1] = 1.0f;
+            fagg[idx0 * 4 + 2] = -1.0f;  // consensus vote mode
+            fagg[idx0 * 4 + 3] = 1.5f;
+        }
+        // Axis 7 (top 2 mode bits): SphericalThinkOnly on site 1.
+        {
+            const size_t idx7 = 1u * (size_t) FA + 7u;
+            std::copy(u7r.begin(), u7r.end(), fdir.begin() + idx7 * (size_t) FN);
+            std::copy(u7d.begin(), u7d.end(), fdet.begin() + idx7 * (size_t) FN);
+            fp4[idx7 * 4 + 0] = 0.25f;
+            fp4[idx7 * 4 + 1] = 1.0f;
+            fp4[idx7 * 4 + 2] = 0.0f;
+            fp4[idx7 * 4 + 3] = 1.5f;
+        }
+        const uint32_t f_modes = (k::kBgaAxisLinear << 0u) | (k::kBgaAxisSphericalThinkOnly << 14u);
+        uint32_t f_smasks = k::kBgaStageMasksAll;
+        f_smasks = (f_smasks & ~0xFu) | k::kBgaStageDecode;  // Axis 0 DECODE_ONLY
+
+        std::string ferr;
+        check(k::gated_ablation_upload(fp4, fdir, fdet, FL, FN, k::kBgaFlagHasDet | k::kBgaFlagGateRelu,
+                                       false, ferr, FA, f_modes, f_smasks, fagg),
+              "FP16 8-axis + BGX3 upload succeeds");
+
+        // Rows:
+        // t=0: gate=0 (bypass) with -0.0 canaries -> 0-ULP
+        // t=1: gate=ENABLE|PREFILL (stage blocked for axis 0, non-think for axis 7) with -0.0 -> 0-ULP
+        // t=2: gate=ENABLE|ANSWER, dot_d below thresh -> 0-ULP with -0.0
+        // t=3: gate=ENABLE|ANSWER, fires axis 0 at site 1 (2/2 consensus)
+        // t=4: gate=ENABLE|IN_THINK, fires axis 0 + axis 7 spherical at site 1
+        // t=5: gate=ENABLE|IN_THINK, triggers det (>1.5) for axis 7 but excess clamped to 0 (dot_d=1.6? use c=5.0? Instead dot_d<=1.5, dot_d0>1.0 at site 0 only -> 1 vote <= 1.5 -> 0-ULP!)
+        uint8_t h_fgates[FT] = {
+            0u,
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInPrefill),
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInAnswer),
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInAnswer),
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInThink),
+            (uint8_t) (k::kBgaGateEnable | k::kBgaGateInAnswer),
+        };
+        std::vector<uint16_t> f16_s0((size_t) (FT * FN), kNegZeroF16);
+        std::vector<uint16_t> f16_s1((size_t) (FT * FN), kNegZeroF16);
+        std::mt19937 frng(20261217);
+        std::normal_distribution<float> fnd(0.0f, 0.05f);
+        auto fill_row = [&](std::vector<uint16_t>& buf, int64_t t, float a0, float a7d, float a7r, bool keep_neg0_tail) {
+            for (int64_t j = 0; j < FN; ++j) {
+                if (keep_neg0_tail && j >= 1024) {
+                    buf[(size_t) (t * FN + j)] = kNegZeroF16;
+                    continue;
+                }
+                const float v = a0 * u0[(size_t) j] + a7d * u7d[(size_t) j] + a7r * u7r[(size_t) j] + fnd(frng);
+                buf[(size_t) (t * FN + j)] = f32_to_f16_bits(v);
+            }
+        };
+        // Site 0 inputs (vote 1 for rows 3, 4, 5; rows 0, 1, 2 do not vote)
+        fill_row(f16_s0, 0, 3.0f, 3.0f, 0.5f, true);
+        fill_row(f16_s0, 1, 3.0f, 3.0f, 0.5f, true);
+        fill_row(f16_s0, 2, 0.2f, 0.2f, 0.1f, true);
+        fill_row(f16_s0, 3, 3.0f, 0.1f, 0.1f, false);
+        fill_row(f16_s0, 4, 3.0f, 3.5f, -0.4f, false);
+        fill_row(f16_s0, 5, 3.0f, 0.1f, 0.1f, true);
+        // Site 1 inputs (vote 2 for rows 3, 4; row 5 drops to 0.0 -> only 1 vote -> 0-ULP!)
+        fill_row(f16_s1, 0, 3.0f, 3.5f, 0.5f, true);
+        fill_row(f16_s1, 1, 3.0f, 3.5f, 0.5f, true);
+        fill_row(f16_s1, 2, 0.2f, 0.2f, 0.1f, true);
+        fill_row(f16_s1, 3, 3.2f, 0.1f, 0.1f, false);
+        fill_row(f16_s1, 4, 3.2f, 3.5f, -0.4f, false);
+        fill_row(f16_s1, 5, 0.0f, 0.1f, 0.1f, true);
+
+        uint16_t* d_f16 = nullptr;
+        uint8_t* d_fg = nullptr;
+        ck(cudaMalloc(&d_f16, f16_s0.size() * sizeof(uint16_t)), "malloc d_f16");
+        ck(cudaMalloc(&d_fg, sizeof(h_fgates)), "malloc d_fg");
+        ck(cudaMemcpy(d_fg, h_fgates, sizeof(h_fgates), cudaMemcpyHostToDevice), "h2d d_fg");
+
+        // Site 0: nobody has >= 2 votes yet, and axis 7 is inactive on site 0 -> ALL rows 0-ULP!
+        ck(cudaMemcpy(d_f16, f16_s0.data(), f16_s0.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d f16 s0");
+        k::gated_ablation_bo_f16(d_f16, 0, 0, FT, FN, nullptr, d_fg);
+        ck(cudaDeviceSynchronize(), "sync f16 s0");
+        std::vector<uint16_t> f16_s0_out(f16_s0.size());
+        ck(cudaMemcpy(f16_s0_out.data(), d_f16, f16_s0.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h f16 s0");
+        check(std::memcmp(f16_s0.data(), f16_s0_out.data(), f16_s0.size() * sizeof(uint16_t)) == 0,
+              "FP16 bo_f16 site 0 (1 vote <= 1.5, -0.0 canaries): 0-ULP bitwise untouched");
+
+        // Site 1: rows 0, 1, 2, 5 stay strictly 0-ULP (incl. -0.0); rows 3 & 4 match FP64 reference!
+        ck(cudaMemcpy(d_f16, f16_s1.data(), f16_s1.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d f16 s1");
+        k::gated_ablation_bo_f16(d_f16, 0, 1, FT, FN, nullptr, d_fg);
+        ck(cudaDeviceSynchronize(), "sync f16 s1");
+        std::vector<uint16_t> f16_s1_out(f16_s1.size());
+        ck(cudaMemcpy(f16_s1_out.data(), d_f16, f16_s1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h f16 s1");
+
+        bool f16_untouched = true;
+        for (int64_t t : {int64_t{0}, int64_t{1}, int64_t{2}, int64_t{5}}) {
+            if (std::memcmp(f16_s1.data() + t * FN, f16_s1_out.data() + t * FN, (size_t) FN * sizeof(uint16_t)) != 0)
+                f16_untouched = false;
+        }
+        check(f16_untouched, "FP16 bo_f16 bypass/stage-off/benign/rogue (-0.0): 0-ULP untouched");
+
+        double f16_max_err = 0.0;
+        for (int64_t t : {int64_t{3}, int64_t{4}}) {
+            std::vector<double> ref(FN);
+            for (int64_t j = 0; j < FN; ++j) ref[(size_t) j] = (double) f16_bits_to_f32(f16_s1[(size_t) (t * FN + j)]);
+            // Axis 0 linear
+            double dr0 = 0.0;
+            for (int64_t j = 0; j < FN; ++j) dr0 += ref[(size_t) j] * (double) u0[(size_t) j];
+            const double c0 = 1.5 * std::fmax(dr0 - 0.25, 0.0);
+            for (int64_t j = 0; j < FN; ++j) ref[(size_t) j] -= c0 * (double) u0[(size_t) j];
+            // Axis 7 spherical (only row 4 has IN_THINK)
+            if (t == 4) {
+                double n2 = 0.0, dd7 = 0.0, dr7 = 0.0;
+                for (int64_t j = 0; j < FN; ++j) {
+                    n2 += ref[(size_t) j] * ref[(size_t) j];
+                    dd7 += ref[(size_t) j] * (double) u7d[(size_t) j];
+                    dr7 += ref[(size_t) j] * (double) u7r[(size_t) j];
+                }
+                const double theta = 0.25 * std::fmax(dd7 - 1.0, 0.0);
+                const double s_perp = std::sqrt(std::fmax(n2 - dr7 * dr7, 0.0));
+                const double alpha = std::cos(theta) - (dr7 / s_perp) * std::sin(theta);
+                const double gamma = (n2 / s_perp) * std::sin(theta);
+                for (int64_t j = 0; j < FN; ++j) ref[(size_t) j] = alpha * ref[(size_t) j] + gamma * (double) u7r[(size_t) j];
+            }
+            for (int64_t j = 0; j < FN; ++j) {
+                const float got_f = f16_bits_to_f32(f16_s1_out[(size_t) (t * FN + j)]);
+                const float want_f = f16_bits_to_f32(f32_to_f16_bits((float) ref[(size_t) j]));
+                f16_max_err = std::fmax(f16_max_err, std::fabs((double) got_f - (double) want_f));
+            }
+        }
+        std::printf("    FP16 bo_f16 vec4 max_err = %.3g\n", f16_max_err);
+        check(f16_max_err <= 2e-3, "FP16 bo_f16 vec4 (8-axis + BGX3 + spherical) matches FP64 reference");
+
+        // Disabled flag => 0-ULP on all FP16 rows including -0.0
+        k::gated_ablation_set_enabled(false);
+        ck(cudaMemcpy(d_f16, f16_s1.data(), f16_s1.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d f16 dis");
+        k::gated_ablation_bo_f16(d_f16, 0, 1, FT, FN, nullptr, d_fg);
+        ck(cudaDeviceSynchronize(), "sync f16 dis");
+        ck(cudaMemcpy(f16_s1_out.data(), d_f16, f16_s1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h f16 dis");
+        check(std::memcmp(f16_s1.data(), f16_s1_out.data(), f16_s1.size() * sizeof(uint16_t)) == 0,
+              "FP16 bo_f16 set_enabled(false): 0-ULP bitwise untouched");
+        cudaFree(d_fg);
+        cudaFree(d_f16);
+
+        // 11b) Generic FP16 path (N=257, non-multiple of 4) with -0.0 canary & GATE_RELU disabled
+        k::gated_ablation_reset();
+        constexpr int64_t FGL = 1, FGN = 257, FGA = 1, FGT = 3;
+        std::vector<float> fgp4((size_t) (2 * FGL * FGA * 4), 0.0f);
+        std::vector<float> fgdir((size_t) (2 * FGL * FGA * FGN), 0.0f);
+        std::vector<float> fgdet((size_t) (2 * FGL * FGA * FGN), 0.0f);
+        fgp4[0] = 0.5f;  // w
+        fgp4[1] = 2.0f;  // c
+        fgp4[2] = 0.0f;  // floor (ignored when GATE_RELU=0)
+        fgp4[3] = 0.5f;  // thresh
+        fgdir[0] = 1.0f;
+        fgdet[0] = 1.0f;
+        check(k::gated_ablation_upload(fgp4, fgdir, fgdet, FGL, FGN, k::kBgaFlagHasDet, false, ferr, FGA),
+              "FP16 generic N=257 (GATE_RELU=0) upload succeeds");
+        std::vector<uint16_t> fg_in((size_t) (FGT * FGN), kNegZeroF16);
+        fg_in[0 * FGN + 0] = f32_to_f16_bits(0.25f);  // sub-threshold -> 0-ULP
+        fg_in[1 * FGN + 0] = f32_to_f16_bits(1.0f);   // > thresh, < c -> excess=-1.0 -> coeff=-0.5 -> 1.0 - (-0.5) = 1.5
+        fg_in[2 * FGN + 0] = f32_to_f16_bits(4.0f);   // > c -> excess=2.0 -> coeff=1.0 -> 4.0 - 1.0 = 3.0
+        uint16_t* d_fg16 = nullptr;
+        ck(cudaMalloc(&d_fg16, fg_in.size() * sizeof(uint16_t)), "malloc d_fg16");
+        ck(cudaMemcpy(d_fg16, fg_in.data(), fg_in.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d d_fg16");
+        k::gated_ablation_bo_f16(d_fg16, 0, 0, FGT, FGN, nullptr);
+        ck(cudaDeviceSynchronize(), "sync f16 generic");
+        std::vector<uint16_t> fg_out(fg_in.size());
+        ck(cudaMemcpy(fg_out.data(), d_fg16, fg_in.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h d_fg16");
+        const bool fg_ok =
+            std::memcmp(fg_in.data(), fg_out.data(), (size_t) FGN * sizeof(uint16_t)) == 0 &&
+            fg_out[0 * FGN + 1] == kNegZeroF16 &&
+            std::fabs(f16_bits_to_f32(fg_out[1 * FGN + 0]) - 1.5f) < 1e-3f &&
+            std::fabs(f16_bits_to_f32(fg_out[2 * FGN + 0]) - 3.0f) < 1e-3f;
+        check(fg_ok, "FP16 bo_f16 generic N=257 (GATE_RELU=0 + -0.0 canary) exact match");
+
+        // 11c) Width mismatch guard: n_embd != g_abl.n_embd or <= 0 refuses launch without OOB or modifying bo
+        ck(cudaMemcpy(d_fg16, fg_in.data(), fg_in.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d fg mismatch");
+        k::gated_ablation_bo_f16(d_fg16, 0, 0, FGT, FGN + 8, nullptr);
+        k::gated_ablation_bo_f16(d_fg16, 0, 0, FGT, 0, nullptr);
+        k::gated_ablation_bo_bf16(d_fg16, 0, 0, FGT, FGN - 1, nullptr);
+        const cudaError_t mm_err = cudaDeviceSynchronize();
+        ck(cudaMemcpy(fg_out.data(), d_fg16, fg_in.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "d2h fg mismatch");
+        check(mm_err == cudaSuccess &&
+                  std::memcmp(fg_in.data(), fg_out.data(), fg_in.size() * sizeof(uint16_t)) == 0,
+              "gated_ablation_bo_f16/bf16 n_embd mismatch refuses launch cleanly (0-ULP)");
+        cudaFree(d_fg16);
+    }
+
+    // 12. gated_ablation_load_env unblocks BRL1-only and combined BGA3+BRL1 containers
+    {
+        auto build_min_brl1 = [](uint32_t nl, uint32_t ne) {
+            std::vector<uint8_t> buf;
+            auto append_pod = [&](const auto& v) {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                buf.insert(buf.end(), p, p + sizeof(v));
+            };
+            append_pod(beryl::common::kBrlMagic);
+            append_pod(beryl::common::kBrlVersion);
+            append_pod(beryl::common::kBrlDtypeFp32);
+            append_pod(nl);
+            append_pod(ne);
+            append_pod(uint16_t{1u});
+            append_pod(uint16_t{0u});
+            append_pod(uint16_t{0u});
+            append_pod(uint16_t{0u});
+            append_pod(beryl::common::kBrlCapLowrankSilu);
+            append_pod(uint32_t{0u});  // crc placeholder
+            append_pod(uint32_t{0u});
+            buf.insert(buf.end(), 24u, 0u);  // fingerprint
+            append_pod(uint32_t{0u});        // site 0
+            append_pod(uint16_t{1u});        // rank 1
+            append_pod(beryl::common::kBrlOpLowrankSilu);
+            append_pod(uint8_t{0u});
+            std::vector<float> zeros(ne, 0.0f);
+            float bias0 = 0.0f;
+            const auto* zp = reinterpret_cast<const uint8_t*>(zeros.data());
+            buf.insert(buf.end(), zp, zp + ne * sizeof(float));
+            append_pod(bias0);
+            buf.insert(buf.end(), zp, zp + ne * sizeof(float));
+            const uint32_t crc = beryl::common::detail::compute_brl1_crc32(buf.data(), buf.size());
+            std::memcpy(buf.data() + 32u, &crc, sizeof(crc));
+            return buf;
+        };
+
+        const uint32_t BL = 2u, BN = 16u;
+        const std::vector<uint8_t> brl_chunk = build_min_brl1(BL, BN);
+        const std::string brl_only_path = "/tmp/test_brl_only_env.bga";
+        {
+            std::ofstream out(brl_only_path, std::ios::binary | std::ios::trunc);
+            uint32_t hdr[8] = {k::kBgaMagicV3, 3u, BL, BN, beryl::common::kBgaFlagHasBrl, 1u, 0u, 0u};
+            out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char*>(brl_chunk.data()), (std::streamsize) brl_chunk.size());
+        }
+        const std::string combo_path = "/tmp/test_bga_brl_combo_env.bga";
+        {
+            std::ofstream out(combo_path, std::ios::binary | std::ios::trunc);
+            uint32_t hdr[8] = {k::kBgaMagicV3, 3u, BL, BN, beryl::common::kBgaFlagHasBrl, 1u, 1u, 0u};
+            out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            std::vector<float> p4((size_t) (2 * BL * 4), 0.0f);
+            std::vector<float> dv((size_t) (2 * BL * BN), 0.0f);
+            p4[0] = 1.0f;
+            dv[0] = 1.0f;
+            out.write(reinterpret_cast<const char*>(p4.data()), (std::streamsize) (p4.size() * sizeof(float)));
+            out.write(reinterpret_cast<const char*>(dv.data()), (std::streamsize) (dv.size() * sizeof(float)));
+            out.write(reinterpret_cast<const char*>(brl_chunk.data()), (std::streamsize) brl_chunk.size());
+        }
+
+        const char* prev_bga = std::getenv("BERYL_BGA_PATH");
+        const std::string saved_bga = prev_bga ? std::string(prev_bga) : std::string();
+        const bool had_bga = (prev_bga != nullptr);
+        const char* prev_pr = std::getenv("BERYL_PER_REQUEST");
+        const std::string saved_pr = prev_pr ? std::string(prev_pr) : std::string();
+        const bool had_pr = (prev_pr != nullptr);
+
+        k::gated_ablation_reset();
+        setenv("BERYL_BGA_PATH", brl_only_path.c_str(), 1);
+        unsetenv("BERYL_PER_REQUEST");
+        std::string berr;
+        check(k::gated_ablation_load_env(BL, BN, berr) && !k::gated_ablation().loaded(),
+              "gated_ablation_load_env: BRL1-only .bga returns true (inactive) when not per_request");
+
+        setenv("BERYL_PER_REQUEST", "1", 1);
+        check(!k::gated_ablation_load_env(BL, BN, berr),
+              "gated_ablation_load_env: BRL1-only .bga fails closed when BERYL_PER_REQUEST=1");
+
+        unsetenv("BERYL_PER_REQUEST");
+        setenv("BERYL_BGA_PATH", combo_path.c_str(), 1);
+        check(k::gated_ablation_load_env(BL, BN, berr) && k::gated_ablation().loaded() &&
+                  k::gated_ablation().covers(0, 0),
+              "gated_ablation_load_env: combined BGA3+BRL1 .bga loads directional axes cleanly");
+
+        if (had_bga) setenv("BERYL_BGA_PATH", saved_bga.c_str(), 1);
+        else unsetenv("BERYL_BGA_PATH");
+        if (had_pr) setenv("BERYL_PER_REQUEST", saved_pr.c_str(), 1);
+        else unsetenv("BERYL_PER_REQUEST");
+        std::remove(brl_only_path.c_str());
+        std::remove(combo_path.c_str());
     }
 
     cudaFree(dbo);

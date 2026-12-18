@@ -415,7 +415,7 @@ void overthink_probe_maybe_reload_cfg() {
     if (!beryl::common::resolve_bundle_path(g_file_path, bundle, rerr,
                                             static_cast<uint32_t>(g_op.n_layers),
                                             static_cast<uint32_t>(g_op.n_embd)) ||
-        bundle.has_brl || !bundle.has_bop ||
+        !bundle.has_bop ||
         bundle.bop_bytes.size() < sizeof(uint32_t) * 8 + sizeof(OverthinkCfg)) {
         return;
     }

@@ -5,15 +5,17 @@ Zero-dependency standalone CUDA library implementing the BGA v1 / v2 / v3 residu
 ## Contents
 
 - [`include/beryl/gated_activation.hpp`](include/beryl/gated_activation.hpp) & [`src/gated_activation.cu`](src/gated_activation.cu):
-  - Vectorized `float4` register-resident kernels (`FP32` and `BF16`, both in-place and fused residual-add epilogues) with Hopper/Blackwell PDL overlap (`griddepcontrol`).
+  - Vectorized `float4` register-resident kernels (`FP32`, `BF16`, and `FP16`, both in-place and fused BF16 residual-add epilogues) with Hopper/Blackwell PDL overlap (`griddepcontrol`).
   - Supports **up to 8 axes** (`kBgaMaxAxes = 8`) with per-axis 2-bit BGA3 mode codes (`Linear`, `Spherical`, `LinearThinkOnly`, `SphericalThinkOnly`) packed across bits `16..31` of the device state word.
   - Strict **0-ULP zero-write bypass** on benign or gated-off tokens.
   - Graph-safe transactional hot-reload behind window leases (`BgaWinLease`) with immutable GPU pointers and fail-closed rollback poisoning on partial multi-GPU failures.
+- [`include/beryl/lowrank_adapter.hpp`](include/beryl/lowrank_adapter.hpp) & [`src/lowrank_adapter.cu`](src/lowrank_adapter.cu):
+  - Embedded `BRL1` low-rank residual subspace operators (`OP_LOWRANK_SILU` and `OP_ORTHO_ROT`) across `FP32`, `BF16`, and `FP16` with device-side `AutoRoute` prompt-boundary latching (`slot_latched`), fixed-address CUDA Graph capture/replay buffers, multi-GPU replication, and strict `0-ULP` bypass/zero-delta preservation.
 - [`include/beryl/overthink_probe.hpp`](include/beryl/overthink_probe.hpp) & [`src/overthink_probe.cu`](src/overthink_probe.cu):
   - Read-only multi-site embedded `BOP1` attention-tap z-score probes (`0-ULP` hidden states) + deterministic EMA/streak controller + 0-ULP reversible soft `</think>` logit bias, loaded directly from `.bga` via `BERYL_BGA_PATH`.
 - [`include/beryl/think_boundary.hpp`](include/beryl/think_boundary.hpp):
   - Exact KMP prefix matcher for single-token and multi-token `</think>` boundary truncation under speculative decoding.
-- `tests/`: Standalone GPU parity binaries (`gated_activation_parity`, `overthink_probe_parity`).
+- `tests/`: Standalone GPU parity binaries (`gated_activation_parity`, `lowrank_adapter_parity`, `overthink_probe_parity`).
 
 ## Build & Run GPU Parity Tests
 

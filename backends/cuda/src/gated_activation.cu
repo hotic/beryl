@@ -5,6 +5,7 @@
 #include <beryl_common/bga_wire.hpp>
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -168,10 +169,6 @@ bool parse_bga_bytes_checked(const uint8_t* raw, size_t raw_size, const std::str
     const uint32_t exp_e = expected_embd > 0 ? static_cast<uint32_t>(expected_embd) : 0u;
     if (!beryl::common::parse_bga_bytes(raw, raw_size, parsed, err, exp_l, exp_e, source_label)) {
         err = "gated ablation: " + err;
-        return false;
-    }
-    if (parsed.has_brl()) {
-        err = "gated ablation: embedded BRL1 low-rank chunk is not supported by libberyl_cuda yet";
         return false;
     }
     n_layers = static_cast<int64_t>(parsed.n_layers);
@@ -486,16 +483,12 @@ bool gated_ablation_load_env(int64_t n_layers, int64_t n_embd, std::string& err)
     g_abl.default_gate = def_gate;
     g_abl.trace_batch = (trace_env == "1" || trace_env == "true");
 
-    // Resolve single `.bga` container (fail-closed on unsupported embedded BRL1 chunks).
+    // Resolve single `.bga` container (may carry directional axes, BOP1 probes, and/or BRL1 low-rank chunks).
     beryl::common::ResolvedBundleBytes bundle;
     if (!beryl::common::resolve_bundle_path(env, bundle, err,
                                             n_layers > 0 ? static_cast<uint32_t>(n_layers) : 0u,
                                             n_embd > 0 ? static_cast<uint32_t>(n_embd) : 0u)) {
         err = "gated ablation: " + err;
-        return false;
-    }
-    if (bundle.has_brl) {
-        err = "gated ablation: embedded BRL1 low-rank chunk is not supported by libberyl_cuda yet";
         return false;
     }
     if (!bundle.has_bga) {
@@ -504,8 +497,8 @@ bool gated_ablation_load_env(int64_t n_layers, int64_t n_embd, std::string& err)
             return false;
         }
         beryl::log::info("beryl-cuda",
-                         "BERYL_BGA_PATH (%s) is probe-only (bop=%d); directional steering inactive",
-                         env, bundle.has_bop ? 1 : 0);
+                         "BERYL_BGA_PATH (%s) has no directional axes (bop=%d, brl=%d); directional steering inactive",
+                         env, bundle.has_bop ? 1 : 0, bundle.has_brl ? 1 : 0);
         return true;
     }
     return gated_ablation_load_file(bundle.bga_path, n_layers, n_embd, hot, err);
@@ -738,7 +731,12 @@ GatedAblationDeviceTables gated_ablation_device_tables() {
 
 void gated_ablation_bo(float* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
                        const uint8_t* token_gate) {
-    if (T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
+    if (bo == nullptr || T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
+    if (n_embd <= 0 || n_embd != g_abl.n_embd) {
+        beryl::log::error("beryl-cuda", "gated_ablation_bo: n_embd mismatch (got %lld, expected %lld); launch refused",
+                          (long long) n_embd, (long long) g_abl.n_embd);
+        return;
+    }
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
         throw std::runtime_error("gated_ablation_bo: tables not replicated on this device");
@@ -757,31 +755,69 @@ void gated_ablation_bo(float* bo, int64_t layer, int half, int64_t T, int64_t n_
 
 void gated_ablation_bo_bf16(uint16_t* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
                             const uint8_t* token_gate) {
-    if (T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
+    if (bo == nullptr || T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
+    if (n_embd <= 0 || n_embd != g_abl.n_embd) {
+        beryl::log::error("beryl-cuda", "gated_ablation_bo_bf16: n_embd mismatch (got %lld, expected %lld); launch refused",
+                          (long long) n_embd, (long long) g_abl.n_embd);
+        return;
+    }
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
         throw std::runtime_error("gated_ablation_bo_bf16: tables not replicated on this device");
     }
     const int site = (int) (2 * layer + half);
     if ((n_embd % 4) == 0 && n_embd <= kThreads * 4 * kMaxV4 && (((uintptr_t) bo & 7u) == 0u)) {
-        launch_pdl(gated_ablation_bo_bf16_vec4_kernel, dim3((unsigned) T), dim3(kThreads), 0, (cudaStream_t) stream,
-                   bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum, site, (int) (n_embd / 4));
+        launch_pdl(gated_ablation_bo_u16_vec4_kernel<Bf16BoCodec>, dim3((unsigned) T), dim3(kThreads), 0,
+                   (cudaStream_t) stream, bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
+                   site, (int) (n_embd / 4));
     } else {
-        launch_pdl(gated_ablation_bo_bf16_generic_kernel, dim3((unsigned) T), dim3(kThreads), 0, (cudaStream_t) stream,
-                   bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum, site, (int) n_embd);
+        launch_pdl(gated_ablation_bo_u16_generic_kernel<Bf16BoCodec>, dim3((unsigned) T), dim3(kThreads), 0,
+                   (cudaStream_t) stream, bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
+                   site, (int) n_embd);
     }
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gated_ablation_bo_bf16: launch failed");
 }
 
+void gated_ablation_bo_f16(uint16_t* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
+                           const uint8_t* token_gate) {
+    if (bo == nullptr || T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
+    if (n_embd <= 0 || n_embd != g_abl.n_embd) {
+        beryl::log::error("beryl-cuda", "gated_ablation_bo_f16: n_embd mismatch (got %lld, expected %lld); launch refused",
+                          (long long) n_embd, (long long) g_abl.n_embd);
+        return;
+    }
+    const DevTables& t = g_dev[cur_device()];
+    if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
+        throw std::runtime_error("gated_ablation_bo_f16: tables not replicated on this device");
+    }
+    const int site = (int) (2 * layer + half);
+    if ((n_embd % 4) == 0 && n_embd <= kThreads * 4 * kMaxV4 && (((uintptr_t) bo & 7u) == 0u)) {
+        launch_pdl(gated_ablation_bo_u16_vec4_kernel<Fp16BoCodec>, dim3((unsigned) T), dim3(kThreads), 0,
+                   (cudaStream_t) stream, bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
+                   site, (int) (n_embd / 4));
+    } else {
+        launch_pdl(gated_ablation_bo_u16_generic_kernel<Fp16BoCodec>, dim3((unsigned) T), dim3(kThreads), 0,
+                   (cudaStream_t) stream, bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
+                   site, (int) n_embd);
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gated_ablation_bo_f16: launch failed");
+}
+
 void gated_ablation_add_bf16(uint16_t* x, float* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
                              const uint8_t* token_gate) {
-    if (T <= 0) return;
+    if (x == nullptr || bo == nullptr || T <= 0) return;
     if (g_reload_poisoned.load(std::memory_order_acquire)) {
         throw std::runtime_error("gated_ablation_add_bf16: instance poisoned by failed hot-reload");
     }
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
         throw std::runtime_error("gated_ablation_add_bf16: tables not replicated on this device");
+    }
+    if (n_embd <= 0 || n_embd != g_abl.n_embd || layer < 0 || layer >= g_abl.n_layers || (half != 0 && half != 1)) {
+        beryl::log::error("beryl-cuda",
+                          "gated_ablation_add_bf16: geometry/site mismatch (layer=%lld half=%d n_embd=%lld, expected L=%lld N=%lld); launch refused",
+                          (long long) layer, half, (long long) n_embd, (long long) g_abl.n_layers, (long long) g_abl.n_embd);
+        return;
     }
     const int site = (int) (2 * layer + half);
     if ((n_embd % 4) == 0 && n_embd <= kThreads * 4 * kMaxV4 && (((uintptr_t) bo & 15u) == 0u) &&

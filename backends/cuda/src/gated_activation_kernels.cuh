@@ -728,14 +728,33 @@ gated_ablation_add_bf16_generic_kernel(uint16_t* x, float* bo,
 }
 
 
-// BF16 in-place variant of gated_ablation_bo (n_embd <= 6144, multiple of 4, 8-byte aligned).
+struct Bf16BoCodec {
+    __device__ __forceinline__ static float load(uint16_t u) {
+        return __bfloat162float(__ushort_as_bfloat16(u));
+    }
+    __device__ __forceinline__ static uint16_t store(float v) {
+        return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+};
+
+struct Fp16BoCodec {
+    __device__ __forceinline__ static float load(uint16_t u) {
+        return __half2float(__ushort_as_half(u));
+    }
+    __device__ __forceinline__ static uint16_t store(float v) {
+        return __half_as_ushort(__float2half_rn(v));
+    }
+};
+
+// 16-bit (BF16/FP16) in-place variant of gated_ablation_bo (n_embd <= 6144, multiple of 4, 8-byte aligned).
 // On benign or bypassed tokens, never loads dir and never stores bo (0-ULP bitwise untouched).
+template <typename Codec>
 __global__ void __launch_bounds__(kThreads)
-gated_ablation_bo_bf16_vec4_kernel(uint16_t* __restrict__ bo, const float4* __restrict__ params,
-                                   const float* __restrict__ dir, const float* __restrict__ det,
-                                   const int* __restrict__ state, const uint8_t* token_gate,
-                                   const float4* __restrict__ agg_cfg, float* __restrict__ agg_accum,
-                                   int site, int n_vec) {
+gated_ablation_bo_u16_vec4_kernel(uint16_t* __restrict__ bo, const float4* __restrict__ params,
+                                  const float* __restrict__ dir, const float* __restrict__ det,
+                                  const int* __restrict__ state, const uint8_t* token_gate,
+                                  const float4* __restrict__ agg_cfg, float* __restrict__ agg_accum,
+                                  int site, int n_vec) {
     const int st = state[0];
     const uint32_t st_masks = static_cast<uint32_t>(state[1]);
     const int n_axes = (st >> 8) & 0xff;
@@ -787,10 +806,10 @@ gated_ablation_bo_bf16_vec4_kernel(uint16_t* __restrict__ bo, const float4* __re
         const int i = tid + k * kThreads;
         if (i < n_vec) {
             const uint2 u = y2[i];
-            yv[k] = make_float4(__bfloat162float(__ushort_as_bfloat16((uint16_t) (u.x & 0xffffu))),
-                                __bfloat162float(__ushort_as_bfloat16((uint16_t) (u.x >> 16))),
-                                __bfloat162float(__ushort_as_bfloat16((uint16_t) (u.y & 0xffffu))),
-                                __bfloat162float(__ushort_as_bfloat16((uint16_t) (u.y >> 16))));
+            yv[k] = make_float4(Codec::load((uint16_t) (u.x & 0xffffu)),
+                                Codec::load((uint16_t) (u.x >> 16)),
+                                Codec::load((uint16_t) (u.y & 0xffffu)),
+                                Codec::load((uint16_t) (u.y >> 16)));
         }
     }
 
@@ -924,10 +943,10 @@ gated_ablation_bo_bf16_vec4_kernel(uint16_t* __restrict__ bo, const float4* __re
         for (int k = 0; k < kMaxV4; ++k) {
             const int i = tid + k * kThreads;
             if (i < n_vec) {
-                const uint16_t r0 = __bfloat16_as_ushort(__float2bfloat16_rn(yv[k].x));
-                const uint16_t r1 = __bfloat16_as_ushort(__float2bfloat16_rn(yv[k].y));
-                const uint16_t r2 = __bfloat16_as_ushort(__float2bfloat16_rn(yv[k].z));
-                const uint16_t r3 = __bfloat16_as_ushort(__float2bfloat16_rn(yv[k].w));
+                const uint16_t r0 = Codec::store(yv[k].x);
+                const uint16_t r1 = Codec::store(yv[k].y);
+                const uint16_t r2 = Codec::store(yv[k].z);
+                const uint16_t r3 = Codec::store(yv[k].w);
                 y2[i] = make_uint2((uint32_t) r0 | ((uint32_t) r1 << 16), (uint32_t) r2 | ((uint32_t) r3 << 16));
             }
         }
@@ -935,12 +954,13 @@ gated_ablation_bo_bf16_vec4_kernel(uint16_t* __restrict__ bo, const float4* __re
     pdl_launch_dependents();
 }
 
+template <typename Codec>
 __global__ void __launch_bounds__(kThreads)
-gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* __restrict__ params,
-                                      const float* __restrict__ dir, const float* __restrict__ det,
-                                      const int* __restrict__ state, const uint8_t* token_gate,
-                                      const float4* __restrict__ agg_cfg, float* __restrict__ agg_accum,
-                                      int site, int n_embd) {
+gated_ablation_bo_u16_generic_kernel(uint16_t* __restrict__ bo, const float4* __restrict__ params,
+                                     const float* __restrict__ dir, const float* __restrict__ det,
+                                     const int* __restrict__ state, const uint8_t* token_gate,
+                                     const float4* __restrict__ agg_cfg, float* __restrict__ agg_accum,
+                                     int site, int n_embd) {
     const int st = state[0];
     const uint32_t st_masks = static_cast<uint32_t>(state[1]);
     const int n_axes = (st >> 8) & 0xff;
@@ -968,7 +988,7 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
     __shared__ uint32_t s_app_idx[kBgaMaxAxes];
 
     auto eval_running_f32 = [&](int col, int n_applied) -> float {
-        float v = __bfloat162float(__ushort_as_bfloat16(y[col]));
+        float v = Codec::load(y[col]);
         for (int j = 0; j < n_applied; ++j) {
             const uint32_t raw_j = s_app_idx[j];
             const float rj = dir[(size_t) (raw_j & 0x7FFFFFFFu) * (size_t) n_embd + (size_t) col];
@@ -1070,7 +1090,7 @@ gated_ablation_bo_bf16_generic_kernel(uint16_t* __restrict__ bo, const float4* _
 
     if (n_applied > 0) {
         for (int i = tid; i < n_embd; i += kThreads) {
-            y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(eval_running_f32(i, n_applied)));
+            y[i] = Codec::store(eval_running_f32(i, n_applied));
         }
     }
     pdl_launch_dependents();

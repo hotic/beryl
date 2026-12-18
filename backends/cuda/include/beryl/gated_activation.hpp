@@ -129,6 +129,11 @@ void gated_ablation_bo(float* bo, int64_t layer, int half, int64_t T, int64_t n_
 void gated_ablation_bo_bf16(uint16_t* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
                             const uint8_t* token_gate = nullptr);
 
+/// FP16 variant of gated_ablation_bo: operates in-place on IEEE-754 FP16 bo[T, n_embd].
+/// Unfired / bypassed tokens are never written back (0-ULP bitwise untouched).
+void gated_ablation_bo_f16(uint16_t* bo, int64_t layer, int half, int64_t T, int64_t n_embd, void* stream,
+                           const uint8_t* token_gate = nullptr);
+
 /// Fused site (layer, half) runtime-gated ablation + BF16 residual add:
 ///   x[t, c] = bf16(float(x[t, c]) + ablate(bo[t, c]))
 /// When disabled, token_gate[t] == 0, or no axis fires, adds bo untouched (0-ULP bitwise identical to AddBf16 epilogue).
