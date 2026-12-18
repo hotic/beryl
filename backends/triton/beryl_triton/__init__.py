@@ -7,9 +7,11 @@ from typing import Any
 __all__ = [
     "BGARuntimeSidecar",
     "BGATable",
+    "BerylHFHandle",
     "LowRankRuntime",
     "LowRankSiteModule",
     "OverthinkRuntimeSidecar",
+    "attach_hf_model",
     "launch_lowrank_orthorot_inplace",
     "launch_lowrank_silu_inplace",
     "load_bga_tensor",
@@ -35,4 +37,8 @@ def __getattr__(name: str) -> Any:
         from beryl_triton import lowrank
 
         return getattr(lowrank, name)
+    if name in ("BerylHFHandle", "attach_hf_model"):
+        from beryl_triton import hf_runtime
+
+        return getattr(hf_runtime, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

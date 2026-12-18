@@ -50,6 +50,43 @@ def resolve_think_token_ids(tokenizer: Any = None) -> tuple[int | None, int | No
     return start_id, end_id
 
 
+def env_think_close_seq() -> tuple[int, ...] | None:
+    """Parse optional `BERYL_THINK_CLOSE_SEQ` env override (e.g. `101,102,103`)."""
+    raw = os.environ.get("BERYL_THINK_CLOSE_SEQ", "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.replace(" ", ",").split(",") if p.strip()]
+    if not parts:
+        return None
+    seq: list[int] = []
+    for p in parts:
+        if not p.isdigit():
+            raise ValueError(f"Invalid BERYL_THINK_CLOSE_SEQ token id {p!r}; expected non-negative integers")
+        seq.append(int(p))
+    return tuple(seq)
+
+
+def resolve_think_close_seq(tokenizer: Any = None) -> tuple[int, ...] | None:
+    """Resolve multi-token `</think>` closing sequence from env or tokenizer vocab."""
+    env_seq = env_think_close_seq()
+    if env_seq is not None:
+        return env_seq
+    if tokenizer is None:
+        return None
+    enc = getattr(tokenizer, "encode", None)
+    if not callable(enc):
+        return None
+    try:
+        ids = enc("</think>", add_special_tokens=False)
+    except TypeError:
+        ids = enc("</think>")
+    except Exception:
+        return None
+    if isinstance(ids, (list, tuple)) and len(ids) >= 2:
+        return tuple(int(t) for t in ids)
+    return None
+
+
 class OverthinkRuntimeSidecar:
     """Device-resident read-only `.bop` (BOP1) observer and soft `</think>` logit nudger."""
 
@@ -69,10 +106,12 @@ class OverthinkRuntimeSidecar:
         self.max_tokens = max(1024, int(max_tokens))
 
         self._site_probes: dict[int, tuple[torch.Tensor, float, float]] = {}
+        self._probe_vecs: list[torch.Tensor] = []
         active = [False] * self.n_sites
         for idx, sp in enumerate(probe.specs):
             site = 2 * int(sp.layer) + int(sp.half)
             vec = torch.from_numpy(probe.vecs[idx].copy()).to(device=self.device, dtype=torch.float32)
+            self._probe_vecs.append(vec)
             self._site_probes[site] = (vec, float(sp.mu), float(sp.inv_sd))
             active[site] = True
 
@@ -87,6 +126,90 @@ class OverthinkRuntimeSidecar:
 
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
+
+    def can_update_inplace(self, new_probe: OverthinkProbe) -> tuple[bool, str]:
+        """Verify strict topology invariance (probe count and ordered `(layer, half)` sites)."""
+        if new_probe.n_layers != self.n_layers or new_probe.n_embd != self.n_embd:
+            return False, (
+                f"BOP1 geometry mismatch: ({new_probe.n_layers}, {new_probe.n_embd}) != "
+                f"({self.n_layers}, {self.n_embd})"
+            )
+        old_sites = [(int(sp.layer), int(sp.half)) for sp in self.probe.specs]
+        new_sites = [(int(sp.layer), int(sp.half)) for sp in new_probe.specs]
+        if old_sites != new_sites:
+            return False, f"BOP1 probe site topology changed ({old_sites} -> {new_sites})"
+        if len(new_probe.specs) != len(self._probe_vecs):
+            return False, (
+                f"BOP1 probe count changed ({len(self._probe_vecs)} -> {len(new_probe.specs)})"
+            )
+        return True, ""
+
+    @torch.no_grad()
+    def update_inplace(self, new_probe: OverthinkProbe) -> bool:
+        """Atomically update BOP1 config and probe vectors in-place, preserving every data_ptr().
+
+        Rejects any probe count or site topology change to preserve captured CUDA Graph invariants.
+        """
+        ok, _ = self.can_update_inplace(new_probe)
+        if not ok:
+            return False
+
+        # Stage all device tensor conversions before mutating any live state.
+        staged_vecs = [
+            torch.from_numpy(new_probe.vecs[idx]).to(
+                device=self._probe_vecs[idx].device, dtype=torch.float32
+            )
+            for idx in range(len(self._probe_vecs))
+        ]
+
+        new_site_probes: dict[int, tuple[torch.Tensor, float, float]] = {}
+        new_active = [False] * self.n_sites
+        for idx, sp in enumerate(new_probe.specs):
+            site = 2 * int(sp.layer) + int(sp.half)
+            dst = self._probe_vecs[idx]
+            dst.copy_(staged_vecs[idx])
+            new_site_probes[site] = (dst, float(sp.mu), float(sp.inv_sd))
+            new_active[site] = True
+        self._site_probes = new_site_probes
+        self.active_sites[:] = new_active
+        self.first_site = min(new_site_probes.keys())
+        self.last_site = max(new_site_probes.keys())
+        self.cfg = new_probe.cfg
+        self.probe = new_probe
+        return True
+
+    def reorder_requests(
+        self,
+        old_req_ids: Sequence[str],
+        beam_indices: Sequence[int],
+        new_req_ids: Sequence[str],
+    ) -> None:
+        """Clone and remap per-request `OverthinkTracker` states according to beam reorder indices."""
+        snapshot: dict[str, OverthinkTracker | None] = {}
+        for dst_i, src_beam in enumerate(beam_indices):
+            if dst_i >= len(new_req_ids):
+                break
+            src_idx = int(src_beam)
+            src_tr = (
+                self._trackers.get(old_req_ids[src_idx])
+                if 0 <= src_idx < len(old_req_ids)
+                else None
+            )
+            if src_tr is not None:
+                snapshot[new_req_ids[dst_i]] = OverthinkTracker(
+                    think_toks=src_tr.think_toks,
+                    ema=src_tr.ema,
+                    streak=src_tr.streak,
+                    excess=src_tr.excess,
+                )
+            else:
+                snapshot[new_req_ids[dst_i]] = None
+
+        for rid in old_req_ids:
+            self._trackers.pop(rid, None)
+        for rid, tr in snapshot.items():
+            if tr is not None:
+                self._trackers[rid] = tr
 
     def validate_capacity(self, n_rows: int) -> None:
         """Fail closed if a batch exceeds the fixed-address GPU probe buffer capacity."""

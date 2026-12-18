@@ -27,7 +27,7 @@ import torch
 
 from beryl.bundle import probe_artifact_geometry
 from beryl.format import TokenGate
-from beryl_triton.bop_sidecar import resolve_think_token_ids
+from beryl_triton.bop_sidecar import resolve_think_close_seq, resolve_think_token_ids
 from beryl_triton.sglang_protocol import (
     CACHE_SALT_GATE0,
     CACHE_SALT_GATE1,
@@ -45,25 +45,32 @@ from beryl_triton.sglang_protocol import (
     current_has_lowrank,
     current_is_stage_sensitive,
     current_residual_digest,
+    env_bga_map,
     env_bga_path,
     env_body_field,
     env_capture_dir,
     env_default_gate,
+    env_has_bga_config,
     env_header_name,
     env_per_request,
     env_telemetry_sock,
     env_tp_sync_mode,
     env_trace_batch,
     extract_next_token_logits,
+    find_think_close_cut,
     freeze_request_cache_salt,
     infer_in_think_reverse,
     make_cache_salt,
     parse_and_strip_request,
+    parse_bga_map,
     parse_cache_salt_gate,
     parse_cache_salt_tail_tokens,
     parse_single_gate_header,
+    resolve_bga_path_for_model,
     resolve_prefill_tail_tokens,
+    set_active_bga_path,
     set_cached_residual_digest,
+    truncate_spec_tokens_at_think_close,
     validate_startup_env,
 )
 from beryl_triton.sglang_telemetry import maybe_capture_last_token, start_telemetry_server_once
@@ -143,14 +150,29 @@ _PATCH_CONTRACTS: dict[str, PatchContract] = {
         tier="architecture",
         any_of_attrs=("Qwen3_5LinearDecoderLayer", "Qwen3_5AttentionDecoderLayer"),
     ),
+    "speculative_eagle_worker": PatchContract(
+        key="speculative_eagle_worker",
+        module="sglang.srt.speculative.eagle_worker",
+        tier="optional",
+        any_of_attrs=("EAGLEWorker.verify", "EagleWorker.verify"),
+    ),
+    "speculative_standalone_worker": PatchContract(
+        key="speculative_standalone_worker",
+        module="sglang.srt.speculative.standalone_worker",
+        tier="optional",
+        any_of_attrs=("StandaloneWorker.verify",),
+    ),
 }
 
 _STATE: dict[str, Any] = {
     "installed": False,
+    "startup_error": None,
     "sidecars": {},        # device_str -> BGARuntimeSidecar
+    "model_name": None,
     "engine_tokenizer": None,
     "patched_mods": set(),
     "drift_warnings": [],  # list[dict[str, Any]]
+    "kmp_matched_by_req": {},  # req_id -> int KMP prefix state for multi-token </think>
     "active_fb": None,
     "active_schedule_batch": None,
     "telemetry_started": False,
@@ -223,6 +245,7 @@ def get_sglang_hook_diagnostics() -> dict[str, Any]:
     """Return structured runtime diagnostics for SGLang zero-fork compatibility auditing."""
     return {
         "installed": bool(_STATE["installed"]),
+        "startup_error": _STATE.get("startup_error"),
         "sglang_version": detect_sglang_version(),
         "tested_range": TESTED_SGLANG_RANGE,
         "patched_modules": sorted(_STATE["patched_mods"]),
@@ -240,6 +263,7 @@ def _start_telemetry_server_once() -> None:
 
 
 def _finish_request(rid: str) -> None:
+    _STATE["kmp_matched_by_req"].pop(rid, None)
     for sc in list(_STATE["sidecars"].values()):
         if sc is not None:
             sc.finish_request(rid)
@@ -247,6 +271,7 @@ def _finish_request(rid: str) -> None:
 
 def _retract_request(rid: str) -> None:
     """Reset ephemeral `BOP1` decode state on KV preemption while keeping `BRL1` `AutoRoute` latches intact."""
+    _STATE["kmp_matched_by_req"].pop(rid, None)
     for sc in list(_STATE["sidecars"].values()):
         if sc is not None and sc.bop is not None:
             sc.bop.finish_request(rid)
@@ -255,15 +280,99 @@ def _retract_request(rid: str) -> None:
 _finish_bop_request = _finish_request
 
 
+def _infer_sglang_model_name(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    srv = getattr(obj, "server_args", None)
+    for cand in (
+        getattr(srv, "served_model_name", None) if srv is not None else None,
+        getattr(srv, "model_path", None) if srv is not None else None,
+        getattr(getattr(obj, "model_config", None), "path", None),
+        getattr(getattr(getattr(obj, "model_config", None), "hf_config", None), "_name_or_path", None),
+        getattr(getattr(obj, "config", None), "_name_or_path", None),
+        getattr(obj, "_name_or_path", None),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return None
+
+
+def _resolve_sglang_bga_path(
+    *,
+    model_name: str | None = None,
+    expected_layers: int | None = None,
+    expected_embd: int | None = None,
+    strict_map: bool = False,
+) -> str | None:
+    eff_name = model_name or _STATE.get("model_name")
+    path_str = resolve_bga_path_for_model(model_name=eff_name)
+    if path_str is None and env_bga_map() and not eff_name and (expected_layers is not None or expected_embd is not None):
+        path_str = resolve_bga_path_for_model(
+            model_name=None,
+            n_layers=expected_layers,
+            n_embd=expected_embd,
+        )
+    if path_str:
+        set_active_bga_path(path_str)
+    elif eff_name is not None:
+        set_active_bga_path(None)
+        if strict_map and env_per_request() and env_bga_map():
+            raise RuntimeError(
+                f"[beryl-sglang] Model {eff_name!r} did not match any entry in BERYL_BGA_MAP "
+                "under BERYL_PER_REQUEST=1."
+            )
+    return path_str
+
+
+def _sglang_has_inflight_requests(forward_batch: Any, sc: BGARuntimeSidecar) -> bool:
+    sb = _STATE.get("active_schedule_batch")
+    if sb is not None and bool(getattr(sb, "reqs", None)):
+        return True
+    if forward_batch is not None:
+        fwd_mode = getattr(forward_batch, "forward_mode", None)
+        is_idle = bool(fwd_mode is not None and hasattr(fwd_mode, "is_idle") and fwd_mode.is_idle())
+        if not is_idle:
+            if int(getattr(forward_batch, "batch_size", 0) or 0) > 0:
+                return True
+            if bool(getattr(forward_batch, "_beryl_req_ids", None)):
+                return True
+    if sc.bop is not None and bool(sc.bop._trackers):
+        return True
+    if sc.lowrank is not None and bool(sc.lowrank._req_to_slot):
+        return True
+    return False
+
+
+def _try_reload_sidecar(sc: BGARuntimeSidecar, *, allow_residual_change: bool) -> bool:
+    if not sc.hot_reload:
+        return False
+    if sc.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return False
+    if sc.maybe_reload(allow_residual_change=allow_residual_change):
+        set_cached_residual_digest(
+            sc.path,
+            sc.residual_digest,
+            is_stage_sensitive=sc.is_stage_sensitive,
+            has_lowrank=sc.has_lowrank,
+        )
+        return True
+    return False
+
+
 def get_or_create_sidecar(
     device: torch.device | str,
     *,
     expected_layers: int | None = None,
     expected_embd: int | None = None,
+    model_name: str | None = None,
 ) -> BGARuntimeSidecar:
-    path_str = env_bga_path()
+    path_str = _resolve_sglang_bga_path(
+        model_name=model_name,
+        expected_layers=expected_layers,
+        expected_embd=expected_embd,
+    )
     if not path_str:
-        raise RuntimeError("BERYL_BGA_PATH is unset")
+        raise RuntimeError("Neither BERYL_BGA_PATH nor BERYL_BGA_MAP resolved a .bga artifact")
     dev = _canonical_device(device)
     key = str(dev)
     sc = _STATE["sidecars"].get(key)
@@ -277,6 +386,7 @@ def get_or_create_sidecar(
             per_request_gate=per_req,
             default_gate=def_gate,
             telemetry=(bool(env_telemetry_sock()) or None),
+            hot_reload=None,
         )
         # If any axis is stage-sensitive (THINK_ONLY / StageMask != ALL) or embeds BRL1,
         # enable token_gate plumbing automatically even in global mode.
@@ -417,10 +527,14 @@ def _patch_tokenizer_manager(mod: Any) -> None:
         tok = getattr(self, "tokenizer", None)
         if tok is not None and _STATE["engine_tokenizer"] is None:
             _STATE["engine_tokenizer"] = tok
+        m_name = _infer_sglang_model_name(self)
+        if m_name:
+            _STATE["model_name"] = m_name
+            _resolve_sglang_bga_path(model_name=m_name)
         digest = current_residual_digest()
         st_sens = current_is_stage_sensitive()
         has_lr = current_has_lowrank()
-        if (env_per_request() or (env_bga_path() and (digest or has_lr))) and hasattr(obj, "cache_salt"):
+        if (env_per_request() or (env_has_bga_config() and (digest or has_lr))) and hasattr(obj, "cache_salt"):
             gate, prov = _resolve_req_gate_and_prov(obj, request)
             try:
                 obj._beryl_req_meta = (gate, prov)
@@ -493,7 +607,7 @@ def _patch_tokenizer_manager(mod: Any) -> None:
             digest = current_residual_digest()
             st_sens = current_is_stage_sensitive()
             has_lr = current_has_lowrank()
-            if (env_per_request() or (env_bga_path() and (digest or has_lr))) and hasattr(tok_obj, "cache_salt"):
+            if (env_per_request() or (env_has_bga_config() and (digest or has_lr))) and hasattr(tok_obj, "cache_salt"):
                 meta = getattr(obj, "_beryl_req_meta", None)
                 if meta is not None:
                     gate, prov = int(meta[0]), str(meta[1])
@@ -525,13 +639,19 @@ def _patch_tokenizer_manager(mod: Any) -> None:
     _STATE["patched_mods"].add("tokenizer_manager")
 
 
-def _infer_req_in_think(req: Any, t_start: int | None, t_end: int | None) -> bool:
-    """Infer whether `req` is currently inside `<think>` via O(tail) reverse token scan."""
+def _infer_req_in_think(
+    req: Any,
+    t_start: int | None,
+    t_end: int | None,
+    t_close_seq: tuple[int, ...] | None = None,
+) -> bool:
+    """Infer whether `req` is currently inside `<think>` via reverse/KMP token scan."""
     return infer_in_think_reverse(
         getattr(req, "origin_input_ids", None),
         getattr(req, "output_ids", None),
         t_start,
         t_end,
+        t_close_seq,
     )
 
 
@@ -543,10 +663,13 @@ def _stamp_forward_batch(fb: Any, batch: Any, model_runner: Any) -> None:
     tokenizer = getattr(model_runner, "tokenizer", None) or _STATE.get("engine_tokenizer")
     reqs = getattr(batch, "reqs", None) or []
     t_start, t_end = resolve_think_token_ids(tokenizer)
+    t_close_seq = resolve_think_close_seq(tokenizer)
     fb._beryl_think_end_id = t_end
+    fb._beryl_think_close_seq = t_close_seq
+    req_ids = [str(getattr(r, "rid", idx)) for idx, r in enumerate(reqs)]
     req_in_think: list[bool] | None = None
-    if t_end is not None:
-        req_in_think = [_infer_req_in_think(r, t_start, t_end) for r in reqs]
+    if t_end is not None or t_close_seq:
+        req_in_think = [_infer_req_in_think(r, t_start, t_end, t_close_seq) for r in reqs]
         fb._beryl_req_in_think = req_in_think
 
     fwd_mode = getattr(fb, "forward_mode", None)
@@ -555,8 +678,10 @@ def _stamp_forward_batch(fb: Any, batch: Any, model_runner: Any) -> None:
         fwd_mode is not None and hasattr(fwd_mode, "is_target_verify") and fwd_mode.is_target_verify()
     )
     verify_tok_ids: list[int] | None = None
-    if is_target_verify and t_end is not None and isinstance(in_ids, torch.Tensor):
+    if is_target_verify and (t_end is not None or t_close_seq) and isinstance(in_ids, torch.Tensor):
         verify_tok_ids = [int(v) for v in in_ids.detach().cpu().tolist()]
+    kmp_map = _STATE["kmp_matched_by_req"]
+    req_kmp = [int(kmp_map.get(rid, 0)) for rid in req_ids] if t_close_seq else None
     req_gates, tok_gates = build_token_gates_for_batch(
         batch,
         total_tokens=total_tok,
@@ -567,11 +692,13 @@ def _stamp_forward_batch(fb: Any, batch: Any, model_runner: Any) -> None:
         req_in_think=req_in_think,
         think_start_id=t_start,
         think_end_id=t_end,
+        think_close_seq=t_close_seq,
+        req_kmp_matched=req_kmp,
         input_token_ids=verify_tok_ids,
     )
     fb._beryl_req_gates = req_gates
     fb._beryl_token_gates = tok_gates
-    fb._beryl_req_ids = [str(getattr(r, "rid", idx)) for idx, r in enumerate(reqs)]
+    fb._beryl_req_ids = req_ids
 
     if current_has_lowrank():
         brl_rids, brl_bnds = build_lowrank_rows_for_batch(
@@ -626,6 +753,11 @@ def _patch_scheduler(mod: Any) -> None:
                     _finish_request(str(rid))
                 elif getattr(req, "is_retracted", False):
                     _retract_request(str(rid))
+            running_b = getattr(self, "running_batch", None)
+            if not getattr(running_b, "reqs", None):
+                for sc in list(_STATE["sidecars"].values()):
+                    if sc is not None and sc.hot_reload:
+                        _try_reload_sidecar(sc, allow_residual_change=True)
             return ret
 
         cls.process_batch_result = _wrapped_process_batch_result
@@ -636,6 +768,11 @@ def _patch_scheduler(mod: Any) -> None:
             rid = getattr(req, "rid", None)
             if rid is not None:
                 _finish_request(str(rid))
+            running_b = getattr(self, "running_batch", None)
+            if not getattr(running_b, "reqs", None):
+                for sc in list(_STATE["sidecars"].values()):
+                    if sc is not None and sc.hot_reload:
+                        _try_reload_sidecar(sc, allow_residual_change=True)
             return ret
 
         cls._release_aborted_request = _wrapped_release_aborted_request
@@ -652,7 +789,7 @@ def _patch_forward_batch_info(mod: Any) -> None:
     @classmethod
     def _wrapped_init_new(c, batch, model_runner, *args, **kwargs):
         fb = orig_init_new(c, batch, model_runner, *args, **kwargs)
-        if env_bga_path() and not getattr(model_runner, "is_draft_worker", False):
+        if env_has_bga_config() and not getattr(model_runner, "is_draft_worker", False):
             _stamp_forward_batch(fb, batch, model_runner)
         return fb
 
@@ -855,20 +992,25 @@ def _patch_model_runner(mod: Any) -> None:
         def _wrapped_load_model(self, *args, **kwargs):
             _assert_supported_parallelism(self)
             res = orig_load_model(self, *args, **kwargs)
-            if not getattr(self, "is_draft_worker", False) and env_bga_path():
-                dev = _infer_runner_device(self)
-                sc = get_or_create_sidecar(dev)
-                model_obj = getattr(self, "model", None)
-                if (
-                    model_obj is not None
-                    and not _model_has_bespoke_hooks(model_obj)
-                    and id(model_obj) not in _STATE["attached_model_ids"]
-                ):
-                    attach_generic_sglang_model(
-                        model_obj,
-                        sc,
-                        server_args=getattr(self, "server_args", None),
-                    )
+            m_name = _infer_sglang_model_name(self)
+            if m_name:
+                _STATE["model_name"] = m_name
+            if not getattr(self, "is_draft_worker", False) and env_has_bga_config():
+                resolved = _resolve_sglang_bga_path(model_name=m_name, strict_map=True)
+                if resolved:
+                    dev = _infer_runner_device(self)
+                    sc = get_or_create_sidecar(dev, model_name=m_name)
+                    model_obj = getattr(self, "model", None)
+                    if (
+                        model_obj is not None
+                        and not _model_has_bespoke_hooks(model_obj)
+                        and id(model_obj) not in _STATE["attached_model_ids"]
+                    ):
+                        attach_generic_sglang_model(
+                            model_obj,
+                            sc,
+                            server_args=getattr(self, "server_args", None),
+                        )
             return res
 
         cls.load_model = _wrapped_load_model
@@ -880,8 +1022,11 @@ def _patch_model_runner(mod: Any) -> None:
         prev_fb = _STATE["active_fb"]
         _STATE["active_fb"] = forward_batch
         try:
-            if env_bga_path():
+            if env_has_bga_config():
                 _assert_supported_parallelism(self)
+                m_name = _infer_sglang_model_name(self)
+                if m_name and _STATE["model_name"] is None:
+                    _STATE["model_name"] = m_name
                 tok_self = getattr(self, "tokenizer", None)
                 if tok_self is not None and _STATE["engine_tokenizer"] is None:
                     _STATE["engine_tokenizer"] = tok_self
@@ -896,8 +1041,12 @@ def _patch_model_runner(mod: Any) -> None:
                     else torch.device(getattr(self, "device", "cuda"))
                 )
                 sc = _STATE["sidecars"].get(str(_canonical_device(dev)))
-                if sc is None:
-                    sc = get_or_create_sidecar(dev)
+                if sc is None and _resolve_sglang_bga_path(model_name=m_name, strict_map=True):
+                    sc = get_or_create_sidecar(dev, model_name=m_name)
+
+                if sc is not None and sc.hot_reload:
+                    allow_res = not _sglang_has_inflight_requests(forward_batch, sc)
+                    _try_reload_sidecar(sc, allow_residual_change=allow_res)
 
                 model_obj = getattr(self, "model", None)
                 if (
@@ -952,7 +1101,7 @@ def _patch_model_runner(mod: Any) -> None:
                         sc.configure_lowrank_batch(brl_rids, brl_bnds, total_rows=pad_to)
             out = orig_forward_raw(self, forward_batch, *args, **kwargs)
             # Apply read-only embedded BOP1 soft `</think>` logit bias on decode logits if loaded.
-            if env_bga_path():
+            if env_has_bga_config():
                 in_ids = getattr(forward_batch, "input_ids", None)
                 dev = (
                     in_ids.device
@@ -1182,8 +1331,9 @@ def _validate_model_shape_fail_closed(config: Any, label: str) -> None:
     validate_startup_env()
     n_layers = getattr(config, "num_hidden_layers", None)
     n_embd = getattr(config, "hidden_size", None)
-    if n_layers is not None and n_embd is not None:
-        dims = probe_artifact_geometry(env_bga_path())
+    bga_p = _resolve_sglang_bga_path(model_name=_infer_sglang_model_name(config))
+    if n_layers is not None and n_embd is not None and bga_p:
+        dims = probe_artifact_geometry(bga_p)
         if dims is not None:
             tbl_l, tbl_n = dims
             if tbl_l != int(n_layers) or tbl_n != int(n_embd):
@@ -1342,6 +1492,377 @@ def _patch_qwen3_5(mod: Any) -> None:
     _STATE["patched_mods"].add("qwen3_5")
 
 
+def truncate_sglang_spec_verify_output(
+    verify_out: Any,
+    req_in_think: list[bool] | tuple[bool, ...] | None,
+    think_end_id: int | None,
+    think_close_seq: tuple[int, ...] | list[int] | None = None,
+    *,
+    stage_or_bop_active: bool = True,
+    req_ids: list[str] | tuple[str, ...] | None = None,
+    kmp_state: dict[str, int] | None = None,
+    fail_closed: bool = False,
+) -> Any:
+    """Truncate SGLang speculative verify accepted tokens past `</think>` when `in_think` is active.
+
+    Handles:
+    - SGLang v0.5.x `EAGLEWorker.verify` 4-tuple `(logits_output, verify_output, model_worker_batch, can_run_cuda_graph)`
+      where `verify_output` is `EagleVerifyOutput(verified_id, accept_length, accepted_indices, ...)`.
+    - Direct `EagleVerifyOutput` objects.
+    - Legacy 3-tuple `(predict, accept_index, accept_length)`.
+    - Objects with `accepted_ids` / `sampled_token_ids`, 2D tensors (`-1` pad), and `list[list[int]]`.
+    Persists cross-step KMP prefix state per `req_id` when `kmp_state` is supplied.
+    """
+    if not stage_or_bop_active or not req_in_think:
+        return verify_out
+    if think_end_id is None and not think_close_seq:
+        return verify_out
+
+    def _req_key(b: int) -> str:
+        return str(req_ids[b]) if (req_ids is not None and b < len(req_ids)) else f"__row_{b}"
+
+    def _get_prev_m(b: int) -> int:
+        if kmp_state is None:
+            return 0
+        return int(kmp_state.get(_req_key(b), 0))
+
+    def _set_m(b: int, new_m: int) -> None:
+        if kmp_state is not None:
+            kmp_state[_req_key(b)] = int(new_m)
+
+    def _truncate_tensor_2d(toks_2d: torch.Tensor) -> torch.Tensor:
+        if toks_2d.ndim != 2:
+            return toks_2d
+        rows = min(int(toks_2d.shape[0]), len(req_in_think))
+        cpu_rows = toks_2d[:rows].detach().cpu().tolist()
+        for b in range(rows):
+            if not req_in_think[b]:
+                _set_m(b, 0)
+                continue
+            valid_cols = [(col, int(t)) for col, t in enumerate(cpu_rows[b]) if int(t) >= 0]
+            if not valid_cols:
+                continue
+            valid = [t for _, t in valid_cols]
+            trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                valid,
+                True,
+                think_end_id,
+                think_close_seq,
+                prev_matched=_get_prev_m(b),
+            )
+            _set_m(b, new_m)
+            if len(trunc) < len(valid):
+                for col, _ in valid_cols[len(trunc) :]:
+                    toks_2d[b, col] = -1
+        return toks_2d
+
+    def _truncate_triplet(
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_length: torch.Tensor,
+    ) -> bool:
+        if accept_index.ndim != 2 or predict.ndim < 1 or accept_length.ndim != 1:
+            return False
+        rows = min(int(accept_index.shape[0]), int(accept_length.shape[0]), len(req_in_think))
+        idx_cpu = accept_index[:rows].detach().cpu().tolist()
+        pred_cpu = predict.detach().cpu().tolist()
+        pred_len = len(pred_cpu)
+        for b in range(rows):
+            if not req_in_think[b]:
+                _set_m(b, 0)
+                continue
+            valid_slots = [
+                (col, int(slot))
+                for col, slot in enumerate(idx_cpu[b])
+                if 0 <= int(slot) < pred_len
+            ]
+            if not valid_slots:
+                continue
+            toks = [int(pred_cpu[slot]) for _, slot in valid_slots]
+            trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                toks,
+                True,
+                think_end_id,
+                think_close_seq,
+                prev_matched=_get_prev_m(b),
+            )
+            _set_m(b, new_m)
+            if len(trunc) < len(toks):
+                removed = len(toks) - len(trunc)
+                for col, _ in valid_slots[len(trunc) :]:
+                    accept_index[b, col] = -1
+                cur_len = int(accept_length[b].item())
+                accept_length[b] = max(0, cur_len - removed)
+        return True
+
+    def _truncate_eagle_verify_output(vo: Any, logits_output: Any = None) -> bool:
+        verified_id = getattr(vo, "verified_id", None)
+        accept_length = getattr(vo, "accept_length", None)
+        accepted_indices = getattr(vo, "accepted_indices", None)
+        accept_len_cpu = getattr(vo, "accept_length_per_req_cpu", None)
+
+        if not isinstance(verified_id, torch.Tensor):
+            return False
+
+        # Case 1: 2D `verified_id` [B, K].
+        if verified_id.ndim == 2:
+            rows = min(int(verified_id.shape[0]), len(req_in_think))
+            cpu_rows = verified_id[:rows].detach().cpu().tolist()
+            for b in range(rows):
+                if not req_in_think[b]:
+                    _set_m(b, 0)
+                    continue
+                valid_cols = [(col, int(t)) for col, t in enumerate(cpu_rows[b]) if int(t) >= 0]
+                if not valid_cols:
+                    continue
+                toks = [t for _, t in valid_cols]
+                trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                    toks, True, think_end_id, think_close_seq, prev_matched=_get_prev_m(b)
+                )
+                _set_m(b, new_m)
+                if len(trunc) < len(toks):
+                    removed = len(toks) - len(trunc)
+                    for col, _ in valid_cols[len(trunc) :]:
+                        verified_id[b, col] = -1
+                        if isinstance(accepted_indices, torch.Tensor) and accepted_indices.ndim == 2 and col < int(accepted_indices.shape[1]):
+                            accepted_indices[b, col] = -1
+                    if isinstance(accept_length, torch.Tensor) and b < int(accept_length.shape[0]):
+                        accept_length[b] = max(0, int(accept_length[b].item()) - removed)
+                    if isinstance(accept_len_cpu, list) and b < len(accept_len_cpu):
+                        accept_len_cpu[b] = max(0, int(accept_len_cpu[b]) - removed)
+            return True
+
+        # Case 2: 1D packed `verified_id` with per-request `accept_length` (SGLang v0.5.x EagleVerifyOutput).
+        if verified_id.ndim == 1 and isinstance(accept_length, torch.Tensor) and accept_length.ndim == 1:
+            n_reqs = int(accept_length.shape[0])
+            lens_raw = [int(v) for v in accept_length.detach().cpu().tolist()]
+            total_vid = int(verified_id.shape[0])
+            if sum(lens_raw) == total_vid:
+                packed_lens = lens_raw
+                len_includes_bonus = True
+            elif sum(ln + 1 for ln in lens_raw) == total_vid:
+                packed_lens = [ln + 1 for ln in lens_raw]
+                len_includes_bonus = False
+            elif isinstance(accepted_indices, torch.Tensor) and accepted_indices.ndim == 2:
+                return _truncate_triplet(verified_id, accepted_indices, accept_length)
+            else:
+                return False
+
+            vid_cpu = verified_id.detach().cpu().tolist()
+            kept_vid_chunks: list[torch.Tensor] = []
+            kept_idx_chunks: list[torch.Tensor] = []
+            kept_logit_chunks: list[torch.Tensor] = []
+            has_packed_indices = (
+                isinstance(accepted_indices, torch.Tensor)
+                and accepted_indices.ndim == 1
+                and int(accepted_indices.shape[0]) == total_vid
+            )
+            nt_logits = extract_next_token_logits(logits_output) if logits_output is not None else None
+            has_packed_logits = isinstance(nt_logits, torch.Tensor) and int(nt_logits.shape[0]) == total_vid
+
+            changed_any = False
+            offset = 0
+            for b in range(n_reqs):
+                seg_len = packed_lens[b]
+                seg_toks = [int(t) for t in vid_cpu[offset : offset + seg_len]]
+                in_th = bool(b < len(req_in_think) and req_in_think[b])
+                if not in_th:
+                    _set_m(b, 0)
+                    keep_n = seg_len
+                else:
+                    trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                        seg_toks, True, think_end_id, think_close_seq, prev_matched=_get_prev_m(b)
+                    )
+                    _set_m(b, new_m)
+                    keep_n = len(trunc)
+                if keep_n < seg_len:
+                    changed_any = True
+                    new_al = keep_n if len_includes_bonus else max(0, keep_n - 1)
+                    accept_length[b] = new_al
+                    if isinstance(accept_len_cpu, list) and b < len(accept_len_cpu):
+                        accept_len_cpu[b] = new_al
+                    if (
+                        isinstance(accepted_indices, torch.Tensor)
+                        and accepted_indices.ndim == 2
+                        and b < int(accepted_indices.shape[0])
+                    ):
+                        accepted_indices[b, keep_n:] = -1
+                kept_vid_chunks.append(verified_id[offset : offset + keep_n])
+                if has_packed_indices:
+                    assert isinstance(accepted_indices, torch.Tensor)
+                    kept_idx_chunks.append(accepted_indices[offset : offset + keep_n])
+                if has_packed_logits:
+                    assert isinstance(nt_logits, torch.Tensor)
+                    kept_logit_chunks.append(nt_logits[offset : offset + keep_n])
+                offset += seg_len
+
+            if changed_any:
+                vo.verified_id = (
+                    torch.cat(kept_vid_chunks, dim=0)
+                    if kept_vid_chunks
+                    else verified_id[:0]
+                )
+                if has_packed_indices:
+                    vo.accepted_indices = (
+                        torch.cat(kept_idx_chunks, dim=0)
+                        if kept_idx_chunks
+                        else accepted_indices[:0]
+                    )
+                if has_packed_logits and logits_output is not None and hasattr(logits_output, "next_token_logits"):
+                    logits_output.next_token_logits = (
+                        torch.cat(kept_logit_chunks, dim=0)
+                        if kept_logit_chunks
+                        else nt_logits[:0]
+                    )
+            return True
+
+        return False
+
+    # 1. SGLang v0.5.x `EAGLEWorker.verify` 4-tuple: `(logits_output, verify_output, batch, can_run_cuda_graph)`.
+    if isinstance(verify_out, tuple) and len(verify_out) == 4:
+        logits_out, vo, _mwb, _can_cg = verify_out
+        if _truncate_eagle_verify_output(vo, logits_output=logits_out):
+            return verify_out
+
+    # 2. Legacy 3-tuple `(predict, accept_index, accept_length, ...)`.
+    if (
+        isinstance(verify_out, tuple)
+        and len(verify_out) >= 3
+        and isinstance(verify_out[0], torch.Tensor)
+        and isinstance(verify_out[1], torch.Tensor)
+        and isinstance(verify_out[2], torch.Tensor)
+    ):
+        if _truncate_triplet(verify_out[0], verify_out[1], verify_out[2]):
+            return verify_out
+
+    # 3. Direct `EagleVerifyOutput` object.
+    if _truncate_eagle_verify_output(verify_out):
+        return verify_out
+
+    # 4. Raw 2D tensor or nested list[list[int]].
+    if isinstance(verify_out, torch.Tensor) and verify_out.ndim == 2:
+        return _truncate_tensor_2d(verify_out)
+
+    if isinstance(verify_out, list) and (not verify_out or isinstance(verify_out[0], list)):
+        out_rows: list[list[int]] = []
+        for b, row in enumerate(verify_out):
+            in_th = bool(b < len(req_in_think) and req_in_think[b])
+            trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                row, in_th, think_end_id, think_close_seq, prev_matched=_get_prev_m(b)
+            )
+            _set_m(b, new_m)
+            out_rows.append(trunc)
+        return out_rows
+
+    # 5. Object with legacy triplet or `accepted_ids` / `sampled_token_ids` attributes.
+    pred_attr = getattr(verify_out, "predict", None)
+    aidx_attr = getattr(verify_out, "accept_index", None)
+    alen_attr = getattr(verify_out, "accept_length", None)
+    if (
+        isinstance(pred_attr, torch.Tensor)
+        and isinstance(aidx_attr, torch.Tensor)
+        and isinstance(alen_attr, torch.Tensor)
+    ):
+        if _truncate_triplet(pred_attr, aidx_attr, alen_attr):
+            return verify_out
+
+    handled_attr = False
+    for attr in ("accepted_ids", "sampled_token_ids"):
+        val = getattr(verify_out, attr, None)
+        if isinstance(val, torch.Tensor) and val.ndim == 2:
+            _truncate_tensor_2d(val)
+            handled_attr = True
+        elif isinstance(val, list) and (not val or isinstance(val[0], list)):
+            out_attr_rows: list[list[int]] = []
+            for b, row in enumerate(val):
+                in_th = bool(b < len(req_in_think) and req_in_think[b])
+                trunc, new_m, _ = truncate_spec_tokens_at_think_close(
+                    row, in_th, think_end_id, think_close_seq, prev_matched=_get_prev_m(b)
+                )
+                _set_m(b, new_m)
+                out_attr_rows.append(trunc)
+            setattr(verify_out, attr, out_attr_rows)
+            handled_attr = True
+    if handled_attr:
+        return verify_out
+
+    # 6. Unrecognized speculative verify output shape while in_think is active: record diagnostic & fail-closed in strict mode.
+    if any(req_in_think):
+        ver = detect_sglang_version() or "unknown"
+        detail = {
+            "key": "speculative_verify_output",
+            "module": "sglang.srt.speculative",
+            "tier": "optional",
+            "sglang_version": ver,
+            "tested_range": TESTED_SGLANG_RANGE,
+            "reason": f"Unrecognized speculative verify return type {type(verify_out).__name__}",
+        }
+        _STATE["drift_warnings"].append(detail)
+        msg = (
+            f"[beryl-sglang] Cannot safely truncate speculative verify output of type "
+            f"{type(verify_out).__name__} at </think> boundary (sglang={ver})."
+        )
+        if fail_closed or env_per_request():
+            raise RuntimeError(msg)
+        print(f"{msg} Recorded diagnostic warning.", flush=True)
+    return verify_out
+
+
+def _patch_speculative_worker(mod: Any, contract_key: str) -> None:
+    if contract_key in _STATE["patched_mods"] or not _verify_contract(mod, contract_key):
+        return
+    contract = _PATCH_CONTRACTS[contract_key]
+    wrapped_any = False
+    for dotted in contract.any_of_attrs:
+        cls_name, _, method_name = dotted.partition(".")
+        cls = getattr(mod, cls_name, None)
+        orig_verify = getattr(cls, method_name, None) if cls is not None else None
+        if cls is None or not callable(orig_verify):
+            continue
+
+        def _make_wrapped_verify(_orig=orig_verify):
+            def _wrapped_verify(self, *args, **kwargs):
+                res = _orig(self, *args, **kwargs)
+                fb = _STATE.get("active_fb")
+                if fb is None:
+                    return res
+                req_in_think = getattr(fb, "_beryl_req_in_think", None)
+                t_end = getattr(fb, "_beryl_think_end_id", None)
+                t_seq = getattr(fb, "_beryl_think_close_seq", None)
+                if not req_in_think or (t_end is None and not t_seq):
+                    return res
+                stage_or_bop = any(
+                    sc is not None and (sc.is_stage_sensitive or sc.has_bop)
+                    for sc in _STATE["sidecars"].values()
+                )
+                return truncate_sglang_spec_verify_output(
+                    res,
+                    req_in_think,
+                    t_end,
+                    t_seq,
+                    stage_or_bop_active=stage_or_bop,
+                    req_ids=getattr(fb, "_beryl_req_ids", None),
+                    kmp_state=_STATE["kmp_matched_by_req"],
+                    fail_closed=env_per_request(),
+                )
+
+            return _wrapped_verify
+
+        setattr(cls, method_name, _make_wrapped_verify())
+        wrapped_any = True
+
+    if wrapped_any:
+        _STATE["patched_mods"].add(contract_key)
+
+
+def _patch_speculative_eagle_worker(mod: Any) -> None:
+    _patch_speculative_worker(mod, "speculative_eagle_worker")
+
+
+def _patch_speculative_standalone_worker(mod: Any) -> None:
+    _patch_speculative_worker(mod, "speculative_standalone_worker")
+
+
 _TARGET_PATCHERS: dict[str, Callable[[Any], None]] = {
     "sglang.srt.entrypoints.http_server": _patch_http_server,
     "sglang.srt.managers.tokenizer_manager": _patch_tokenizer_manager,
@@ -1352,6 +1873,8 @@ _TARGET_PATCHERS: dict[str, Callable[[Any], None]] = {
     "sglang.srt.layers.layer_boundary.residual.batch": _patch_layer_boundary_residual_batch,
     "sglang.srt.models.qwen4_exp": _patch_qwen4_exp,
     "sglang.srt.models.qwen3_5": _patch_qwen3_5,
+    "sglang.srt.speculative.eagle_worker": _patch_speculative_eagle_worker,
+    "sglang.srt.speculative.standalone_worker": _patch_speculative_standalone_worker,
 }
 
 
@@ -1380,6 +1903,30 @@ class _BerylSglangFinder(importlib.abc.MetaPathFinder):
         return spec
 
 
+class _FailClosedSglangBlocker(importlib.abc.MetaPathFinder):
+    """Fail-closed import blocker installed when `.pth` startup validation fails.
+
+    CPython's `site.py` catches and prints exceptions raised directly inside `.pth` lines,
+    which would otherwise allow SGLang to start unprotected. Raising inside `find_spec`
+    deterministically aborts `import sglang` with the original validation `RuntimeError`.
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        self._msg = str(exc)
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        if fullname == "sglang" or fullname.startswith("sglang."):
+            raise RuntimeError(
+                f"[beryl-sglang] Fail-closed startup block: {self._msg}"
+            ) from self._exc
+        return None
+
+
+def _clear_fail_closed_blockers() -> None:
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _FailClosedSglangBlocker)]
+
+
 def install_sglang_hooks(*, force: bool = False) -> bool:
     """Register lazy Beryl hooks for SGLang. Returns False silently when unconfigured."""
     if _STATE["installed"] and not force:
@@ -1387,6 +1934,9 @@ def install_sglang_hooks(*, force: bool = False) -> bool:
     path_str = validate_startup_env()
     if not path_str:
         return False
+
+    _clear_fail_closed_blockers()
+    _STATE["startup_error"] = None
 
     for mod_name, patcher in _TARGET_PATCHERS.items():
         if mod_name in sys.modules:
@@ -1397,6 +1947,30 @@ def install_sglang_hooks(*, force: bool = False) -> bool:
 
     _STATE["installed"] = True
     return True
+
+
+def install_sglang_hooks_from_pth(*, force: bool = False) -> bool:
+    """Entrypoint invoked by `beryl_triton_autoload.pth` / `sitecustomize.py`.
+
+    Converts startup validation failures into a fail-closed `MetaPathFinder` so CPython's
+    `.pth` error handler cannot silently swallow them and let SGLang boot unprotected.
+    """
+    if not force and any(isinstance(f, _FailClosedSglangBlocker) for f in sys.meta_path):
+        return False
+    try:
+        return install_sglang_hooks(force=force)
+    except Exception as exc:
+        _STATE["startup_error"] = str(exc)
+        _clear_fail_closed_blockers()
+        sys.meta_path.insert(0, _FailClosedSglangBlocker(exc))
+        print(
+            f"[beryl-sglang][fail-closed] Startup validation failed ({exc}); "
+            "installed import blocker to prevent unprotected SGLang startup.",
+            flush=True,
+        )
+        if "sglang" in sys.modules:
+            raise
+        return False
 
 
 __all__ = [
@@ -1418,26 +1992,34 @@ __all__ = [
     "current_has_lowrank",
     "current_is_stage_sensitive",
     "detect_sglang_version",
+    "env_bga_map",
     "env_bga_path",
     "env_body_field",
     "env_capture_dir",
     "env_default_gate",
+    "env_has_bga_config",
     "env_header_name",
     "env_per_request",
     "env_telemetry_sock",
     "env_tp_sync_mode",
     "env_trace_batch",
     "extract_next_token_logits",
+    "find_think_close_cut",
     "freeze_request_cache_salt",
     "get_or_create_sidecar",
     "get_sglang_hook_diagnostics",
     "infer_in_think_reverse",
     "install_sglang_hooks",
+    "install_sglang_hooks_from_pth",
     "make_cache_salt",
     "parse_and_strip_request",
+    "parse_bga_map",
     "parse_cache_salt_gate",
     "parse_cache_salt_tail_tokens",
     "parse_single_gate_header",
+    "resolve_bga_path_for_model",
     "resolve_prefill_tail_tokens",
+    "truncate_sglang_spec_verify_output",
+    "truncate_spec_tokens_at_think_close",
     "validate_startup_env",
 ]

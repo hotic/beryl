@@ -1,0 +1,2 @@
+include beryl_triton_autoload.pth
+include README.md

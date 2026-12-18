@@ -9,9 +9,10 @@ from __future__ import annotations
 import contextvars
 import json
 import os
-from typing import Any, Callable, Sequence
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
 
-from beryl.bundle import BerylBundle, load_bundle
+from beryl.bundle import BerylBundle, load_bundle, probe_artifact_geometry
 from beryl.format import TokenGate
 from beryl.http_gate import (
     CACHE_SALT_GATE0,
@@ -52,25 +53,33 @@ __all__ = [
     "current_has_lowrank",
     "current_is_stage_sensitive",
     "current_residual_digest",
+    "env_bga_map",
     "env_bga_path",
     "env_body_field",
     "env_capture_dir",
     "env_default_gate",
+    "env_has_bga_config",
     "env_header_name",
     "env_per_request",
     "env_telemetry_sock",
+    "env_think_close_seq",
     "env_tp_sync_mode",
     "env_trace_batch",
     "extract_next_token_logits",
+    "find_think_close_cut",
     "freeze_request_cache_salt",
     "infer_in_think_reverse",
     "make_cache_salt",
     "parse_and_strip_request",
+    "parse_bga_map",
     "parse_cache_salt_gate",
     "parse_cache_salt_tail_tokens",
     "parse_single_gate_header",
+    "resolve_bga_path_for_model",
     "resolve_prefill_tail_tokens",
+    "set_active_bga_path",
     "set_cached_residual_digest",
+    "truncate_spec_tokens_at_think_close",
     "validate_startup_env",
 ]
 
@@ -95,6 +104,7 @@ _CURRENT_REQ_PROVENANCE: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 _CACHED_DIGEST: dict[str, str | None] = {}
 _CACHED_META: dict[str, tuple[bool, bool]] = {}  # path -> (is_stage_sensitive, has_lowrank)
+_ACTIVE_BGA_PATH: list[tuple[str | None, tuple[str, str]]] = [(None, ("", ""))]
 
 
 def _env_lower(name: str) -> str:
@@ -103,6 +113,145 @@ def _env_lower(name: str) -> str:
 
 def env_bga_path() -> str:
     return os.environ.get("BERYL_BGA_PATH", "").strip()
+
+
+def env_bga_map() -> str:
+    return os.environ.get("BERYL_BGA_MAP", "").strip()
+
+
+def env_has_bga_config() -> bool:
+    return bool(env_bga_path() or env_bga_map())
+
+
+def env_think_close_seq() -> tuple[int, ...] | None:
+    """Parse optional `BERYL_THINK_CLOSE_SEQ` env override (e.g. `101,102,103`)."""
+    raw = os.environ.get("BERYL_THINK_CLOSE_SEQ", "").strip()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.replace(" ", ",").split(",") if p.strip()]
+    if not parts:
+        return None
+    seq: list[int] = []
+    for p in parts:
+        if not p.isdigit():
+            raise ValueError(f"Invalid BERYL_THINK_CLOSE_SEQ token id {p!r}; expected non-negative integers")
+        seq.append(int(p))
+    return tuple(seq)
+
+
+def set_active_bga_path(path_str: str | None) -> None:
+    sig = (env_bga_path(), env_bga_map())
+    _ACTIVE_BGA_PATH[0] = (str(path_str).strip() if path_str else None, sig)
+
+
+def parse_bga_map(raw: str | None) -> dict[str, str]:
+    """Parse `BERYL_BGA_MAP` from a JSON file path, JSON object string, or `pattern=path,...`."""
+    if not raw or not raw.strip():
+        return {}
+    s = raw.strip()
+    p = Path(s).expanduser()
+    if p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"BERYL_BGA_MAP JSON file must map model patterns to .bga paths: {s}")
+        return {str(k).strip(): str(v).strip() for k, v in data.items() if str(k).strip() and str(v).strip()}
+    if s.startswith("{"):
+        data = json.loads(s)
+        if not isinstance(data, dict):
+            raise ValueError("BERYL_BGA_MAP JSON string must be an object mapping model patterns to .bga paths")
+        return {str(k).strip(): str(v).strip() for k, v in data.items() if str(k).strip() and str(v).strip()}
+    mapping: dict[str, str] = {}
+    for entry in s.split(","):
+        entry = entry.strip()
+        if not entry or "=" not in entry:
+            continue
+        k, v = entry.split("=", 1)
+        ks = k.strip()
+        vs = v.strip()
+        if ks and vs:
+            mapping[ks] = vs
+    return mapping
+
+
+def _geom_compatible(path: Path, n_layers: int | None, n_embd: int | None) -> bool:
+    if n_layers is None and n_embd is None:
+        return True
+    dims = probe_artifact_geometry(path)
+    if dims is None:
+        return True
+    sc_l, sc_n = dims
+    if n_layers is not None and sc_l != int(n_layers):
+        return False
+    if n_embd is not None and sc_n != int(n_embd):
+        return False
+    return True
+
+
+def resolve_bga_path_for_model(
+    model_name: str | None = None,
+    n_layers: int | None = None,
+    n_embd: int | None = None,
+    *,
+    bga_path: str | None = None,
+    bga_map: Mapping[str, str] | str | None = None,
+) -> str | None:
+    """Resolve the active `.bga` path from `BERYL_BGA_MAP` (priority) and `BERYL_BGA_PATH`.
+
+    Matching order inside `BERYL_BGA_MAP`:
+    1. Exact model name or basename match (`pat == model_name` or `pat == basename`).
+    2. Case-insensitive substring match (longest pattern first).
+    3. Geometry match `(n_layers, n_embd)` when `model_name` is omitted.
+    4. Wildcard `"*"` fallback entry.
+    5. Single-entry map fallback when neither `model_name` nor geometry is provided.
+    Falls back to `BERYL_BGA_PATH` with optional `(n_layers, n_embd)` compatibility check.
+    """
+    if isinstance(bga_map, Mapping):
+        mapping = {str(k).strip(): str(v).strip() for k, v in bga_map.items() if str(k).strip() and str(v).strip()}
+    elif isinstance(bga_map, str):
+        mapping = parse_bga_map(bga_map)
+    else:
+        mapping = parse_bga_map(env_bga_map())
+
+    name_str = str(model_name or "").strip()
+    name_base = Path(name_str).name if name_str else ""
+
+    if mapping:
+        non_wild = [(k, v) for k, v in mapping.items() if k != "*"]
+        if name_str:
+            name_low = name_str.lower()
+            base_low = name_base.lower()
+            for pat, cand in non_wild:
+                if pat == name_str or pat == name_base or pat.lower() in (name_low, base_low):
+                    cp = Path(cand).expanduser()
+                    if _geom_compatible(cp, n_layers, n_embd):
+                        return str(cp)
+            for pat, cand in sorted(non_wild, key=lambda kv: len(kv[0]), reverse=True):
+                if pat.lower() in name_low:
+                    cp = Path(cand).expanduser()
+                    if _geom_compatible(cp, n_layers, n_embd):
+                        return str(cp)
+        elif n_layers is not None or n_embd is not None:
+            for _, cand in non_wild:
+                cp = Path(cand).expanduser()
+                dims = probe_artifact_geometry(cp)
+                if dims is not None and _geom_compatible(cp, n_layers, n_embd):
+                    return str(cp)
+
+        if "*" in mapping:
+            cp = Path(mapping["*"]).expanduser()
+            if _geom_compatible(cp, n_layers, n_embd):
+                return str(cp)
+
+        if not name_str and n_layers is None and n_embd is None and len(mapping) == 1:
+            return str(Path(next(iter(mapping.values()))).expanduser())
+
+    single = bga_path if bga_path is not None else env_bga_path()
+    if single and single.strip():
+        cp = Path(single.strip()).expanduser()
+        if _geom_compatible(cp, n_layers, n_embd):
+            return str(cp)
+        return None
+    return None
 
 
 def env_per_request() -> bool:
@@ -159,32 +308,45 @@ def _load_cached_meta(path_str: str) -> tuple[str | None, bool, bool]:
     return bundle.residual_digest, bundle.is_stage_sensitive, bundle.has_lowrank
 
 
-def current_residual_digest() -> str | None:
-    """Return cached 12-hex residual-only digest for the active `BERYL_BGA_PATH`, if any."""
-    path_str = env_bga_path()
-    if not path_str:
+def _effective_meta_path(path_str: str | None = None) -> str | None:
+    if path_str:
+        return path_str
+    bound_path, bound_sig = _ACTIVE_BGA_PATH[0]
+    cur_sig = (env_bga_path(), env_bga_map())
+    if bound_path and bound_sig == cur_sig:
+        return bound_path
+    resolved = resolve_bga_path_for_model()
+    if resolved:
+        return resolved
+    return env_bga_path() or None
+
+
+def current_residual_digest(path_str: str | None = None) -> str | None:
+    """Return cached 12-hex residual-only digest for the active `.bga`, if any."""
+    resolved = _effective_meta_path(path_str)
+    if not resolved:
         return None
-    if path_str in _CACHED_DIGEST:
-        return _CACHED_DIGEST[path_str]
-    digest, _, _ = _load_cached_meta(path_str)
+    if resolved in _CACHED_DIGEST:
+        return _CACHED_DIGEST[resolved]
+    digest, _, _ = _load_cached_meta(resolved)
     return digest
 
 
-def current_is_stage_sensitive() -> bool:
+def current_is_stage_sensitive(path_str: str | None = None) -> bool:
     """Return True iff the active `.bga` bundle uses stage-dependent gates or `BRL1` boundary writes."""
-    path_str = env_bga_path()
-    if not path_str:
+    resolved = _effective_meta_path(path_str)
+    if not resolved:
         return False
-    _, st_sens, _ = _load_cached_meta(path_str)
+    _, st_sens, _ = _load_cached_meta(resolved)
     return st_sens
 
 
-def current_has_lowrank() -> bool:
+def current_has_lowrank(path_str: str | None = None) -> bool:
     """Return True iff the active `.bga` bundle embeds a `BRL1` low-rank chunk."""
-    path_str = env_bga_path()
-    if not path_str:
+    resolved = _effective_meta_path(path_str)
+    if not resolved:
         return False
-    _, _, has_lr = _load_cached_meta(path_str)
+    _, _, has_lr = _load_cached_meta(resolved)
     return has_lr
 
 
@@ -201,28 +363,60 @@ def set_cached_residual_digest(
 
 
 def validate_startup_env() -> str | None:
-    """Validate startup env and `.bga` file integrity; fails closed."""
+    """Validate startup env (`BERYL_BGA_PATH` / `BERYL_BGA_MAP`) and `.bga` integrity; fails closed."""
     path_str = env_bga_path()
+    map_raw = env_bga_map()
     per_req = env_per_request()
-    if not path_str:
+    if not path_str and not map_raw:
         if per_req:
             raise RuntimeError(
-                "Beryl per-request mode enabled (BERYL_PER_REQUEST=1) but BERYL_BGA_PATH is unset"
+                "Beryl per-request mode enabled (BERYL_PER_REQUEST=1) but neither "
+                "BERYL_BGA_PATH nor BERYL_BGA_MAP is set"
             )
         return None
-    try:
-        bundle: BerylBundle = load_bundle(path_str, require_stateless=True)
-    except FileNotFoundError as exc:
+
+    validated_paths: list[str] = []
+    if path_str:
+        try:
+            bundle: BerylBundle = load_bundle(path_str, require_stateless=True)
+        except FileNotFoundError as exc:
+            if per_req:
+                raise RuntimeError(f"Beryl artifact not found: {path_str}") from exc
+        except ValueError as exc:
+            raise RuntimeError(f"Beryl invalid artifact at {path_str}: {exc}") from exc
+        else:
+            _CACHED_DIGEST[path_str] = bundle.residual_digest
+            _CACHED_META[path_str] = (bundle.is_stage_sensitive, bundle.has_lowrank)
+            validated_paths.append(path_str)
+
+    if map_raw:
+        try:
+            mapping = parse_bga_map(map_raw)
+        except Exception as exc:
+            raise RuntimeError(f"Beryl invalid BERYL_BGA_MAP: {exc}") from exc
+        if not mapping and not validated_paths and per_req:
+            raise RuntimeError("BERYL_BGA_MAP parsed to an empty mapping under BERYL_PER_REQUEST=1")
+        for cand in mapping.values():
+            cp = str(Path(cand).expanduser())
+            try:
+                bundle_m = load_bundle(cp, require_stateless=True)
+            except FileNotFoundError as exc:
+                if per_req:
+                    raise RuntimeError(f"Beryl artifact not found in BERYL_BGA_MAP: {cp}") from exc
+                continue
+            except ValueError as exc:
+                raise RuntimeError(f"Beryl invalid artifact in BERYL_BGA_MAP at {cp}: {exc}") from exc
+            _CACHED_DIGEST[cp] = bundle_m.residual_digest
+            _CACHED_META[cp] = (bundle_m.is_stage_sensitive, bundle_m.has_lowrank)
+            validated_paths.append(cp)
+
+    if not validated_paths:
         if per_req:
-            raise RuntimeError(f"Beryl artifact not found: {path_str}") from exc
+            raise RuntimeError("No valid Beryl .bga artifact resolved from BERYL_BGA_PATH / BERYL_BGA_MAP")
         return None
-    except ValueError as exc:
-        raise RuntimeError(f"Beryl invalid artifact at {path_str}: {exc}") from exc
 
     parse_prefill_tail_spec(os.environ.get("BERYL_PREFILL_TAIL_TOKENS"))
-    _CACHED_DIGEST[path_str] = bundle.residual_digest
-    _CACHED_META[path_str] = (bundle.is_stage_sensitive, bundle.has_lowrank)
-    return path_str
+    return path_str if (path_str and path_str in validated_paths) else validated_paths[0]
 
 
 def parse_single_gate_header(
@@ -274,33 +468,181 @@ def parse_and_strip_request(
     return gate, mutated
 
 
+def _advance_seq_prefix(seq: Sequence[int], matched: int, tok: int) -> int:
+    """Exact KMP prefix transition matching `backends/cuda/include/beryl/think_boundary.hpp`."""
+    n = len(seq)
+    if n <= 0:
+        return 0
+    if matched < 0 or matched >= n:
+        matched = 0
+    if tok == int(seq[matched]):
+        return matched + 1
+    for k in range(matched, 0, -1):
+        if int(seq[k - 1]) != tok:
+            continue
+        ok = True
+        for i in range(k - 1):
+            if int(seq[i]) != int(seq[matched - (k - 1) + i]):
+                ok = False
+                break
+        if ok:
+            return k
+    return 0
+
+
+def find_think_close_cut(
+    token_ids: Sequence[int],
+    think_end_id: int | None,
+    think_close_seq: Sequence[int] | None = None,
+    prev_matched: int = 0,
+) -> tuple[int, int]:
+    """Scan `token_ids` (skipping `< 0` padding) for single-token or KMP multi-token `</think>`.
+
+    Returns `(cut_index, new_matched)`:
+    - If closed at `token_ids[cut_index]`, returns `(cut_index, 0)`.
+    - Otherwise returns `(-1, new_matched)` with updated KMP prefix state for cross-step persistence.
+    """
+    has_single = think_end_id is not None and int(think_end_id) >= 0
+    close_seq = (
+        tuple(int(t) for t in think_close_seq)
+        if think_close_seq is not None and len(think_close_seq) > 0
+        else ()
+    )
+    if (not has_single and not close_seq) or token_ids is None or len(token_ids) == 0:
+        return -1, int(prev_matched) if close_seq else 0
+    t_end = int(think_end_id) if has_single else -1
+    matched = int(prev_matched)
+    seq_n = len(close_seq)
+    if matched < 0 or (seq_n > 0 and matched >= seq_n):
+        matched = 0
+    for idx, tok_raw in enumerate(token_ids):
+        tok = int(tok_raw)
+        if tok < 0:
+            continue
+        hit = has_single and tok == t_end
+        if not hit and seq_n > 0:
+            matched = _advance_seq_prefix(close_seq, matched, tok)
+            if matched == seq_n:
+                hit = True
+        if hit:
+            return idx, 0
+    return -1, matched if seq_n > 0 else 0
+
+
+def truncate_spec_tokens_at_think_close(
+    accepted_tokens: Sequence[int],
+    in_think: bool,
+    think_end_id: int | None,
+    think_close_seq: Sequence[int] | None = None,
+    *,
+    prev_matched: int = 0,
+) -> tuple[list[int], int, bool]:
+    """Truncate speculative draft tokens accepted past `</think>` while `in_think` is active.
+
+    Returns `(truncated_tokens, new_matched, hit_close)`:
+    - Preserves cross-step KMP prefix progress even on 1-token steps (skipping `< 0` padding).
+    - When `</think>` closes before the last accepted token, keeps tokens up to and including the
+      closing boundary so subsequent answer tokens are re-decoded cleanly under `IN_ANSWER`.
+    """
+    out = [int(t) for t in accepted_tokens]
+    if not in_think:
+        return out, 0, False
+    if not out:
+        return out, int(prev_matched), False
+    cut, new_matched = find_think_close_cut(
+        out,
+        think_end_id,
+        think_close_seq=think_close_seq,
+        prev_matched=prev_matched,
+    )
+    if cut >= 0:
+        if cut < len(out) - 1:
+            return out[: cut + 1], 0, True
+        return out, 0, True
+    return out, new_matched, False
+
+
 def infer_in_think_reverse(
     prompt_ids: Sequence[int] | None,
     out_ids: Sequence[int] | None,
     think_start_id: int | None,
     think_end_id: int | None,
+    think_close_seq: Sequence[int] | None = None,
 ) -> bool:
-    """Determine in O(distance_from_tail) whether generation is inside an unclosed `<think>` block."""
-    if think_end_id is None:
+    """Determine whether generation is inside an unclosed `<think>` block.
+
+    Supports single-token `think_end_id` (O(distance_from_tail) reverse scan) as well as
+    multi-token `think_close_seq` (exact KMP matching, including pure `BERYL_THINK_CLOSE_SEQ`
+    without a single-token `think_end_id`).
+    """
+    has_single = think_end_id is not None and int(think_end_id) >= 0
+    close_seq = (
+        tuple(int(t) for t in think_close_seq)
+        if think_close_seq is not None and len(think_close_seq) > 0
+        else ()
+    )
+    if not has_single and not close_seq:
         return False
-    outs = out_ids or ()
-    prompts = prompt_ids or ()
+    outs = () if out_ids is None else out_ids
+    prompts = () if prompt_ids is None else prompt_ids
+    t_end = int(think_end_id) if has_single else -1
+
+    if not close_seq:
+        if think_start_id is not None:
+            for seq in (outs, prompts):
+                for idx in range(len(seq) - 1, -1, -1):
+                    tok = int(seq[idx])
+                    if tok < 0:
+                        continue
+                    if tok == t_end:
+                        return False
+                    if tok == think_start_id:
+                        return True
+            return False
+        for idx in range(len(outs) - 1, -1, -1):
+            tok = int(outs[idx])
+            if tok < 0:
+                continue
+            if tok == t_end:
+                return False
+        return True
+
+    # Multi-token closing sequence path (exact KMP forward scan).
+    seq_n = len(close_seq)
     if think_start_id is not None:
-        for seq in (outs, prompts):
-            for idx in range(len(seq) - 1, -1, -1):
+        in_th = False
+        matched = 0
+        for seq in (prompts, outs):
+            for idx in range(len(seq)):
                 tok = int(seq[idx])
                 if tok < 0:
                     continue
-                if tok == think_end_id:
-                    return False
                 if tok == think_start_id:
-                    return True
-        return False
-    for idx in range(len(outs) - 1, -1, -1):
+                    in_th = True
+                    matched = 0
+                    continue
+                if not in_th:
+                    continue
+                if has_single and tok == t_end:
+                    in_th = False
+                    matched = 0
+                    continue
+                matched = _advance_seq_prefix(close_seq, matched, tok)
+                if matched == seq_n:
+                    in_th = False
+                    matched = 0
+        return in_th
+
+    # Without a `<think>` start token, treat generated tokens as inside think until closed.
+    matched = 0
+    for idx in range(len(outs)):
         tok = int(outs[idx])
         if tok < 0:
             continue
-        if tok == think_end_id:
+        if has_single and tok == t_end:
+            return False
+        matched = _advance_seq_prefix(close_seq, matched, tok)
+        if matched == seq_n:
             return False
     return True
 
@@ -395,6 +737,7 @@ def _build_prefill_chunk_gates(
     g_generated: int | None = None,
     think_start_id: int | None = None,
     think_end_id: int | None = None,
+    think_close_seq: Sequence[int] | None = None,
 ) -> list[int]:
     """Assign `g_prefill` / `g_decode` / `g_generated` across an extend chunk of `chunk_len` tokens.
 
@@ -435,28 +778,34 @@ def _build_prefill_chunk_gates(
         for j in range(chunk_len):
             pos = chunk_start + j
             if pos >= orig_len:
-                if think_end_id is not None:
+                if think_end_id is not None or think_close_seq:
                     gen_offset = pos - orig_len
                     if out_ids is not None and hasattr(out_ids, "__len__") and gen_offset < len(out_ids):
                         in_th = infer_in_think_reverse(
-                            orig_ids, out_ids[: gen_offset + 1], think_start_id, think_end_id
+                            orig_ids,
+                            out_ids[: gen_offset + 1],
+                            think_start_id,
+                            think_end_id,
+                            think_close_seq,
                         )
                         out.append(g_th if in_th else g_decode)
                         continue
                     if fill_ids is not None and hasattr(fill_ids, "__len__") and pos < len(fill_ids):
                         in_th = infer_in_think_reverse(
-                            fill_ids[: pos + 1], (), think_start_id, think_end_id
+                            fill_ids[: pos + 1], (), think_start_id, think_end_id, think_close_seq
                         )
                         out.append(g_th if in_th else g_decode)
                         continue
                 out.append(g_gen)
             elif pos >= boundary:
                 if (
-                    think_end_id is not None
+                    (think_end_id is not None or think_close_seq)
                     and orig_ids is not None
                     and hasattr(orig_ids, "__len__")
                     and pos < len(orig_ids)
-                    and infer_in_think_reverse(orig_ids[: pos + 1], (), think_start_id, think_end_id)
+                    and infer_in_think_reverse(
+                        orig_ids[: pos + 1], (), think_start_id, think_end_id, think_close_seq
+                    )
                 ):
                     out.append(g_th)
                 else:
@@ -511,14 +860,47 @@ def _expand_target_verify_gates(
     g_think: int,
     g_answer: int,
     think_start_id: int | None,
-    think_end_id: int,
+    think_end_id: int | None,
+    think_close_seq: Sequence[int] | None = None,
+    prev_matched: int = 0,
     tree_next_token: Sequence[int] | None = None,
     tree_next_sibling: Sequence[int] | None = None,
 ) -> list[int]:
     """Compute causal `IN_THINK` / `IN_ANSWER` across `k` speculative verification draft tokens."""
     k = len(draft_tokens)
+    close_seq = (
+        tuple(int(t) for t in think_close_seq)
+        if think_close_seq is not None and len(think_close_seq) > 0
+        else ()
+    )
+    seq_n = len(close_seq)
+    close_set = set(close_seq)
+
+    def _step_chain(chain: Sequence[int]) -> list[bool]:
+        th = base_in_think
+        matched = int(prev_matched) if th and seq_n > 0 else 0
+        states: list[bool] = []
+        for tok_raw in chain:
+            tok = int(tok_raw)
+            if think_start_id is not None and tok == think_start_id:
+                th = True
+                matched = 0
+            elif th:
+                if think_end_id is not None and tok == think_end_id:
+                    th = False
+                    matched = 0
+                elif seq_n > 0:
+                    matched = _advance_seq_prefix(close_seq, matched, tok)
+                    if matched == seq_n:
+                        th = False
+                        matched = 0
+            states.append(th)
+        return states
+
     has_boundary = any(
-        int(t) == think_end_id or (think_start_id is not None and int(t) == think_start_id)
+        (think_end_id is not None and int(t) == think_end_id)
+        or (think_start_id is not None and int(t) == think_start_id)
+        or (int(t) in close_set)
         for t in draft_tokens
     )
     if not has_boundary:
@@ -549,26 +931,12 @@ def _expand_target_verify_gates(
                 cur = parent[cur]
                 seen += 1
             chain.reverse()
-            th = base_in_think
-            for tok in chain:
-                if tok == think_end_id:
-                    th = False
-                elif think_start_id is not None and tok == think_start_id:
-                    th = True
+            th = _step_chain(chain)[-1] if chain else base_in_think
             out_tree.append(g_think if th else g_answer)
         return out_tree
 
     # Linear MTP / multi-token draft chain.
-    out_lin: list[int] = []
-    th_cur = base_in_think
-    for tok_raw in draft_tokens:
-        tok = int(tok_raw)
-        if tok == think_end_id:
-            th_cur = False
-        elif think_start_id is not None and tok == think_start_id:
-            th_cur = True
-        out_lin.append(g_think if th_cur else g_answer)
-    return out_lin
+    return [g_think if th else g_answer for th in _step_chain(draft_tokens)]
 
 
 def build_token_gates_for_batch(
@@ -585,6 +953,8 @@ def build_token_gates_for_batch(
     req_in_think: Sequence[bool] | None = None,
     think_start_id: int | None = None,
     think_end_id: int | None = None,
+    think_close_seq: Sequence[int] | None = None,
+    req_kmp_matched: Sequence[int] | None = None,
     input_token_ids: Sequence[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Expand `ScheduleBatch` into `(req_gates, token_gates)` across DECODE/EXTEND/MIXED/TARGET_VERIFY."""
@@ -623,7 +993,7 @@ def build_token_gates_for_batch(
         k = max(1, int(draft_num or 1))
         has_verify_ids = (
             encode_stage_bits
-            and think_end_id is not None
+            and (think_end_id is not None or bool(think_close_seq))
             and input_token_ids is not None
             and len(input_token_ids) == len(req_gates) * k
         )
@@ -633,7 +1003,7 @@ def build_token_gates_for_batch(
         for idx, g in enumerate(req_gates):
             if not g:
                 token_gates.extend([0] * k)
-            elif has_verify_ids and think_end_id is not None and input_token_ids is not None:
+            elif has_verify_ids and (think_end_id is not None or bool(think_close_seq)) and input_token_ids is not None:
                 tree_nt = None
                 tree_ns = None
                 if r_next_tok is not None and r_next_sib is not None:
@@ -645,6 +1015,11 @@ def build_token_gates_for_batch(
                     except Exception:
                         tree_nt = None
                         tree_ns = None
+                prev_m = (
+                    int(req_kmp_matched[idx])
+                    if req_kmp_matched is not None and idx < len(req_kmp_matched)
+                    else 0
+                )
                 token_gates.extend(
                     _expand_target_verify_gates(
                         _is_think(idx),
@@ -653,6 +1028,8 @@ def build_token_gates_for_batch(
                         g_answer=g_answer,
                         think_start_id=think_start_id,
                         think_end_id=think_end_id,
+                        think_close_seq=think_close_seq,
+                        prev_matched=prev_m,
                         tree_next_token=tree_nt,
                         tree_next_sibling=tree_ns,
                     )
@@ -690,6 +1067,7 @@ def build_token_gates_for_batch(
                         g_generated=_gen_flag(idx),
                         think_start_id=think_start_id,
                         think_end_id=think_end_id,
+                        think_close_seq=think_close_seq,
                     )
                 )
         return req_gates, token_gates
@@ -713,6 +1091,7 @@ def build_token_gates_for_batch(
             g_generated=_gen_flag(0),
             think_start_id=think_start_id,
             think_end_id=think_end_id,
+            think_close_seq=think_close_seq,
         )
 
     return req_gates, [_gen_flag(idx) if g else 0 for idx, g in enumerate(req_gates)]

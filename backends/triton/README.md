@@ -6,8 +6,8 @@ Engine-agnostic fused Triton + PyTorch sidecar for BGA v1 / v2 / v3 (`BGX3`) wit
 
 - [`beryl_triton/kernels.py`](beryl_triton/kernels.py):
   - Fused Triton JIT kernels (`_bga3_fused_inplace_kernel`, `_bga3_probe_coeffs_kernel`, `_bga3_apply_coeffs_inplace_kernel`) and vectorized PyTorch spherical math helpers.
-- [`beryl_triton/sidecar.py`](beryl_triton/sidecar.py) & [`beryl_triton/lowrank.py`](beryl_triton/lowrank.py):
-  - `BGATable`, `load_bga_tensor`, and `BGARuntimeSidecar` supporting up to **8 axes**, **norm-preserving spherical geodesic rotation**, **`BGX3` explicit stage gating (`IN_PREFILL` / `IN_THINK` / `IN_ANSWER`) & cross-layer consensus**, embedded **`BOP1` probes**, continuous-batching **`BRL1` (`BatchLowRankExecutor` + `LowRankRuntime`)**, **TP > 1 rank-0 coefficient authority broadcast**, fixed-address CUDA Graph buffers, and generic HuggingFace `attach_hf_layers()` (including Gemma 2/3 sandwich post-norms).
+- [`beryl_triton/sidecar.py`](beryl_triton/sidecar.py), [`beryl_triton/lowrank.py`](beryl_triton/lowrank.py) & [`beryl_triton/hf_runtime.py`](beryl_triton/hf_runtime.py):
+  - `BGATable`, `load_bga_tensor`, and `BGARuntimeSidecar` supporting up to **8 axes**, **norm-preserving spherical geodesic rotation**, **`BGX3` explicit stage gating (`IN_PREFILL` / `IN_THINK` / `IN_ANSWER`) & cross-layer consensus**, embedded **`BOP1` probes**, continuous-batching **`BRL1` (`BatchLowRankExecutor` + `LowRankRuntime`)**, **CUDA-Graph-safe hot reload (`maybe_reload()`)**, **TP > 1 rank-0 coefficient authority broadcast**, fixed-address CUDA Graph buffers, and unified HuggingFace **`attach_hf_model()`** (`model.generate()` lifecycle for `BGA3` + `BOP1` + `BRL1`, including Gemma 2/3 sandwich post-norms and VLM layers).
 - [`beryl_triton/sglang_protocol.py`](beryl_triton/sglang_protocol.py):
   - Pure-Python (zero-PyTorch) startup validation, fail-closed ASGI middleware (`X-Beryl-Gate` + strict integer `beryl_gate`), stage-sensitivity-aware `RadixCache` salt codec, and batch token-gate / `BRL1` row expansion.
 - [`beryl_triton/sglang_telemetry.py`](beryl_triton/sglang_telemetry.py):
@@ -25,7 +25,9 @@ Engine-agnostic fused Triton + PyTorch sidecar for BGA v1 / v2 / v3 (`BGX3`) wit
 ## Quick Usage with SGLang
 
 ```bash
-PYTHONPATH=/path/to/beryl/backends/triton:/path/to/beryl/python \
+pip install -e . -e backends/triton
+
+# Auto-activated via installed .pth hook (no PYTHONPATH needed when installed)
 BERYL_BGA_PATH=/path/to/sidecar.bga \
 BERYL_PER_REQUEST=1 \
 python -m sglang.launch_server --model-path <model>

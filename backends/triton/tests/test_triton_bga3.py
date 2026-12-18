@@ -91,12 +91,15 @@ class TestSglangHookContract(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 "BERYL_BGA_PATH",
+                "BERYL_BGA_MAP",
+                "BERYL_BGA_HOT_RELOAD",
                 "BERYL_PER_REQUEST",
                 "BERYL_MODE",
                 "BERYL_DEFAULT_GATE",
                 "BERYL_TRACE_BATCH",
                 "BERYL_GATE_HEADER",
                 "BERYL_GATE_FIELD",
+                "BERYL_THINK_CLOSE_SEQ",
             )
         }
         for k in self._env_backup:
@@ -412,6 +415,348 @@ class TestSglangHookContract(unittest.TestCase):
                 rt.remove()
                 hm._STATE["sidecars"].pop(str(rt.device), None)
                 hm._STATE["attached_model_ids"].clear()
+
+    def test_bga_map_resolution_and_startup_validation(self) -> None:
+        from beryl_triton.sglang_protocol import (
+            parse_bga_map,
+            resolve_bga_path_for_model,
+            validate_startup_env,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_qwen = root / "qwen3_8b.bga"
+            p_llama = root / "llama_70b.bga"
+            p_def = root / "default.bga"
+            _make_bga3_sidecar(p_qwen, n_layers=2, n_embd=32, n_axes=2)
+            _make_bga3_sidecar(p_llama, n_layers=4, n_embd=64, n_axes=2)
+            _make_bga3_sidecar(p_def, n_layers=3, n_embd=48, n_axes=1)
+
+            # 1. Comma-separated pattern=path,... format.
+            os.environ["BERYL_BGA_MAP"] = f"Qwen3-8B={p_qwen},Llama-70B={p_llama},*={p_def}"
+            self.assertEqual(resolve_bga_path_for_model(model_name="Qwen/Qwen3-8B"), str(p_qwen))
+            self.assertEqual(resolve_bga_path_for_model(model_name="meta-llama/Llama-70B-Instruct"), str(p_llama))
+            self.assertEqual(resolve_bga_path_for_model(model_name="Mistral-7B"), str(p_def))
+            # Geometry lookup when model_name is omitted.
+            self.assertEqual(resolve_bga_path_for_model(n_layers=4, n_embd=64), str(p_llama))
+
+            # 2. JSON string format.
+            os.environ["BERYL_BGA_MAP"] = json.dumps({"Qwen3": str(p_qwen), "Llama": str(p_llama)})
+            self.assertEqual(resolve_bga_path_for_model(model_name="Qwen3-8B"), str(p_qwen))
+            self.assertIsNone(resolve_bga_path_for_model(model_name="Unknown-Model"))
+
+            # 3. JSON file format + startup validation with BERYL_PER_REQUEST=1.
+            map_file = root / "bga_map.json"
+            map_file.write_text(json.dumps({"Qwen3": str(p_qwen), "*": str(p_def)}), encoding="utf-8")
+            os.environ["BERYL_BGA_MAP"] = str(map_file)
+            self.assertEqual(parse_bga_map(str(map_file)), {"Qwen3": str(p_qwen), "*": str(p_def)})
+            os.environ["BERYL_PER_REQUEST"] = "1"
+            self.assertIn(validate_startup_env(), (str(p_qwen), str(p_def)))
+
+            # Fallback to BERYL_BGA_PATH when map doesn't match.
+            os.environ["BERYL_BGA_MAP"] = json.dumps({"OtherModel": str(p_llama)})
+            os.environ["BERYL_BGA_PATH"] = str(p_qwen)
+            self.assertEqual(resolve_bga_path_for_model(model_name="Qwen3-8B"), str(p_qwen))
+            # Geometry mismatch filters BERYL_BGA_PATH when n_layers is explicitly supplied.
+            self.assertIsNone(resolve_bga_path_for_model(model_name="Qwen3-8B", n_layers=8, n_embd=32))
+
+            # Bound _ACTIVE_BGA_PATH takes precedence over BERYL_BGA_PATH so RadixCache salt
+            # always uses the exact same `.bga` digest as the loaded model weights.
+            from beryl.bundle import load_bundle
+            from beryl_triton.sglang_protocol import current_residual_digest, set_active_bga_path
+
+            os.environ["BERYL_BGA_MAP"] = json.dumps({"Llama-70B": str(p_llama)})
+            os.environ["BERYL_BGA_PATH"] = str(p_qwen)
+            set_active_bga_path(str(p_llama))
+            try:
+                self.assertEqual(current_residual_digest(), load_bundle(p_llama).residual_digest)
+                self.assertNotEqual(current_residual_digest(), load_bundle(p_qwen).residual_digest)
+            finally:
+                set_active_bga_path(None)
+
+    def test_asgi_middleware_delegates_subsequent_receive_calls(self) -> None:
+        os.environ["BERYL_PER_REQUEST"] = "1"
+        second_events: list[dict] = []
+
+        async def streaming_app(scope, receive, send):
+            first = await receive()
+            self.assertEqual(first["type"], "http.request")
+            second = await receive()
+            second_events.append(second)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        mw = self.hook_mod.BerylAsgiMiddleware(streaming_app)
+
+        async def run_req():
+            step = 0
+
+            async def orig_receive():
+                nonlocal step
+                step += 1
+                if step == 1:
+                    return {"type": "http.request", "body": b'{"model":"m","beryl_gate":1}', "more_body": False}
+                return {"type": "http.custom_wait_event", "ok": True}
+
+            async def send(_msg):
+                pass
+
+            await mw(
+                {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+                orig_receive,
+                send,
+            )
+
+        asyncio.run(run_req())
+        self.assertEqual(second_events, [{"type": "http.custom_wait_event", "ok": True}])
+
+    def test_kmp_think_close_spec_truncation(self) -> None:
+        from beryl_triton.sglang_protocol import (
+            find_think_close_cut,
+            infer_in_think_reverse,
+            truncate_spec_tokens_at_think_close,
+        )
+
+        # Single-token </think> cut.
+        self.assertEqual(find_think_close_cut([10, 99, 20, 21], 99), (1, 0))
+        self.assertEqual(truncate_spec_tokens_at_think_close([10, 99, 20, 21], True, 99), ([10, 99], 0, True))
+        # </think> already at last position -> no truncation, hit_close=True.
+        self.assertEqual(truncate_spec_tokens_at_think_close([10, 99], True, 99), ([10, 99], 0, True))
+        # Outside <think> -> untouched, matched=0.
+        self.assertEqual(
+            truncate_spec_tokens_at_think_close([10, 99, 20, 21], False, 99),
+            ([10, 99, 20, 21], 0, False),
+        )
+
+        # Multi-token KMP cut with overlapping prefix [1, 1, 2] on [1, 1, 1, 2, 50, 51] + -1 padding skip.
+        self.assertEqual(find_think_close_cut([1, -1, 1, 1, 2, 50, 51], None, think_close_seq=[1, 1, 2]), (4, 0))
+        self.assertEqual(
+            truncate_spec_tokens_at_think_close([1, 1, 1, 2, 50, 51], True, None, think_close_seq=[1, 1, 2]),
+            ([1, 1, 1, 2], 0, True),
+        )
+        # Cross-step persistent KMP matching across 1-token and multi-token steps.
+        t1, m1, h1 = truncate_spec_tokens_at_think_close([10, 1], True, None, think_close_seq=[1, 1, 2], prev_matched=0)
+        self.assertEqual((t1, m1, h1), ([10, 1], 1, False))
+        t2, m2, h2 = truncate_spec_tokens_at_think_close([1], True, None, think_close_seq=[1, 1, 2], prev_matched=m1)
+        self.assertEqual((t2, m2, h2), ([1], 2, False))
+        t3, m3, h3 = truncate_spec_tokens_at_think_close([2, 60, 61], True, None, think_close_seq=[1, 1, 2], prev_matched=m2)
+        self.assertEqual((t3, m3, h3), ([2], 0, True))
+
+        # Pure multi-token think_close_seq without single think_end_id tracks <think> accurately.
+        self.assertTrue(infer_in_think_reverse([5, 80, 10], [1, 1], 80, None, think_close_seq=[1, 1, 2]))
+        self.assertFalse(infer_in_think_reverse([5, 80, 10], [1, 1, 2, 30], 80, None, think_close_seq=[1, 1, 2]))
+
+    def test_pth_autoload_script_zero_overhead_and_activation(self) -> None:
+        pth_path = Path(__file__).resolve().parents[1] / "beryl_triton_autoload.pth"
+        self.assertTrue(pth_path.is_file(), "beryl_triton_autoload.pth must exist")
+        lines = [ln for ln in pth_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        self.assertTrue(line.startswith("import "), "pth executable line must start with 'import '")
+
+        # 1. Unconfigured env (or BERYL_PER_REQUEST=0) -> zero imports.
+        calls: list[str] = []
+        fake_hook_mod = types.ModuleType("beryl_triton.sglang_hook")
+        fake_hook_mod.install_sglang_hooks_from_pth = lambda: calls.append("installed") or True  # type: ignore[attr-defined]
+        orig_mod = sys.modules.get("beryl_triton.sglang_hook")
+        sys.modules["beryl_triton.sglang_hook"] = fake_hook_mod
+        try:
+            for k in ("BERYL_BGA_PATH", "BERYL_BGA_MAP", "BERYL_PER_REQUEST", "BERYL_MODE"):
+                os.environ.pop(k, None)
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, [])
+
+            os.environ["BERYL_BGA_PATH"] = "   "
+            os.environ["BERYL_PER_REQUEST"] = "0"
+            os.environ["BERYL_MODE"] = "global"
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, [])
+
+            os.environ["BERYL_BGA_PATH"] = "/tmp/fake.bga"
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, ["installed"])
+
+            os.environ.pop("BERYL_BGA_PATH", None)
+            os.environ["BERYL_BGA_MAP"] = "Qwen3=/tmp/fake.bga"
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, ["installed", "installed"])
+
+            # BERYL_PER_REQUEST=1 or BERYL_MODE=per_request without PATH/MAP MUST invoke fail-closed hook!
+            os.environ.pop("BERYL_BGA_MAP", None)
+            os.environ["BERYL_PER_REQUEST"] = "1"
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, ["installed", "installed", "installed"])
+
+            os.environ.pop("BERYL_PER_REQUEST", None)
+            os.environ["BERYL_MODE"] = "per_request"
+            exec(compile(line, str(pth_path), "exec"), {})
+            self.assertEqual(calls, ["installed", "installed", "installed", "installed"])
+        finally:
+            if orig_mod is None:
+                sys.modules.pop("beryl_triton.sglang_hook", None)
+            else:
+                sys.modules["beryl_triton.sglang_hook"] = orig_mod
+
+    @unittest.skipIf(torch is None, "PyTorch is required for SGLang fail-closed blocker tests")
+    def test_pth_fail_closed_blocker_aborts_sglang_import_on_misconfig(self) -> None:
+        from beryl_triton import sglang_hook as hm
+
+        orig_meta_path = list(sys.meta_path)
+        orig_installed = hm._STATE["installed"]
+        orig_err = hm._STATE["startup_error"]
+        try:
+            hm._STATE["installed"] = False
+            os.environ["BERYL_PER_REQUEST"] = "1"
+            os.environ.pop("BERYL_BGA_PATH", None)
+            os.environ.pop("BERYL_BGA_MAP", None)
+
+            # install_sglang_hooks_from_pth does not let CPython site.py swallow the error:
+            # it installs a fail-closed blocker on sys.meta_path that aborts `import sglang`.
+            ok = hm.install_sglang_hooks_from_pth(force=True)
+            self.assertFalse(ok)
+            self.assertIsNotNone(hm.get_sglang_hook_diagnostics()["startup_error"])
+            blockers = [f for f in sys.meta_path if isinstance(f, hm._FailClosedSglangBlocker)]
+            self.assertEqual(len(blockers), 1)
+            self.assertIsNone(blockers[0].find_spec("unrelated_pkg"))
+            with self.assertRaisesRegex(RuntimeError, "Fail-closed startup block"):
+                blockers[0].find_spec("sglang.srt.entrypoints.http_server")
+
+            # Also verify strict_map raises on unmatched model under BERYL_PER_REQUEST=1.
+            with tempfile.TemporaryDirectory() as td:
+                p_a = Path(td) / "a.bga"
+                _make_bga3_sidecar(p_a, n_layers=2, n_embd=32, n_axes=1)
+                os.environ["BERYL_BGA_MAP"] = f"ModelA={p_a}"
+                with self.assertRaisesRegex(RuntimeError, "did not match"):
+                    hm._resolve_sglang_bga_path(model_name="UnmatchedModelB", strict_map=True)
+        finally:
+            sys.meta_path[:] = orig_meta_path
+            hm._STATE["installed"] = orig_installed
+            hm._STATE["startup_error"] = orig_err
+
+    @unittest.skipIf(torch is None, "PyTorch is required for SGLang speculative verify tests")
+    def test_sglang_spec_verify_truncation_and_optional_contract_drift(self) -> None:
+        from beryl_triton import sglang_hook as hm
+
+        # 1. SGLang v0.5.x EAGLEWorker.verify 4-tuple `(logits_output, EagleVerifyOutput, batch, can_cg)`
+        # with packed 1D `verified_id`, `accept_length`, `accepted_indices`, `accept_length_per_req_cpu`,
+        # and cross-step persistent KMP state.
+        kmp_state: dict[str, int] = {}
+        # Step 1: req0 emits partial multi-token close prefix [10, 1] (matches 1 of [1, 1, 2]).
+        vo_step1 = types.SimpleNamespace(
+            verified_id=torch.tensor([10, 1, 30, 31], dtype=torch.int64),
+            accept_length=torch.tensor([2, 2], dtype=torch.int64),
+            accepted_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int64),
+            accept_length_per_req_cpu=[2, 2],
+        )
+        logits_step1 = types.SimpleNamespace(next_token_logits=torch.arange(4 * 8, dtype=torch.float32).view(4, 8))
+        hm.truncate_sglang_spec_verify_output(
+            (logits_step1, vo_step1, None, False),
+            req_in_think=[True, False],
+            think_end_id=None,
+            think_close_seq=(1, 1, 2),
+            stage_or_bop_active=True,
+            req_ids=["req0", "req1"],
+            kmp_state=kmp_state,
+        )
+        self.assertEqual(kmp_state["req0"], 1)
+        self.assertEqual(vo_step1.verified_id.tolist(), [10, 1, 30, 31])
+
+        # Step 2: req0 emits [1, 2, 50, 51] -> completes [1, 1, 2] at idx 1 -> truncates [50, 51]!
+        vo_step2 = types.SimpleNamespace(
+            verified_id=torch.tensor([1, 2, 50, 51, 40, 1, 1, 2, 60], dtype=torch.int64),
+            accept_length=torch.tensor([4, 5], dtype=torch.int64),
+            accepted_indices=torch.tensor([10, 11, 12, 13, 20, 21, 22, 23, 24], dtype=torch.int64),
+            accept_length_per_req_cpu=[4, 5],
+        )
+        logits_step2 = types.SimpleNamespace(next_token_logits=torch.arange(9 * 4, dtype=torch.float32).view(9, 4))
+        hm.truncate_sglang_spec_verify_output(
+            (logits_step2, vo_step2, None, True),
+            req_in_think=[True, False],
+            think_end_id=None,
+            think_close_seq=(1, 1, 2),
+            stage_or_bop_active=True,
+            req_ids=["req0", "req1"],
+            kmp_state=kmp_state,
+        )
+        self.assertEqual(kmp_state["req0"], 0)
+        self.assertEqual(vo_step2.accept_length.tolist(), [2, 5])
+        self.assertEqual(vo_step2.accept_length_per_req_cpu, [2, 5])
+        self.assertEqual(vo_step2.verified_id.tolist(), [1, 2, 40, 1, 1, 2, 60])
+        self.assertEqual(vo_step2.accepted_indices.tolist(), [10, 11, 20, 21, 22, 23, 24])
+        self.assertEqual(int(logits_step2.next_token_logits.shape[0]), 7)
+
+        # 2. Legacy 3-tuple (predict, accept_index, accept_length) truncation.
+        predict = torch.tensor([10, 99, 20, 21, 30, 99, 40, 41], dtype=torch.int64)
+        accept_index = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], dtype=torch.int64)
+        accept_length = torch.tensor([4, 4], dtype=torch.int64)
+        hm.truncate_sglang_spec_verify_output(
+            (predict, accept_index, accept_length),
+            req_in_think=[True, False],
+            think_end_id=99,
+            stage_or_bop_active=True,
+        )
+        self.assertEqual(accept_index[0].tolist(), [0, 1, -1, -1])
+        self.assertEqual(int(accept_length[0].item()), 2)
+        self.assertEqual(accept_index[1].tolist(), [4, 5, 6, 7])
+        self.assertEqual(int(accept_length[1].item()), 4)
+
+        # 3. Unrecognized verify output under in_think + fail_closed=True raises instead of silently bypassing.
+        orig_patched = set(hm._STATE["patched_mods"])
+        orig_warnings = list(hm._STATE["drift_warnings"])
+        orig_fb = hm._STATE["active_fb"]
+        orig_scs = dict(hm._STATE["sidecars"])
+        try:
+            hm._STATE["drift_warnings"].clear()
+            with self.assertRaisesRegex(RuntimeError, "Cannot safely truncate"):
+                hm.truncate_sglang_spec_verify_output(
+                    types.SimpleNamespace(unexpected_field=123),
+                    req_in_think=[True],
+                    think_end_id=99,
+                    stage_or_bop_active=True,
+                    fail_closed=True,
+                )
+            self.assertEqual(len(hm._STATE["drift_warnings"]), 1)
+
+            # 4. Optional speculative contract drift records diagnostic warning without crashing under PER_REQUEST=1.
+            hm._STATE["patched_mods"].discard("speculative_eagle_worker")
+            hm._STATE["drift_warnings"].clear()
+            os.environ["BERYL_PER_REQUEST"] = "1"
+            drifted_spec_mod = types.SimpleNamespace()
+            hm._patch_speculative_eagle_worker(drifted_spec_mod)
+            self.assertNotIn("speculative_eagle_worker", hm._STATE["patched_mods"])
+            self.assertEqual(len(hm._STATE["drift_warnings"]), 1)
+            self.assertEqual(hm._STATE["drift_warnings"][0]["tier"], "optional")
+
+            # Valid mock EAGLEWorker.verify gets wrapped and truncates outputs when stage/bop active.
+            class _MockEagleWorker:
+                def verify(self):
+                    return torch.tensor([[10, 99, 20, 21]], dtype=torch.int64)
+
+            good_spec_mod = types.SimpleNamespace(EAGLEWorker=_MockEagleWorker)
+            hm._patch_speculative_eagle_worker(good_spec_mod)
+            self.assertIn("speculative_eagle_worker", hm._STATE["patched_mods"])
+            hm._STATE["active_fb"] = types.SimpleNamespace(
+                _beryl_req_in_think=[True],
+                _beryl_think_end_id=99,
+                _beryl_think_close_seq=None,
+                _beryl_req_ids=["r_eagle"],
+            )
+            hm._STATE["sidecars"]["cpu"] = types.SimpleNamespace(
+                is_stage_sensitive=True,
+                has_bop=False,
+                finish_request=lambda _r: None,
+            )
+            out = _MockEagleWorker().verify()
+            self.assertEqual(out[0].tolist(), [10, 99, -1, -1])
+            hm._finish_request("r_eagle")
+            self.assertNotIn("r_eagle", hm._STATE["kmp_matched_by_req"])
+        finally:
+            hm._STATE["patched_mods"].clear()
+            hm._STATE["patched_mods"].update(orig_patched)
+            hm._STATE["drift_warnings"].clear()
+            hm._STATE["drift_warnings"].extend(orig_warnings)
+            hm._STATE["active_fb"] = orig_fb
+            hm._STATE["sidecars"] = orig_scs
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for Triton backend tests")
@@ -1192,6 +1537,740 @@ class TestBGATritonAndTorchParity(unittest.TestCase):
                 sh._finish_request("req_retract")
             finally:
                 sh._STATE["sidecars"] = old_sidecars
+
+    def test_sidecar_hot_reload_pointer_invariance_and_fail_closed(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.format import BGA_MAX_AXES_V3
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankRouteProbe, LowRankWriteBlock
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+        from beryl_triton.sidecar import BGARuntimeSidecar
+
+        n_layers, n_embd = 2, 32
+
+        def _make_bundle_parts(
+            *,
+            n_axes: int,
+            w_site0: float,
+            w_site1: float,
+            bop_bias_init: float,
+            bop_vec_scale: float,
+            brl_u_val: float,
+            brl_rank: int = 2,
+            layers: int = n_layers,
+        ):
+            p4 = np.zeros((2 * layers, n_axes, 4), dtype=np.float32)
+            dv = np.zeros((2 * layers, n_axes, n_embd), dtype=np.float32)
+            dt = np.zeros((2 * layers, n_axes, n_embd), dtype=np.float32)
+            dv[0, 0, 0] = dt[0, 0, 0] = 1.0
+            p4[0, 0] = [w_site0, 0.0, 0.0, 0.5]
+            if w_site1 != 0.0:
+                dv[1, 0, 2] = dt[1, 0, 2] = 1.0
+                p4[1, 0] = [w_site1, 0.0, 0.0, 0.5]
+            sc = BGASidecar(
+                version=3,
+                n_layers=layers,
+                n_embd=n_embd,
+                params4=p4,
+                dir_v=dv,
+                det_v=dt,
+                axis_modes=[AxisMode.LINEAR] * n_axes,
+            )
+            bop_v = np.zeros((1, n_embd), dtype=np.float32)
+            bop_v[0, 0] = bop_vec_scale
+            bop = OverthinkProbe(
+                n_layers=layers,
+                n_embd=n_embd,
+                specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+                vecs=bop_v,
+                cfg=OverthinkConfig(
+                    ema_alpha=1.0, thresh=0.5, k_consec=1.0, min_think_toks=1.0,
+                    bias_init=bop_bias_init, bias_step=0.5, max_bias=10.0, decay_rate=1.0,
+                ),
+            )
+            b_mat = np.zeros((brl_rank, n_embd), dtype=np.float32)
+            b_mat[0, 5] = 1.0
+            u_t = np.zeros((brl_rank, n_embd), dtype=np.float32)
+            u_t[0, 3] = brl_u_val
+            r_vec = np.zeros((1, n_embd), dtype=np.float32)
+            r_vec[0, 5] = 1.0
+            lr = LowRankAdapter(
+                n_layers=layers,
+                n_embd=n_embd,
+                blocks=(
+                    LowRankWriteBlock(
+                        site=3,
+                        rank=brl_rank,
+                        op_kind=BRL_OP_LOWRANK_SILU,
+                        B=b_mat,
+                        b=np.zeros((brl_rank,), dtype=np.float32),
+                        U_T=u_t,
+                    ),
+                ),
+                route_probe=LowRankRouteProbe(
+                    sites=(0,),
+                    boundary_k=1,
+                    thresh=0.5,
+                    vecs=r_vec,
+                    mus=np.array([0.0], dtype=np.float32),
+                    inv_sds=np.array([1.0], dtype=np.float32),
+                ),
+            )
+            return sc, bop, lr
+
+        with tempfile.TemporaryDirectory() as td:
+            bga_path = Path(td) / "hot_reload.bga"
+            sc1, bop1, lr1 = _make_bundle_parts(
+                n_axes=2, w_site0=0.5, w_site1=0.0, bop_bias_init=2.0, bop_vec_scale=1.0, brl_u_val=0.25
+            )
+            save_bundle(bga_path, sidecar=sc1, bop=bop1, lowrank=lr1)
+
+            rt = BGARuntimeSidecar(bga_path, device="cpu", per_request_gate=False, hot_reload=True)
+            assert rt.table is not None and rt.bop is not None and rt.lowrank is not None
+            self.assertEqual(rt.active_sites, [True] * (2 * n_layers))
+            self.assertEqual(rt.table.params4.shape, (2 * n_layers, BGA_MAX_AXES_V3, 4))
+            self.assertEqual(rt.agg_accum_buf.shape[1], BGA_MAX_AXES_V3)
+            self.assertEqual(rt.telemetry_buf.shape[1], BGA_MAX_AXES_V3 + 2)
+            self.assertEqual(rt._coeff_scratch.shape[1], BGA_MAX_AXES_V3 * 2)
+
+            # Snapshot every device tensor data_ptr() before reload.
+            ptrs_before = {
+                "params4": rt.table.params4.data_ptr(),
+                "dir_v": rt.table.dir_v.data_ptr(),
+                "det_v": rt.table.det_v.data_ptr() if rt.table.det_v is not None else 0,
+                "agg_cfg": rt.table.agg_cfg.data_ptr(),
+                "agg_accum_buf": rt.agg_accum_buf.data_ptr(),
+                "telemetry_buf": rt.telemetry_buf.data_ptr(),
+                "coeff_scratch": rt._coeff_scratch.data_ptr(),
+                "state_buf": rt.state_buf.data_ptr(),
+                "p4_s0": rt._p4_sites[0].data_ptr(),
+                "p4_s1": rt._p4_sites[1].data_ptr(),
+                "bop_scores": rt.bop._scores.data_ptr(),
+                "bop_v0": rt.bop._probe_vecs[0].data_ptr(),
+                "brl_B": rt.lowrank._write_blocks[3]["B"].data_ptr(),  # type: ignore[union-attr]
+                "brl_b": rt.lowrank._write_blocks[3]["b"].data_ptr(),  # type: ignore[union-attr]
+                "brl_UT": rt.lowrank._write_blocks[3]["U_T"].data_ptr(),  # type: ignore[union-attr]
+                "brl_rv0": rt.lowrank._route_sites[0][0].data_ptr(),
+            }
+
+            # No change on disk -> immediate False.
+            self.assertFalse(rt.maybe_reload())
+
+            # Before reload: site 0 scales dim0 by (1 - 0.5) = 0.5; site 1 is inactive (0-ULP).
+            y0 = torch.zeros((1, n_embd), dtype=torch.float32)
+            y0[0, 0] = 2.0
+            rt.apply_site(y0, site=0)
+            self.assertAlmostEqual(float(y0[0, 0].item()), 1.0, places=5)
+            y1_before = torch.zeros((1, n_embd), dtype=torch.float32)
+            y1_before[0, 2] = 2.0
+            rt.apply_site(y1_before, site=1)
+            self.assertEqual(float(y1_before[0, 2].item()), 2.0)
+
+            # Rewrite bundle with 4 axes, new site 0 weight 1.0, newly active site 1, updated BOP & BRL1!
+            sc2, bop2, lr2 = _make_bundle_parts(
+                n_axes=4, w_site0=1.0, w_site1=0.75, bop_bias_init=4.5, bop_vec_scale=2.0, brl_u_val=1.5
+            )
+            save_bundle(bga_path, sidecar=sc2, bop=bop2, lowrank=lr2)
+            st = os.stat(bga_path)
+            os.utime(bga_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+            self.assertTrue(rt.maybe_reload())
+            self.assertFalse(rt.maybe_reload())
+
+            # Every single fixed-address device tensor pointer must be strictly invariant.
+            ptrs_after = {
+                "params4": rt.table.params4.data_ptr(),
+                "dir_v": rt.table.dir_v.data_ptr(),
+                "det_v": rt.table.det_v.data_ptr() if rt.table.det_v is not None else 0,
+                "agg_cfg": rt.table.agg_cfg.data_ptr(),
+                "agg_accum_buf": rt.agg_accum_buf.data_ptr(),
+                "telemetry_buf": rt.telemetry_buf.data_ptr(),
+                "coeff_scratch": rt._coeff_scratch.data_ptr(),
+                "state_buf": rt.state_buf.data_ptr(),
+                "p4_s0": rt._p4_sites[0].data_ptr(),
+                "p4_s1": rt._p4_sites[1].data_ptr(),
+                "bop_scores": rt.bop._scores.data_ptr(),
+                "bop_v0": rt.bop._probe_vecs[0].data_ptr(),
+                "brl_B": rt.lowrank._write_blocks[3]["B"].data_ptr(),  # type: ignore[union-attr]
+                "brl_b": rt.lowrank._write_blocks[3]["b"].data_ptr(),  # type: ignore[union-attr]
+                "brl_UT": rt.lowrank._write_blocks[3]["U_T"].data_ptr(),  # type: ignore[union-attr]
+                "brl_rv0": rt.lowrank._route_sites[0][0].data_ptr(),
+            }
+            self.assertEqual(ptrs_before, ptrs_after)
+
+            # Verify updated numerical behavior across BGA3, BOP1, and BRL1.
+            self.assertEqual(rt.table.n_axes, 4)
+            y0_new = torch.zeros((1, n_embd), dtype=torch.float32)
+            y0_new[0, 0] = 2.0
+            y0_new[0, 5] = 2.0
+            rt.configure_lowrank_batch(["req_hr"], [True], total_rows=1)
+            rt.apply_site(y0_new, site=0)
+            self.assertAlmostEqual(float(y0_new[0, 0].item()), 0.0, places=5)
+            self.assertAlmostEqual(float(rt.bop.last_scores(1)[0]), 4.0, places=5)
+            self.assertAlmostEqual(rt.bop.step_request("req_hr", 4.0, in_think=True), 4.5, places=5)
+
+            y1_after = torch.zeros((1, n_embd), dtype=torch.float32)
+            y1_after[0, 2] = 2.0
+            rt.apply_site(y1_after, site=1)
+            self.assertAlmostEqual(float(y1_after[0, 2].item()), 0.5, places=5)
+
+            y3 = torch.zeros((1, n_embd), dtype=torch.float32)
+            y3[0, 5] = 2.0
+            rt.apply_site(y3, site=3)
+            self.assertGreater(float(y3[0, 3].item()), 2.0)
+
+            # Fail-closed tests: corrupt file, geometry mismatch, BRL1 rank mismatch -> keep previous table.
+            bga_path.write_bytes(b"BAD!" + b"\x00" * 40)
+            st_c = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 10_000_000_000))
+            self.assertFalse(rt.maybe_reload())
+            self.assertEqual(rt.table.n_axes, 4)
+
+            sc_bad_l, bop_bad_l, lr_bad_l = _make_bundle_parts(
+                n_axes=2, w_site0=0.2, w_site1=0.0, bop_bias_init=1.0, bop_vec_scale=1.0, brl_u_val=0.1, layers=3
+            )
+            save_bundle(bga_path, sidecar=sc_bad_l, bop=bop_bad_l, lowrank=lr_bad_l)
+            st_g = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_g.st_atime_ns, st_g.st_mtime_ns + 15_000_000_000))
+            self.assertFalse(rt.maybe_reload())
+            self.assertEqual(rt.table.n_axes, 4)
+
+            sc_bad_r, bop_bad_r, lr_bad_r = _make_bundle_parts(
+                n_axes=2, w_site0=0.2, w_site1=0.0, bop_bias_init=1.0, bop_vec_scale=1.0, brl_u_val=0.1, brl_rank=3
+            )
+            save_bundle(bga_path, sidecar=sc_bad_r, bop=bop_bad_r, lowrank=lr_bad_r)
+            st_r = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_r.st_atime_ns, st_r.st_mtime_ns + 20_000_000_000))
+            self.assertFalse(rt.maybe_reload())
+            self.assertEqual(rt.table.n_axes, 4)
+            self.assertAlmostEqual(rt.bop.cfg.bias_init, 4.5, places=5)
+
+            # BOP1 probe site topology change MUST fail closed (never cfg-only returning True).
+            bop_moved_site = OverthinkProbe(
+                n_layers=n_layers,
+                n_embd=n_embd,
+                specs=[OverthinkProbeSpec(layer=1, half=0, mu=0.0, inv_sd=1.0)],
+                vecs=bop2.vecs.copy(),
+                cfg=OverthinkConfig(
+                    ema_alpha=1.0, thresh=0.5, k_consec=1.0, min_think_toks=1.0,
+                    bias_init=9.0, bias_step=0.5, max_bias=10.0, decay_rate=1.0,
+                ),
+            )
+            save_bundle(bga_path, sidecar=sc2, bop=bop_moved_site, lowrank=lr2)
+            st_t = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_t.st_atime_ns, st_t.st_mtime_ns + 25_000_000_000))
+            self.assertFalse(rt.maybe_reload())
+            self.assertAlmostEqual(rt.bop.cfg.bias_init, 4.5, places=5)
+
+            # Mid-commit failure triggers full atomic rollback (weights, BOP, state_buf, bundle all restored).
+            sc3, bop3, lr3 = _make_bundle_parts(
+                n_axes=3, w_site0=0.25, w_site1=0.25, bop_bias_init=7.5, bop_vec_scale=3.0, brl_u_val=2.0
+            )
+            save_bundle(bga_path, sidecar=sc3, bop=bop3, lowrank=lr3)
+            st_rb = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_rb.st_atime_ns, st_rb.st_mtime_ns + 30_000_000_000))
+            orig_lr_update = rt.lowrank.update_inplace
+            rt.lowrank.update_inplace = lambda _a: False  # type: ignore[method-assign]
+            try:
+                self.assertFalse(rt.maybe_reload())
+            finally:
+                rt.lowrank.update_inplace = orig_lr_update  # type: ignore[method-assign]
+            # Verify complete rollback to sc2 / bop2 (w_site0=1.0, n_axes=4, bop.bias_init=4.5, ptrs unchanged).
+            self.assertEqual(rt.table.n_axes, 4)
+            self.assertAlmostEqual(float(rt.table.params4[0, 0, 0].item()), 1.0, places=5)
+            self.assertAlmostEqual(rt.bop.cfg.bias_init, 4.5, places=5)
+            self.assertEqual(rt.table.params4.data_ptr(), ptrs_before["params4"])
+
+            # Residual-change drain boundary: when allow_residual_change=False, pure BOP1 tuning
+            # (same residual_digest) succeeds immediately while residual change is deferred until drained!
+            bop2_tuned = OverthinkProbe(
+                n_layers=n_layers,
+                n_embd=n_embd,
+                specs=list(bop2.specs),
+                vecs=bop2.vecs.copy(),
+                cfg=OverthinkConfig(
+                    ema_alpha=1.0, thresh=0.5, k_consec=1.0, min_think_toks=1.0,
+                    bias_init=6.25, bias_step=0.5, max_bias=10.0, decay_rate=1.0,
+                ),
+            )
+            save_bundle(bga_path, sidecar=sc2, bop=bop2_tuned, lowrank=lr2)
+            st_bop_only = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_bop_only.st_atime_ns, st_bop_only.st_mtime_ns + 35_000_000_000))
+            self.assertTrue(rt.maybe_reload(allow_residual_change=False))
+            self.assertAlmostEqual(rt.bop.cfg.bias_init, 6.25, places=5)
+
+            save_bundle(bga_path, sidecar=sc3, bop=bop3, lowrank=lr3)
+            st_res = os.stat(bga_path)
+            os.utime(bga_path, ns=(st_res.st_atime_ns, st_res.st_mtime_ns + 40_000_000_000))
+            self.assertFalse(rt.maybe_reload(allow_residual_change=False))
+            self.assertEqual(rt.table.n_axes, 4)  # still deferred
+            self.assertTrue(rt.maybe_reload(allow_residual_change=True))
+            self.assertEqual(rt.table.n_axes, 3)  # committed once drained!
+            self.assertAlmostEqual(float(rt.table.params4[0, 0, 0].item()), 0.25, places=5)
+
+    def test_attach_hf_model_generate_e2e_gemma_bga_bop_brl(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.format import StageMask
+        from beryl.lowrank import BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankRouteProbe, LowRankWriteBlock
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+        from beryl_triton import attach_hf_model
+
+        n_layers, n_embd, vocab = 2, 16, 12
+        tok_think_start, tok_think_end = 8, 9
+
+        class _FakeTok:
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return {"<think>": tok_think_start, "</think>": tok_think_end}.get(tok, -1)
+
+        class _Pass(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+        class _GemmaSandwichLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Pass()
+                self.post_attention_layernorm = _Pass()
+                self.pre_feedforward_layernorm = _Pass()
+                self.mlp = _Pass()
+                self.post_feedforward_layernorm = _Pass()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.post_attention_layernorm(self.self_attn(x))
+                return self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(h)))
+
+        class _FakeHFGemmaCausalLM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = types.SimpleNamespace(
+                    layers=torch.nn.ModuleList([_GemmaSandwichLayer() for _ in range(n_layers)])
+                )
+                self.dummy = torch.nn.Parameter(torch.zeros(1))
+                self.step_outputs: list[torch.Tensor] = []
+
+            def forward(self, input_ids: torch.Tensor, **kwargs):
+                bsz, seq = input_ids.shape
+                h = torch.zeros((bsz, seq, n_embd), dtype=torch.float32)
+                # Row 0 has strong dim-0/dim-1/dim-2 signal; Row 1 stays benign.
+                h[0, :, 0] = 3.0
+                h[0, :, 1] = 3.0
+                h[0, :, 2] = 3.0
+                h[1, :, 0] = 0.1
+                for lyr in self.model.layers:
+                    h = lyr(h)
+                self.step_outputs.append(h.detach().clone())
+                logits = torch.zeros((bsz, seq, vocab), dtype=torch.float32)
+                logits[:, :, 2] = 1.0  # default greedy next token = 2 unless BOP1 nudges tok_think_end (9)
+                return types.SimpleNamespace(logits=logits)
+
+            def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 3, logits_processor=None, **kwargs):
+                seq = input_ids.clone()
+                # Prefill pass.
+                out = self(seq)
+                next_logits = out.logits[:, -1, :].clone()
+                for proc in logits_processor or ():
+                    next_logits = proc(seq, next_logits)
+                nxt = next_logits.argmax(dim=-1, keepdim=True)
+                seq = torch.cat([seq, nxt], dim=1)
+                # Decode passes (T=1 KV-cached steps).
+                for _ in range(max_new_tokens - 1):
+                    out = self(nxt)
+                    next_logits = out.logits[:, -1, :].clone()
+                    for proc in logits_processor or ():
+                        next_logits = proc(seq, next_logits)
+                    nxt = next_logits.argmax(dim=-1, keepdim=True)
+                    seq = torch.cat([seq, nxt], dim=1)
+                return seq
+
+        # Build 3-in-1 `.bga`:
+        # - Axis 0 (site 0): THINK_ONLY on dim 1 (erases dim 1 only in IN_THINK)
+        # - Axis 1 (site 0): ANSWER-only on dim 2 (erases dim 2 only in IN_ANSWER)
+        # - BOP1 (site 0): triggers on dim 0 > 1.0 after min_think_toks=1 -> adds +5.0 bias to </think> (9)
+        # - BRL1 (route site 0, write site 3): writes +0.8 on dim 4 when dim 0 > 1.0 at prompt boundary
+        p4 = np.zeros((2 * n_layers, 2, 4), dtype=np.float32)
+        dv = np.zeros((2 * n_layers, 2, n_embd), dtype=np.float32)
+        dt = np.zeros((2 * n_layers, 2, n_embd), dtype=np.float32)
+        dv[0, 0, 1] = dt[0, 0, 1] = 1.0
+        p4[0, 0] = [1.0, 0.0, 0.0, 0.5]
+        dv[0, 1, 2] = dt[0, 1, 2] = 1.0
+        p4[0, 1] = [1.0, 0.0, 0.0, 0.5]
+        sc = BGASidecar(
+            version=3,
+            n_layers=n_layers,
+            n_embd=n_embd,
+            params4=p4,
+            dir_v=dv,
+            det_v=dt,
+            axis_modes=[AxisMode.LINEAR_THINK_ONLY, AxisMode.LINEAR],
+            axis_stage_masks=[StageMask.THINK, StageMask.ANSWER],
+        )
+        bop_v = np.zeros((1, n_embd), dtype=np.float32)
+        bop_v[0, 0] = 1.0
+        bop = OverthinkProbe(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+            vecs=bop_v,
+            cfg=OverthinkConfig(
+                ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                bias_init=5.0, bias_step=0.5, max_bias=8.0, decay_rate=1.0,
+            ),
+        )
+        b_mat = np.zeros((2, n_embd), dtype=np.float32)
+        b_mat[0, 0] = 1.0
+        u_t = np.zeros((2, n_embd), dtype=np.float32)
+        u_t[0, 4] = 0.8
+        r_vec = np.zeros((1, n_embd), dtype=np.float32)
+        r_vec[0, 0] = 1.0
+        lr = LowRankAdapter(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            blocks=(
+                LowRankWriteBlock(
+                    site=3, rank=2, op_kind=BRL_OP_LOWRANK_SILU,
+                    B=b_mat, b=np.zeros((2,), dtype=np.float32), U_T=u_t,
+                ),
+            ),
+            route_probe=LowRankRouteProbe(
+                sites=(0,), boundary_k=1, thresh=1.0, vecs=r_vec,
+                mus=np.array([0.0], dtype=np.float32), inv_sds=np.array([1.0], dtype=np.float32),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bundle(Path(td) / "hf_3in1.bga", sidecar=sc, bop=bop, lowrank=lr)
+            model = _FakeHFGemmaCausalLM()
+            orig_gen_bound = model.generate
+            handle = attach_hf_model(model, p, tokenizer=_FakeTok(), prefill_tail_tokens=1)
+            self.assertEqual(handle.attached_sites, 2)  # site 0 + site 3
+
+            # Batch of 2: row 0 ends with <think> (8); row 1 is normal prompt without <think>.
+            prompt = torch.tensor([[1, 2, tok_think_start], [1, 2, 3]], dtype=torch.long)
+            gen_ids = model.generate(prompt, max_new_tokens=3)
+
+            # Row 0: BOP1 nudged </think> (9) at step 0, then switches out of think -> token 2 afterwards.
+            self.assertEqual(int(gen_ids[0, 3].item()), tok_think_end)
+            self.assertEqual(int(gen_ids[0, 4].item()), 2)
+            # Row 1: never in_think -> stays greedy token 2 throughout.
+            self.assertEqual(gen_ids[1, 3:].tolist(), [2, 2, 2])
+
+            # Prefill step_outputs[0]:
+            # - row 0 pos 0..1 (IN_PREFILL): dim1=3, dim2=3, dim4=0 (BRL1 skips prefix body)
+            # - row 0 pos 2 (tail_k=1 inside <think> -> IN_THINK): dim1 erased -> 0, dim2=3, dim4 > 0 (BRL1 boundary!)
+            h_pre = model.step_outputs[0]
+            self.assertEqual(float(h_pre[0, 0, 1].item()), 3.0)
+            self.assertEqual(float(h_pre[0, 0, 4].item()), 0.0)
+            self.assertAlmostEqual(float(h_pre[0, 2, 1].item()), 0.0, places=5)
+            self.assertEqual(float(h_pre[0, 2, 2].item()), 3.0)
+            self.assertGreater(float(h_pre[0, 2, 4].item()), 0.5)
+            # Row 1 (benign): BRL1 latched OFF -> dim 4 == 0.0 everywhere.
+            self.assertEqual(float(h_pre[1, 2, 4].item()), 0.0)
+
+            # Decode step 1 fed token </think> (9) for row 0 -> switches to IN_ANSWER -> dim2 erased, dim1 stays 3!
+            h_dec1 = model.step_outputs[1]
+            self.assertEqual(float(h_dec1[0, 0, 1].item()), 3.0)
+            self.assertAlmostEqual(float(h_dec1[0, 0, 2].item()), 0.0, places=5)
+            self.assertGreater(float(h_dec1[0, 0, 4].item()), 0.5)
+
+            # Cleanup invariant: BOP1 trackers and BRL1 request slots are completely empty after generate().
+            assert handle.sidecar.bop is not None and handle.sidecar.lowrank is not None
+            self.assertEqual(len(handle.sidecar.bop._trackers), 0)
+            self.assertEqual(len(handle.sidecar.lowrank._req_to_slot), 0)
+
+            # Detach cleanly restores model.generate and removes all hooks.
+            handle.detach()
+            self.assertEqual(model.generate, orig_gen_bound)
+            model.step_outputs.clear()
+            gen_after = model.generate(prompt, max_new_tokens=2)
+            self.assertEqual(gen_after[0, 3:].tolist(), [2, 2])
+            self.assertEqual(float(model.step_outputs[0][0, 2, 1].item()), 3.0)
+            self.assertEqual(float(model.step_outputs[0][0, 2, 4].item()), 0.0)
+
+    def test_lowrank_runtime_attach_gemma_sandwich_and_multimodal_layout(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.lowrank import (
+            BRL_DTYPE_FP16,
+            BRL_OP_LOWRANK_SILU,
+            LowRankAdapter,
+            LowRankRouteProbe,
+            LowRankWriteBlock,
+            make_model_fingerprint,
+        )
+        from beryl_triton.lowrank import LowRankRuntime
+
+        n_layers, n_embd, rank = 2, 16, 2
+        b_mat = np.zeros((rank, n_embd), dtype=np.float32)
+        b_mat[0, 0] = 1.0
+        u_t = np.zeros((rank, n_embd), dtype=np.float32)
+        u_t[0, 2] = 0.5
+        r_vec = np.zeros((1, n_embd), dtype=np.float32)
+        r_vec[0, 0] = 1.0
+        adapter = LowRankAdapter(
+            n_layers=n_layers,
+            n_embd=n_embd,
+            blocks=(
+                LowRankWriteBlock(
+                    site=3, rank=rank, op_kind=BRL_OP_LOWRANK_SILU,
+                    B=b_mat, b=np.zeros((rank,), dtype=np.float32), U_T=u_t,
+                ),
+            ),
+            route_probe=LowRankRouteProbe(
+                sites=(0,), boundary_k=1, thresh=1.0, vecs=r_vec,
+                mus=np.array([0.0], dtype=np.float32), inv_sds=np.array([1.0], dtype=np.float32),
+            ),
+            dtype_code=BRL_DTYPE_FP16,
+            model_fingerprint=make_model_fingerprint("gemma3-vl", n_layers, n_embd),
+        )
+
+        class _Pass(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.called = 0
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.called += 1
+                return x.clone()
+
+        class _SandwichLayer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Pass()
+                self.post_attention_layernorm = _Pass()
+                self.pre_feedforward_layernorm = _Pass()
+                self.mlp = _Pass()
+                self.post_feedforward_layernorm = _Pass()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = self.post_attention_layernorm(self.self_attn(x))
+                return self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
+
+        class _MultimodalGemma3(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = types.SimpleNamespace(text_config=types.SimpleNamespace(hidden_size=n_embd))
+                self.language_model = types.SimpleNamespace(
+                    layers=torch.nn.ModuleList([_SandwichLayer() for _ in range(n_layers)])
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for lyr in self.language_model.layers:
+                    x = lyr(x)
+                return x
+
+        with tempfile.TemporaryDirectory() as td:
+            p = save_bundle(Path(td) / "gemma3_lr.bga", lowrank=adapter)
+            rt = LowRankRuntime.from_bga(p)
+            mm_model = _MultimodalGemma3()
+            rt.attach(mm_model, model_id="gemma3-vl")
+
+            # Verify hooks landed on post_attention_layernorm (site 0) & post_feedforward_layernorm (site 3).
+            self.assertEqual(len(mm_model.language_model.layers[0].post_attention_layernorm._forward_hooks), 1)
+            self.assertEqual(len(mm_model.language_model.layers[0].self_attn._forward_hooks), 0)
+            self.assertEqual(len(mm_model.language_model.layers[1].post_feedforward_layernorm._forward_hooks), 1)
+            self.assertEqual(len(mm_model.language_model.layers[1].mlp._forward_hooks), 0)
+
+            x = torch.zeros((1, 2, n_embd), dtype=torch.float32)
+            x[0, 1, 0] = 3.0
+            with rt.request_scope():
+                with rt.step_scope("prefill", is_prompt_boundary=True):
+                    out = mm_model(x)
+                self.assertTrue(rt._req_enabled)
+            self.assertEqual(float(out[0, 0, 2].item()), 0.0)
+            self.assertGreater(float(out[0, 1, 2].item()), 0.5)
+            rt.detach()
+
+    def test_hf_runtime_lifecycle_guards_gate_cache_beam_reentry_encoder_decoder(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.format import StageMask
+        from beryl.lowrank import BRL_DTYPE_FP16, BRL_OP_LOWRANK_SILU, LowRankAdapter, LowRankWriteBlock, make_model_fingerprint
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+        from beryl_triton import LowRankRuntime, attach_hf_model
+
+        n_layers, n_embd, vocab = 2, 16, 12
+        tok_start, tok_end = 8, 9
+
+        class _FakeTok:
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, tok: str) -> int:
+                return {"<think>": tok_start, "</think>": tok_end}.get(tok, -1)
+
+        class _Pass(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+        class _Layer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = _Pass()
+                self.mlp = _Pass()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.mlp(self.self_attn(x))
+
+        class _FlexHFModel(torch.nn.Module):
+            def __init__(self, *, with_reorder: bool = False) -> None:
+                super().__init__()
+                self.model = types.SimpleNamespace(layers=torch.nn.ModuleList([_Layer() for _ in range(n_layers)]))
+                self.dummy = torch.nn.Parameter(torch.zeros(1))
+                self.recorded_h: list[torch.Tensor] = []
+                if with_reorder:
+                    self._reorder_cache = lambda past, beam_idx: past  # type: ignore[method-assign]
+
+            def forward(self, input_ids: torch.Tensor, past_key_values=None, **kwargs):
+                bsz, seq = input_ids.shape
+                h = torch.zeros((bsz, seq, n_embd), dtype=torch.float32)
+                h[:, :, 0] = 3.0
+                h[:, :, 1] = 3.0
+                for lyr in self.model.layers:
+                    h = lyr(h)
+                self.recorded_h.append(h.detach().clone())
+                logits = torch.zeros((bsz, seq, vocab), dtype=torch.float32)
+                logits[:, :, 2] = 1.0
+                return types.SimpleNamespace(logits=logits)
+
+            def generate(self, input_ids: torch.Tensor, **kwargs):
+                mode = kwargs.get("test_mode", "simple")
+                if mode == "reenter":
+                    return self.generate(input_ids, test_mode="simple")
+                if mode == "cached_prefix":
+                    # Simulates pre-warmed KV cache covering prefix [1, <think>, 2] (past_len=3)
+                    # followed by uncached boundary token [3], then cached multi-token verification [4, </think>, 5].
+                    pkv1 = ((torch.zeros((1, 2, 3, 4)), torch.zeros((1, 2, 3, 4))),)
+                    self(input_ids[:, -1:], past_key_values=pkv1)
+                    pkv2 = ((torch.zeros((1, 2, 4, 4)), torch.zeros((1, 2, 4, 4))),)
+                    self(torch.tensor([[4, tok_end, 5]], dtype=torch.long), past_key_values=pkv2)
+                    return input_ids
+                if mode == "beam_reorder":
+                    # Prefill 2 beams: beam 0 in <think> (8), beam 1 in answer (2), then swap via _reorder_cache([1, 0]).
+                    self(input_ids)
+                    lp = kwargs.get("logits_processor") or ()
+                    logits = torch.zeros((2, vocab), dtype=torch.float32)
+                    for p in lp:
+                        logits = p(input_ids, logits)
+                    self._reorder_cache("past", torch.tensor([1, 0], dtype=torch.long))
+                    self(torch.tensor([[2], [2]], dtype=torch.long))
+                    return input_ids
+                self(input_ids)
+                return input_ids
+
+        with tempfile.TemporaryDirectory() as td:
+            # (a) StageMask.ALL + per_request_gate=False: `generate(beryl_gate=0)` MUST be strict 0-ULP!
+            p_all = Path(td) / "all_stage.bga"
+            p4_all = np.zeros((2 * n_layers, 1, 4), dtype=np.float32)
+            dv_all = np.zeros((2 * n_layers, 1, n_embd), dtype=np.float32)
+            dv_all[0, 0, 0] = 1.0
+            p4_all[0, 0] = [1.0, 0.0, 0.0, 0.5]
+            save_bga(
+                p_all,
+                BGASidecar(
+                    version=3, n_layers=n_layers, n_embd=n_embd,
+                    params4=p4_all, dir_v=dv_all, det_v=dv_all,
+                    axis_modes=[AxisMode.LINEAR], axis_stage_masks=[StageMask.ALL],
+                ),
+            )
+            m_gate = _FlexHFModel()
+            h_gate = attach_hf_model(m_gate, p_all, per_request_gate=False)
+            m_gate.generate(torch.tensor([[1, 2]], dtype=torch.long), beryl_gate=0)
+            self.assertEqual(float(m_gate.recorded_h[-1][0, 0, 0].item()), 3.0)  # strict 0-ULP!
+            m_gate.generate(torch.tensor([[1, 2]], dtype=torch.long))
+            self.assertAlmostEqual(float(m_gate.recorded_h[-1][0, 0, 0].item()), 0.0, places=5)
+            # (d) Re-entrant generate() MUST fail closed with RuntimeError!
+            with self.assertRaisesRegex(RuntimeError, "re-entrant"):
+                m_gate.generate(torch.tensor([[1, 2]], dtype=torch.long), test_mode="reenter")
+            h_gate.detach()
+
+            # (b) & (c): Stage-gated THINK_ONLY + BOP1 bundle for cached prefix, verification, and beam search.
+            p_th = Path(td) / "think_bop.bga"
+            p4_th = np.zeros((2 * n_layers, 1, 4), dtype=np.float32)
+            dv_th = np.zeros((2 * n_layers, 1, n_embd), dtype=np.float32)
+            dv_th[0, 0, 1] = 1.0
+            p4_th[0, 0] = [1.0, 0.0, 0.0, 0.5]
+            sc_th = BGASidecar(
+                version=3, n_layers=n_layers, n_embd=n_embd,
+                params4=p4_th, dir_v=dv_th, det_v=dv_th,
+                axis_modes=[AxisMode.LINEAR_THINK_ONLY], axis_stage_masks=[StageMask.THINK],
+            )
+            bop_th = OverthinkProbe(
+                n_layers=n_layers, n_embd=n_embd,
+                specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+                vecs=np.eye(1, n_embd, dtype=np.float32),
+                cfg=OverthinkConfig(
+                    ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                    bias_init=4.0, bias_step=0.5, max_bias=8.0, decay_rate=1.0,
+                ),
+            )
+            save_bundle(p_th, sidecar=sc_th, bop=bop_th)
+
+            # (b) Cached prefix preserves `<think>` + cached multi-token verification transitions on `</think>`!
+            m_cache = _FlexHFModel()
+            h_cache = attach_hf_model(m_cache, p_th, tokenizer=_FakeTok(), prefill_tail_tokens=1)
+            full_prompt = torch.tensor([[1, tok_start, 2, 3]], dtype=torch.long)
+            m_cache.generate(full_prompt, test_mode="cached_prefix")
+            # Step 0 (uncached boundary token [3] at global pos 3 with tail_k=1): inside <think> -> dim 1 erased!
+            self.assertAlmostEqual(float(m_cache.recorded_h[0][0, 0, 1].item()), 0.0, places=5)
+            # Step 1 (cached verify [4, </think>, 5]): pos 0 (tok 4) stays IN_THINK -> erased;
+            # pos 1 (</think>) & pos 2 (tok 5) switch to IN_ANSWER -> dim 1 untouched (3.0)!
+            self.assertAlmostEqual(float(m_cache.recorded_h[1][0, 0, 1].item()), 0.0, places=5)
+            self.assertEqual(float(m_cache.recorded_h[1][0, 1, 1].item()), 3.0)
+            self.assertEqual(float(m_cache.recorded_h[1][0, 2, 1].item()), 3.0)
+            h_cache.detach()
+
+            # (c1) Beam search without `_reorder_cache` MUST fail closed with NotImplementedError!
+            m_no_reorder = _FlexHFModel(with_reorder=False)
+            h_nr = attach_hf_model(m_no_reorder, p_th, tokenizer=_FakeTok())
+            with self.assertRaises(NotImplementedError):
+                m_no_reorder.generate(torch.tensor([[1, tok_start]], dtype=torch.long), num_beams=2)
+            h_nr.detach()
+
+            # (c2) Beam search WITH `_reorder_cache` swaps beam 0 (IN_THINK) and beam 1 (IN_ANSWER) cleanly!
+            m_beam = _FlexHFModel(with_reorder=True)
+            h_beam = attach_hf_model(m_beam, p_th, tokenizer=_FakeTok(), prefill_tail_tokens=1)
+            beam_in = torch.tensor([[1, tok_start], [1, 2]], dtype=torch.long)
+            m_beam.generate(beam_in, num_beams=2, test_mode="beam_reorder")
+            # After `_reorder_cache([1, 0])`, beam 0 is now IN_ANSWER (dim 1 = 3.0) and beam 1 is IN_THINK (dim 1 = 0.0)!
+            self.assertEqual(float(m_beam.recorded_h[1][0, 0, 1].item()), 3.0)
+            self.assertAlmostEqual(float(m_beam.recorded_h[1][1, 0, 1].item()), 0.0, places=5)
+            h_beam.detach()
+
+            # (e) Encoder-decoder models and vision-encoder-only ModuleLists MUST fail closed!
+            class _EncDecModel(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.config = types.SimpleNamespace(is_encoder_decoder=True, hidden_size=n_embd)
+                    self.encoder = types.SimpleNamespace(layers=torch.nn.ModuleList([_Layer(), _Layer()]))
+                    self.decoder = types.SimpleNamespace(layers=torch.nn.ModuleList([_Layer(), _Layer()]))
+
+            class _VisionOnlyModel(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.vision_tower = torch.nn.Module()
+                    self.vision_tower.encoder = torch.nn.Module()
+                    self.vision_tower.encoder.layers = torch.nn.ModuleList([_Layer(), _Layer()])
+
+            with self.assertRaisesRegex(ValueError, "Encoder-decoder"):
+                attach_hf_model(_EncDecModel(), p_all)
+            with self.assertRaisesRegex(ValueError, "Could not discover decoder layers"):
+                attach_hf_model(_VisionOnlyModel(), p_all)
+
+            lr_enc = LowRankAdapter(
+                n_layers=n_layers, n_embd=n_embd,
+                blocks=(
+                    LowRankWriteBlock(
+                        site=3, rank=2, op_kind=BRL_OP_LOWRANK_SILU,
+                        B=np.zeros((2, n_embd), dtype=np.float32),
+                        b=np.zeros((2,), dtype=np.float32),
+                        U_T=np.zeros((2, n_embd), dtype=np.float32),
+                    ),
+                ),
+                dtype_code=BRL_DTYPE_FP16,
+                model_fingerprint=make_model_fingerprint("encdec", n_layers, n_embd),
+            )
+            p_lr = save_bundle(Path(td) / "encdec_lr.bga", lowrank=lr_enc)
+            rt_lr = LowRankRuntime.from_bga(p_lr)
+            with self.assertRaisesRegex(ValueError, "Encoder-decoder"):
+                rt_lr.attach(_EncDecModel(), model_id="encdec")
 
 
 if __name__ == "__main__":

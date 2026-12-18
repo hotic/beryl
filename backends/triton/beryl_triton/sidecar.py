@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -45,7 +46,7 @@ from beryl_triton.kernels import (
     _next_pow2,
     _spherical_coeffs_torch,
 )
-from beryl_triton.lowrank import BatchLowRankExecutor
+from beryl_triton.lowrank import BatchLowRankExecutor, resolve_decoder_sublayers
 
 if _HAS_TRITON:
     from beryl_triton.kernels import (
@@ -104,7 +105,13 @@ class BGATable:
         return len(self.agg_gates) > 0
 
 
-def _table_from_sidecar(sc: BGASidecar, device: torch.device) -> BGATable:
+def _table_from_sidecar(
+    sc: BGASidecar,
+    device: torch.device,
+    *,
+    cap_axes: int | None = None,
+    allocate_det: bool = False,
+) -> BGATable:
     stage_masks = (
         list(sc.axis_stage_masks)
         if sc.axis_stage_masks is not None
@@ -116,6 +123,23 @@ def _table_from_sidecar(sc: BGASidecar, device: torch.device) -> BGATable:
         bool(sc.active_sites[s] or np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
         for s in range(sc.n_sites)
     ]
+    alloc_axes = max(sc.n_axes, int(cap_axes)) if cap_axes is not None else sc.n_axes
+    if alloc_axes == sc.n_axes and (not allocate_det or sc.det_v is not None):
+        params4_t = torch.from_numpy(sc.params4).to(device).contiguous()
+        dir_t = torch.from_numpy(sc.dir_v).to(device).contiguous()
+        det_t = torch.from_numpy(sc.det_v).to(device).contiguous() if sc.det_v is not None else None
+        agg_t = torch.from_numpy(agg_cfg_np).to(device).contiguous()
+    else:
+        params4_t = torch.zeros((sc.n_sites, alloc_axes, 4), dtype=torch.float32, device=device)
+        params4_t[:, : sc.n_axes, :].copy_(torch.from_numpy(sc.params4).to(device))
+        dir_t = torch.zeros((sc.n_sites, alloc_axes, sc.n_embd), dtype=torch.float32, device=device)
+        dir_t[:, : sc.n_axes, :].copy_(torch.from_numpy(sc.dir_v).to(device))
+        det_t = torch.zeros((sc.n_sites, alloc_axes, sc.n_embd), dtype=torch.float32, device=device)
+        det_src = sc.det_v if (sc.has_det and sc.det_v is not None) else sc.dir_v
+        det_t[:, : sc.n_axes, :].copy_(torch.from_numpy(det_src).to(device))
+        agg_t = torch.zeros((sc.n_sites, alloc_axes, 4), dtype=torch.float32, device=device)
+        agg_t[:, : sc.n_axes, :].copy_(torch.from_numpy(agg_cfg_np).to(device))
+
     return BGATable(
         version=sc.version,
         n_layers=sc.n_layers,
@@ -126,12 +150,34 @@ def _table_from_sidecar(sc: BGASidecar, device: torch.device) -> BGATable:
         axis_modes=list(sc.axis_modes),
         axis_stage_masks=stage_masks,
         agg_gates=list(sc.agg_gates),
-        params4=torch.from_numpy(sc.params4).to(device),
-        dir_v=torch.from_numpy(sc.dir_v).to(device),
-        det_v=torch.from_numpy(sc.det_v).to(device) if sc.det_v is not None else None,
-        agg_cfg=torch.from_numpy(agg_cfg_np).to(device),
+        params4=params4_t,
+        dir_v=dir_t,
+        det_v=det_t,
+        agg_cfg=agg_t,
         active_sites=active,
         residual_digest=sc.residual_digest(),
+    )
+
+
+def _empty_hot_reload_table(n_layers: int, n_embd: int, device: torch.device, cap_axes: int) -> BGATable:
+    """Pre-allocate fixed-address device buffers for a tail-only `.bga` under `hot_reload=True`."""
+    n_sites = 2 * n_layers
+    return BGATable(
+        version=3,
+        n_layers=n_layers,
+        n_embd=n_embd,
+        n_axes=0,
+        flags=0,
+        gen=0,
+        axis_modes=[],
+        axis_stage_masks=[],
+        agg_gates=[],
+        params4=torch.zeros((n_sites, cap_axes, 4), dtype=torch.float32, device=device),
+        dir_v=torch.zeros((n_sites, cap_axes, n_embd), dtype=torch.float32, device=device),
+        det_v=torch.zeros((n_sites, cap_axes, n_embd), dtype=torch.float32, device=device),
+        agg_cfg=torch.zeros((n_sites, cap_axes, 4), dtype=torch.float32, device=device),
+        active_sites=[False] * n_sites,
+        residual_digest="",
     )
 
 
@@ -155,9 +201,18 @@ class BGARuntimeSidecar:
         default_gate: int = int(TokenGate.ENABLE),
         max_gate_tokens: int = 65536,
         telemetry: bool | None = None,
+        hot_reload: bool | None = None,
     ) -> None:
         self.path = str(bga_path)
         self.device = _canonical_device(device)
+        if hot_reload is None:
+            hot_reload = os.environ.get("BERYL_BGA_HOT_RELOAD", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        self.hot_reload = bool(hot_reload)
         self.bundle: BerylBundle = load_bundle(
             bga_path,
             require_stateless=True,
@@ -166,11 +221,27 @@ class BGARuntimeSidecar:
         self.n_embd = self.bundle.n_embd
         self.n_sites = 2 * self.n_layers
         self.max_gate_tokens = max(1024, int(max_gate_tokens))
-        self.table: BGATable | None = (
-            _table_from_sidecar(self.bundle.sidecar, self.device)
-            if self.bundle.sidecar is not None
-            else None
-        )
+
+        if self.hot_reload:
+            self._cap_axes = BGA_MAX_AXES_V3
+            self.table: BGATable | None = (
+                _table_from_sidecar(
+                    self.bundle.sidecar,
+                    self.device,
+                    cap_axes=self._cap_axes,
+                    allocate_det=True,
+                )
+                if self.bundle.sidecar is not None
+                else _empty_hot_reload_table(self.n_layers, self.n_embd, self.device, self._cap_axes)
+            )
+        else:
+            self.table = (
+                _table_from_sidecar(self.bundle.sidecar, self.device)
+                if self.bundle.sidecar is not None
+                else None
+            )
+            self._cap_axes = self.table.n_axes if self.table is not None else 0
+
         self.bop: OverthinkRuntimeSidecar | None = (
             OverthinkRuntimeSidecar(self.bundle.bop, device=self.device, max_tokens=self.max_gate_tokens)
             if self.bundle.bop is not None
@@ -191,39 +262,46 @@ class BGARuntimeSidecar:
 
         self._block_n = _next_pow2(self.n_embd)
         self._num_warps = 8 if self._block_n >= 4096 else 4
-        n_axes = self.table.n_axes if self.table is not None else 0
         self.use_triton = (
             self.table is not None
             and _HAS_TRITON
             and self.device.type == "cuda"
             and os.environ.get("BERYL_USE_TRITON", "1") != "0"
-            and 1 <= n_axes <= BGA_MAX_AXES_V3
+            and 1 <= self._cap_axes <= BGA_MAX_AXES_V3
         )
 
-        self.active_sites: list[bool] = [
-            bool(
-                (self.table is not None and self.table.active_sites[s])
-                or (self.bop is not None and self.bop.site_active(s))
-                or (self.lowrank is not None and self.lowrank.site_active(s))
-            )
-            for s in range(self.n_sites)
-        ]
+        if self.hot_reload:
+            # Expose all 2*L sites as hookable so CUDA Graphs remain stable across reloads.
+            self.active_sites: list[bool] = [True] * self.n_sites
+        else:
+            self.active_sites = [
+                bool(
+                    (self.table is not None and self.table.active_sites[s])
+                    or (self.bop is not None and self.bop.site_active(s))
+                    or (self.lowrank is not None and self.lowrank.site_active(s))
+                )
+                for s in range(self.n_sites)
+            ]
 
         if self.table is not None:
-            self._p4_sites = [self.table.params4[s].contiguous() for s in range(self.n_sites)]
-            self._dir_sites = [self.table.dir_v[s].contiguous() for s in range(self.n_sites)]
+            self._p4_sites = [self.table.params4[s] for s in range(self.n_sites)]
+            self._dir_sites = [self.table.dir_v[s] for s in range(self.n_sites)]
             self._det_sites = (
-                [self.table.det_v[s].contiguous() for s in range(self.n_sites)]
-                if self.table.has_det and self.table.det_v is not None
+                [self.table.det_v[s] for s in range(self.n_sites)]
+                if self.table.det_v is not None and (self.hot_reload or self.table.has_det)
                 else None
             )
-            self._agg_cfg_sites = [self.table.agg_cfg[s].contiguous() for s in range(self.n_sites)]
+            self._agg_cfg_sites = [self.table.agg_cfg[s] for s in range(self.n_sites)]
             self.agg_accum_buf = torch.zeros(
-                (self.max_gate_tokens, n_axes), dtype=torch.float32, device=self.device
+                (self.max_gate_tokens, self._cap_axes), dtype=torch.float32, device=self.device
             )
-            self.telemetry_buf = torch.zeros((self.n_sites, n_axes + 2), dtype=torch.int64, device=self.device)
+            self.telemetry_buf = torch.zeros(
+                (self.n_sites, self._cap_axes + 2), dtype=torch.int64, device=self.device
+            )
             self._tel_sites = [self.telemetry_buf[s] for s in range(self.n_sites)]
-            self._coeff_scratch = torch.zeros((4096, n_axes * 2), dtype=torch.float32, device=self.device)
+            self._coeff_scratch = torch.zeros(
+                (4096, self._cap_axes * 2), dtype=torch.float32, device=self.device
+            )
         else:
             self._p4_sites = []
             self._dir_sites = []
@@ -240,10 +318,208 @@ class BGARuntimeSidecar:
         self._last_gate_dirty = 0
         self._sync_state_buf()
         self._handles: list[Any] = []
+        self._reload_lock = threading.RLock()
+        self._file_stat: tuple[int, int] | None = self._stat_file()
+        self._last_failed_stat: tuple[int, int] | None = None
+
+    def _stat_file(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.path)
+            return int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return None
+
+    def _warn_reload(self, cur_stat: tuple[int, int] | None, reason: str) -> None:
+        if cur_stat is None or cur_stat != self._last_failed_stat:
+            print(f"[beryl-triton] hot-reload skipped for {self.path}: {reason}", flush=True)
+            self._last_failed_stat = cur_stat
+
+    def _stage_table_tensors(
+        self,
+        sc: BGASidecar,
+        agg_cfg_np: np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        p4_t = torch.from_numpy(sc.params4).to(self.device)
+        dir_t = torch.from_numpy(sc.dir_v).to(self.device)
+        det_src = sc.det_v if (sc.has_det and sc.det_v is not None) else sc.dir_v
+        det_t = torch.from_numpy(det_src).to(self.device)
+        agg_t = torch.from_numpy(agg_cfg_np).to(self.device)
+        return p4_t, dir_t, det_t, agg_t
+
+    def _apply_table_inplace(
+        self,
+        sc: BGASidecar | None,
+        staged: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        agg_cfg_np: np.ndarray | None,
+    ) -> None:
+        if self.table is None:
+            return
+        if sc is not None:
+            assert staged is not None and agg_cfg_np is not None
+            p4_t, dir_t, det_t, agg_t = staged
+            n_ax = sc.n_axes
+            self.table.params4[:, :n_ax, :].copy_(p4_t)
+            if n_ax < self._cap_axes:
+                self.table.params4[:, n_ax:, :].zero_()
+            self.table.dir_v[:, :n_ax, :].copy_(dir_t)
+            if n_ax < self._cap_axes:
+                self.table.dir_v[:, n_ax:, :].zero_()
+            if self.table.det_v is not None:
+                self.table.det_v[:, :n_ax, :].copy_(det_t)
+                if n_ax < self._cap_axes:
+                    self.table.det_v[:, n_ax:, :].zero_()
+            self.table.agg_cfg[:, :n_ax, :].copy_(agg_t)
+            if n_ax < self._cap_axes:
+                self.table.agg_cfg[:, n_ax:, :].zero_()
+
+            stage_masks = (
+                list(sc.axis_stage_masks)
+                if sc.axis_stage_masks is not None
+                else [StageMask.ALL] * n_ax
+            )
+            self.table.version = sc.version
+            self.table.n_axes = n_ax
+            self.table.flags = int(sc.flags or 0)
+            self.table.gen = sc.gen
+            self.table.axis_modes = list(sc.axis_modes)
+            self.table.axis_stage_masks = stage_masks
+            self.table.agg_gates = list(sc.agg_gates)
+            self.table.active_sites = [
+                bool(sc.active_sites[s] or np.any((agg_cfg_np[s, :, 0].astype(np.int32) & 1) != 0))
+                for s in range(self.n_sites)
+            ]
+            self.table.residual_digest = sc.residual_digest()
+        else:
+            self.table.params4.zero_()
+            self.table.dir_v.zero_()
+            if self.table.det_v is not None:
+                self.table.det_v.zero_()
+            self.table.agg_cfg.zero_()
+            self.table.n_axes = 0
+            self.table.flags = 0
+            self.table.axis_modes = []
+            self.table.axis_stage_masks = []
+            self.table.agg_gates = []
+            self.table.active_sites = [False] * self.n_sites
+            self.table.residual_digest = ""
+
+    @torch.no_grad()
+    def maybe_reload(self, *, allow_residual_change: bool = True) -> bool:
+        """CUDA-Graph-safe atomic in-place reload when the backing `.bga` file changes on disk.
+
+        Preserves every fixed-address device tensor `.data_ptr()` (`params4`, `dir_v`, `det_v`,
+        `agg_cfg`, `agg_accum_buf`, `telemetry_buf`, `_coeff_scratch`, `state_buf`, `bop`, `lowrank`).
+        When `allow_residual_change=False`, defers residual-mutating reloads while requests remain
+        in flight, while permitting read-only `BOP1` updates when `residual_digest` is unchanged.
+        Fails closed with full rollback on corrupt files, geometry/topology changes, or partial errors.
+        """
+        if not self.hot_reload or _is_cuda_graph_capturing(self.device):
+            return False
+
+        with self._reload_lock:
+            cur_stat = self._stat_file()
+            if cur_stat is None or cur_stat == self._file_stat:
+                return False
+
+            try:
+                new_bundle = load_bundle(self.path, require_stateless=True)
+            except Exception as exc:
+                self._warn_reload(cur_stat, str(exc))
+                return False
+
+            if new_bundle.n_layers != self.n_layers or new_bundle.n_embd != self.n_embd:
+                self._warn_reload(
+                    cur_stat,
+                    f"geometry mismatch: got ({new_bundle.n_layers}, {new_bundle.n_embd}), "
+                    f"expected ({self.n_layers}, {self.n_embd})",
+                )
+                return False
+
+            if not allow_residual_change and (
+                new_bundle.residual_digest != self.bundle.residual_digest
+                or new_bundle.is_stage_sensitive != self.bundle.is_stage_sensitive
+            ):
+                # Defer residual reload until in-flight requests drain so KV/stage semantics stay coherent.
+                return False
+
+            # Atomic pre-validation before mutating any device tensor.
+            new_sc = new_bundle.sidecar
+            new_agg_cfg_np: np.ndarray | None = None
+            staged_new: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            if new_sc is not None:
+                if self.table is None or new_sc.n_axes > self._cap_axes:
+                    self._warn_reload(
+                        cur_stat,
+                        f"axes={new_sc.n_axes} exceeds pre-allocated capacity {self._cap_axes}",
+                    )
+                    return False
+                try:
+                    new_agg_cfg_np, _ = compile_agg_cfg(new_sc, require_stateless=True)
+                    staged_new = self._stage_table_tensors(new_sc, new_agg_cfg_np)
+                except Exception as exc:
+                    self._warn_reload(cur_stat, f"table staging failed: {exc}")
+                    return False
+
+            if (self.bop is None) != (new_bundle.bop is None):
+                self._warn_reload(
+                    cur_stat,
+                    "cannot add or remove BOP1 component in-place without reallocating buffers",
+                )
+                return False
+            if self.bop is not None and new_bundle.bop is not None:
+                ok_bop, bop_reason = self.bop.can_update_inplace(new_bundle.bop)
+                if not ok_bop:
+                    self._warn_reload(cur_stat, bop_reason)
+                    return False
+
+            if (self.lowrank is None) != (new_bundle.lowrank is None):
+                self._warn_reload(
+                    cur_stat,
+                    "cannot add or remove BRL1 component in-place without reallocating buffers",
+                )
+                return False
+            if self.lowrank is not None and new_bundle.lowrank is not None:
+                ok_lr, lr_reason = self.lowrank.can_update_inplace(new_bundle.lowrank)
+                if not ok_lr:
+                    self._warn_reload(cur_stat, lr_reason)
+                    return False
+
+            old_bundle = self.bundle
+            try:
+                self._apply_table_inplace(new_sc, staged_new, new_agg_cfg_np)
+                if self.bop is not None and new_bundle.bop is not None:
+                    if not self.bop.update_inplace(new_bundle.bop):
+                        raise RuntimeError("BOP1 update_inplace rejected update")
+                if self.lowrank is not None and new_bundle.lowrank is not None:
+                    if not self.lowrank.update_inplace(new_bundle.lowrank):
+                        raise RuntimeError("BRL1 update_inplace rejected update")
+                self.bundle = new_bundle
+                self._sync_state_buf()
+            except Exception as exc:
+                # Full atomic rollback from `old_bundle` so device tensors and metadata never diverge.
+                old_sc = old_bundle.sidecar
+                if old_sc is not None:
+                    old_agg_np, _ = compile_agg_cfg(old_sc, require_stateless=True)
+                    staged_old = self._stage_table_tensors(old_sc, old_agg_np)
+                    self._apply_table_inplace(old_sc, staged_old, old_agg_np)
+                else:
+                    self._apply_table_inplace(None, None, None)
+                if self.bop is not None and old_bundle.bop is not None:
+                    self.bop.update_inplace(old_bundle.bop)
+                if self.lowrank is not None and old_bundle.lowrank is not None:
+                    self.lowrank.update_inplace(old_bundle.lowrank)
+                self.bundle = old_bundle
+                self._sync_state_buf()
+                self._warn_reload(cur_stat, f"atomic reload rolled back: {exc}")
+                return False
+
+            self._file_stat = cur_stat
+            self._last_failed_stat = None
+            return True
 
     @property
     def has_residual(self) -> bool:
-        return self.table is not None
+        return self.table is not None and self.table.n_axes > 0
 
     @property
     def has_bop(self) -> bool:
@@ -265,7 +541,7 @@ class BGARuntimeSidecar:
         return 0 <= site < self.n_sites and self.active_sites[site]
 
     def _encode_state(self) -> int:
-        if self.table is None:
+        if self.table is None or self.table.n_axes <= 0:
             return 0
         val = 1 if self.enabled else 0
         if self.table.has_det:
@@ -282,7 +558,7 @@ class BGARuntimeSidecar:
         return val
 
     def _encode_stage_masks(self) -> int:
-        if self.table is None:
+        if self.table is None or self.table.n_axes <= 0:
             return 0x77777777
         val = pack_stage_masks(self.table.axis_stage_masks, self.table.n_axes)
         if val >= 0x80000000:
@@ -391,7 +667,7 @@ class BGARuntimeSidecar:
         tp_sync_mode: str = "rank0_coeff",
         is_sp: bool = False,
     ) -> torch.Tensor:
-        if self.table is None:
+        if self.table is None or self.table.n_axes <= 0:
             return y2d
         t_rows = y2d.shape[0]
         if t_rows == 0 or not self.enabled:
@@ -401,7 +677,7 @@ class BGARuntimeSidecar:
         dv = self._dir_sites[site].to(dev) if self._dir_sites[site].device != dev else self._dir_sites[site]
         detv = (
             (self._det_sites[site].to(dev) if self._det_sites[site].device != dev else self._det_sites[site])
-            if self._det_sites is not None
+            if (self.table.has_det and self._det_sites is not None)
             else None
         )
 
@@ -600,7 +876,9 @@ class BGARuntimeSidecar:
         if self.bop is not None and self.bop.site_active(site):
             self.bop.observe_site(y, site)
 
-        has_bga_site = self.table is not None and self.table.active_sites[site]
+        has_bga_site = self.table is not None and (
+            self.table.active_sites[site] or (self.hot_reload and self.use_triton and y.is_cuda)
+        )
         has_brl_site = self.lowrank is not None and self.lowrank.site_active(site)
         if not has_bga_site and not has_brl_site:
             return y
@@ -635,6 +913,7 @@ class BGARuntimeSidecar:
         if has_bga_site and self.table is not None:
             if self.use_triton and y2d.is_cuda and y2d.stride(-1) == 1 and y2d.device == self.device:
                 det_ptr = self._det_sites[site] if self._det_sites is not None else self._dir_sites[site]
+                has_agg_kernel = True if self.hot_reload else self.table.has_agg
                 need_sync = (not is_sp) and tp_size > 1 and tp_sync_mode not in ("none", "sp_local")
                 if not need_sync:
                     _bga3_fused_inplace_kernel[(t_rows,)](
@@ -651,14 +930,14 @@ class BGARuntimeSidecar:
                         int(gate_offset),
                         self.max_gate_tokens,
                         HIDDEN_SIZE=n_embd,
-                        MAX_AXES=self.table.n_axes,
+                        MAX_AXES=self._cap_axes,
                         BLOCK_N=self._block_n,
                         TRACK_TELEMETRY=self.telemetry_enabled,
-                        HAS_AGG=self.table.has_agg,
+                        HAS_AGG=has_agg_kernel,
                         num_warps=self._num_warps,
                     )
                 else:
-                    cols = self.table.n_axes * 2
+                    cols = self._cap_axes * 2
                     if t_rows <= self._coeff_scratch.shape[0]:
                         coeffs = self._coeff_scratch[:t_rows, :cols]
                     else:
@@ -685,10 +964,10 @@ class BGARuntimeSidecar:
                         int(gate_offset),
                         self.max_gate_tokens,
                         HIDDEN_SIZE=n_embd,
-                        MAX_AXES=self.table.n_axes,
+                        MAX_AXES=self._cap_axes,
                         BLOCK_N=self._block_n,
                         IS_AUTHORITY=is_auth,
-                        HAS_AGG=self.table.has_agg,
+                        HAS_AGG=has_agg_kernel,
                         num_warps=self._num_warps,
                     )
                     if all_reduce_fn is not None:
@@ -707,7 +986,7 @@ class BGARuntimeSidecar:
                         y2d.stride(0),
                         coeffs.stride(0),
                         HIDDEN_SIZE=n_embd,
-                        MAX_AXES=self.table.n_axes,
+                        MAX_AXES=self._cap_axes,
                         BLOCK_N=self._block_n,
                         TRACK_TELEMETRY=self.telemetry_enabled,
                         num_warps=self._num_warps,
@@ -769,18 +1048,7 @@ class BGARuntimeSidecar:
             raise ValueError(f"Layer mismatch: model has {len(layers)}, sidecar has {self.n_layers}")
         attached = 0
         for l_idx, layer in enumerate(layers):
-            is_sandwich = hasattr(layer, "post_attention_layernorm") and hasattr(
-                layer, "pre_feedforward_layernorm"
-            )
-            attn_mod = (
-                getattr(layer, "post_attention_layernorm", None)
-                if is_sandwich
-                else (
-                    getattr(layer, "linear_attn", None)
-                    or getattr(layer, "self_attn", None)
-                    or getattr(layer, "attn", None)
-                )
-            )
+            attn_mod, mlp_mod = resolve_decoder_sublayers(layer)
             if attn_mod is not None and self.site_active(2 * l_idx):
                 site0 = 2 * l_idx
 
@@ -794,15 +1062,6 @@ class BGARuntimeSidecar:
                 self._handles.append(attn_mod.register_forward_hook(_make_attn_hook(site0)))
                 attached += 1
 
-            mlp_mod = (
-                getattr(layer, "post_feedforward_layernorm", None)
-                if is_sandwich and getattr(layer, "post_feedforward_layernorm", None) is not None
-                else (
-                    getattr(layer, "mlp", None)
-                    or getattr(layer, "block_sparse_moe", None)
-                    or getattr(layer, "feed_forward", None)
-                )
-            )
             if mlp_mod is not None and self.site_active(2 * l_idx + 1):
                 site1 = 2 * l_idx + 1
 

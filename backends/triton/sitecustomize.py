@@ -32,6 +32,12 @@ for _p in (_PY_DIR, _TRITON_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from beryl_triton.sglang_hook import install_sglang_hooks  # noqa: E402
+if (
+    (os.environ.get("BERYL_BGA_PATH") or "").strip()
+    or (os.environ.get("BERYL_BGA_MAP") or "").strip()
+    or (os.environ.get("BERYL_PER_REQUEST") or "").strip().lower() in ("1", "true", "yes", "on")
+    or (os.environ.get("BERYL_MODE") or "").strip().lower() in ("per_request", "per-request", "request")
+):
+    from beryl_triton.sglang_hook import install_sglang_hooks_from_pth  # noqa: E402
 
-install_sglang_hooks()
+    install_sglang_hooks_from_pth()

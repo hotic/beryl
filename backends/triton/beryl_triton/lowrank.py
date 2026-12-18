@@ -46,6 +46,109 @@ except ImportError:
 
 _ALLOWED_ACT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
+_HF_ATTN_ATTRS = ("linear_attn", "self_attn", "attn", "mixer", "attention")
+_HF_MLP_ATTRS = ("mlp", "block_sparse_moe", "feed_forward", "ffn")
+_NON_DECODER_PATH_TOKENS = frozenset({
+    "encoder",
+    "vision_tower",
+    "vision_model",
+    "visual",
+    "audio_tower",
+    "projector",
+    "multi_modal_projector",
+})
+
+
+def _is_encoder_decoder_model(model: Any) -> bool:
+    cfg = getattr(model, "config", None)
+    if cfg is not None and bool(getattr(cfg, "is_encoder_decoder", False)):
+        return True
+    # Reject bare seq2seq models exposing both `encoder` and `decoder` without a causal `language_model`.
+    if getattr(model, "language_model", None) is None:
+        if getattr(model, "encoder", None) is not None and getattr(model, "decoder", None) is not None:
+            return True
+        inner = getattr(model, "model", None)
+        if (
+            inner is not None
+            and getattr(inner, "encoder", None) is not None
+            and getattr(inner, "decoder", None) is not None
+        ):
+            return True
+    return False
+
+
+def discover_hf_decoder_layers(model: Any) -> list[Any]:
+    """Locate ordered transformer decoder layers across common HF / vLLM / SGLang layouts."""
+    if _is_encoder_decoder_model(model):
+        raise ValueError(
+            f"Encoder-decoder architecture {type(model).__name__} is unsupported by Beryl decoder-only hooks"
+        )
+    candidates = (
+        ("model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("transformer", "h"),
+        ("transformer", "layers"),
+        ("gpt_neox", "layers"),
+        ("layers",),
+    )
+    for path in candidates:
+        cur: Any = model
+        ok = True
+        for attr in path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                ok = False
+                break
+        if ok and isinstance(cur, (nn.ModuleList, list, tuple)) and len(cur) > 0:
+            return list(cur)
+
+    best: list[Any] = []
+    if hasattr(model, "named_modules"):
+        for mod_name, mod in model.named_modules():
+            parts = {p.lower() for p in mod_name.split(".") if p}
+            if parts & _NON_DECODER_PATH_TOKENS:
+                continue
+            if isinstance(mod, nn.ModuleList) and len(mod) > len(best):
+                first = mod[0]
+                if (
+                    any(hasattr(first, a) for a in _HF_ATTN_ATTRS)
+                    or any(hasattr(first, m) for m in _HF_MLP_ATTRS)
+                    or hasattr(first, "post_attention_layernorm")
+                ):
+                    best = list(mod)
+    return best
+
+
+def resolve_decoder_sublayers(layer: Any) -> tuple[Any | None, Any | None]:
+    """Resolve `(attn_mod, mlp_mod)` prioritizing Gemma 2/3/4 sandwich post-norms."""
+    is_sandwich = (
+        getattr(layer, "post_attention_layernorm", None) is not None
+        and getattr(layer, "pre_feedforward_layernorm", None) is not None
+    )
+    if is_sandwich:
+        attn_mod = getattr(layer, "post_attention_layernorm", None)
+    else:
+        attn_mod = None
+        for attr in _HF_ATTN_ATTRS:
+            cand = getattr(layer, attr, None)
+            if cand is not None:
+                attn_mod = cand
+                break
+
+    post_ffn = getattr(layer, "post_feedforward_layernorm", None)
+    if is_sandwich and post_ffn is not None:
+        mlp_mod = post_ffn
+    else:
+        mlp_mod = None
+        for attr in _HF_MLP_ATTRS:
+            cand = getattr(layer, attr, None)
+            if cand is not None:
+                mlp_mod = cand
+                break
+
+    return attn_mod, mlp_mod
+
 
 def _next_pow2(n: int) -> int:
     p = 1
@@ -706,12 +809,18 @@ class LowRankRuntime(nn.Module):
         allow_unverified_fingerprint: bool = False,
     ) -> None:
         self.detach()
-        layers = model.model.layers
+        layers = discover_hf_decoder_layers(model)
+        if not layers:
+            raise ValueError(f"Could not discover decoder layers on {type(model).__name__}")
         if len(layers) != self.n_layers:
             raise ValueError(f"Layer count mismatch: model has {len(layers)}, adapter expects {self.n_layers}")
         cfg = getattr(model, "config", None)
-        if cfg is not None and hasattr(cfg, "hidden_size") and int(cfg.hidden_size) != self.hidden_size:
-            raise ValueError(f"Hidden size mismatch: model D={cfg.hidden_size}, adapter D={self.hidden_size}")
+        text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+        model_hidden = getattr(cfg, "hidden_size", None) if cfg is not None else None
+        if model_hidden is None and text_cfg is not None:
+            model_hidden = getattr(text_cfg, "hidden_size", None)
+        if model_hidden is not None and int(model_hidden) != self.hidden_size:
+            raise ValueError(f"Hidden size mismatch: model D={model_hidden}, adapter D={self.hidden_size}")
 
         if not allow_unverified_fingerprint:
             if self.model_fingerprint == BRL_UNVERIFIED_FINGERPRINT:
@@ -733,7 +842,13 @@ class LowRankRuntime(nn.Module):
         if self.route_probe is not None:
             last_rs = self._r_sites[-1]
             for idx, rs in enumerate(self._r_sites):
-                mod = layers[rs // 2].self_attn if (rs % 2 == 0) else layers[rs // 2].mlp
+                layer = layers[rs // 2]
+                attn_mod, mlp_mod = resolve_decoder_sublayers(layer)
+                mod = attn_mod if (rs % 2 == 0) else mlp_mod
+                if mod is None:
+                    raise ValueError(
+                        f"Could not resolve sublayer for route site {rs} on {type(layer).__name__}"
+                    )
 
                 def _mk_r(r_site: int, r_idx: int):
                     def _rh(_m, _in, out):
@@ -765,7 +880,13 @@ class LowRankRuntime(nn.Module):
                 self._handles.append(mod.register_forward_hook(_mk_r(rs, idx)))
 
         for site in self.write_sites:
-            mod = layers[site // 2].self_attn if (site % 2 == 0) else layers[site // 2].mlp
+            layer = layers[site // 2]
+            attn_mod, mlp_mod = resolve_decoder_sublayers(layer)
+            mod = attn_mod if (site % 2 == 0) else mlp_mod
+            if mod is None:
+                raise ValueError(
+                    f"Could not resolve sublayer for write site {site} on {type(layer).__name__}"
+                )
             blk: LowRankSiteModule = self.blocks[str(site)]
 
             def _mk_w(b_mod: LowRankSiteModule):
@@ -922,6 +1043,117 @@ class BatchLowRankExecutor:
 
     def site_active(self, site: int) -> bool:
         return 0 <= site < self.n_sites and self.active_sites[site]
+
+    def can_update_inplace(self, new_adapter: LowRankAdapter) -> tuple[bool, str]:
+        """Return `(ok, reason)` verifying whether `new_adapter` can be copied in-place."""
+        if new_adapter.n_layers != self.n_layers or new_adapter.n_embd != self.n_embd:
+            return False, (
+                f"BRL1 geometry mismatch: ({new_adapter.n_layers}, {new_adapter.n_embd}) != "
+                f"({self.n_layers}, {self.n_embd})"
+            )
+        new_by_site = {int(blk.site): blk for blk in new_adapter.blocks}
+        if set(new_by_site.keys()) != set(self._write_blocks.keys()):
+            return False, "BRL1 write site set changed"
+        for site, entry in self._write_blocks.items():
+            blk = new_by_site[site]
+            if int(blk.op_kind) != int(entry["op_kind"]):
+                return False, f"BRL1 op_kind changed at site {site}"
+            if blk.op_kind == BRL_OP_LOWRANK_SILU:
+                dst_b = entry["B"]
+                assert isinstance(dst_b, torch.Tensor)
+                if blk.B is None or tuple(blk.B.shape) != tuple(dst_b.shape):
+                    return False, f"BRL1 rank/shape changed at site {site}"
+            else:
+                dst_q = entry["Q_T"]
+                assert isinstance(dst_q, torch.Tensor)
+                if blk.Q_T is None or tuple(blk.Q_T.shape) != tuple(dst_q.shape):
+                    return False, f"BRL1 rank/shape changed at site {site}"
+
+        if (new_adapter.route_probe is None) != (not self._route_sites):
+            return False, "BRL1 route_probe presence changed"
+        if new_adapter.route_probe is not None:
+            new_r_sites = {int(s) for s in new_adapter.route_probe.sites}
+            if new_r_sites != set(self._route_sites.keys()):
+                return False, "BRL1 route_probe sites changed"
+        return True, ""
+
+    @torch.no_grad()
+    def update_inplace(self, new_adapter: LowRankAdapter) -> bool:
+        """Atomically copy updated `BRL1` weights in-place without changing any `.data_ptr()`."""
+        validate_lowrank_adapter(new_adapter)
+        ok, _ = self.can_update_inplace(new_adapter)
+        if not ok:
+            return False
+
+        # Stage all device tensor conversions before mutating any live buffer.
+        staged_writes: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for blk in new_adapter.blocks:
+            entry = self._write_blocks[int(blk.site)]
+            if blk.op_kind == BRL_OP_LOWRANK_SILU:
+                assert blk.B is not None and blk.b is not None and blk.U_T is not None
+                dst_b = entry["B"]
+                dst_bias = entry["b"]
+                dst_u = entry["U_T"]
+                assert isinstance(dst_b, torch.Tensor)
+                assert isinstance(dst_bias, torch.Tensor)
+                assert isinstance(dst_u, torch.Tensor)
+                staged_writes.append((dst_b, torch.from_numpy(blk.B).to(device=dst_b.device, dtype=dst_b.dtype)))
+                staged_writes.append((dst_bias, torch.from_numpy(blk.b).to(device=dst_bias.device, dtype=dst_bias.dtype)))
+                staged_writes.append((dst_u, torch.from_numpy(blk.U_T).to(device=dst_u.device, dtype=dst_u.dtype)))
+            else:
+                assert blk.Q_T is not None and blk.M is not None
+                dst_q = entry["Q_T"]
+                dst_m = entry["M"]
+                assert isinstance(dst_q, torch.Tensor)
+                assert isinstance(dst_m, torch.Tensor)
+                staged_writes.append((dst_q, torch.from_numpy(blk.Q_T).to(device=dst_q.device, dtype=dst_q.dtype)))
+                staged_writes.append((dst_m, torch.from_numpy(blk.M).to(device=dst_m.device, dtype=dst_m.dtype)))
+
+        staged_routes: list[tuple[int, torch.Tensor, torch.Tensor, float, float]] = []
+        if new_adapter.route_probe is not None:
+            rp = new_adapter.route_probe
+            for idx, rs in enumerate(rp.sites):
+                old_vec, _, _ = self._route_sites[int(rs)]
+                src_vec = torch.from_numpy(rp.vecs[idx]).to(device=old_vec.device, dtype=old_vec.dtype)
+                staged_routes.append((int(rs), old_vec, src_vec, float(rp.mus[idx]), float(rp.inv_sds[idx])))
+
+        for dst_t, src_t in staged_writes:
+            dst_t.copy_(src_t)
+
+        if new_adapter.route_probe is not None:
+            self.route_thresh = float(new_adapter.route_probe.thresh)
+            for rs_int, old_vec, src_vec, mu_v, inv_sd_v in staged_routes:
+                old_vec.copy_(src_vec)
+                self._route_sites[rs_int] = (old_vec, mu_v, inv_sd_v)
+
+        self.adapter = new_adapter
+        return True
+
+    @torch.no_grad()
+    def reorder_requests(
+        self,
+        old_req_ids: Sequence[str],
+        beam_indices: Sequence[int],
+        new_req_ids: Sequence[str],
+    ) -> None:
+        """Clone and remap latched `BRL1` AutoRoute slot states across beam reorder indices."""
+        default_latch = 0 if self.has_autoroute else 1
+        snap_vals: list[int] = []
+        for dst_i, src_beam in enumerate(beam_indices):
+            if dst_i >= len(new_req_ids):
+                break
+            src_idx = int(src_beam)
+            src_slot = (
+                self._req_to_slot.get(old_req_ids[src_idx])
+                if 0 <= src_idx < len(old_req_ids)
+                else None
+            )
+            val = int(self.slot_latched[src_slot].item()) if src_slot is not None else default_latch
+            snap_vals.append(val)
+
+        for dst_i, val in enumerate(snap_vals):
+            slot = self._alloc_slot(new_req_ids[dst_i])
+            self.slot_latched[slot] = val
 
     def _alloc_slot(self, req_id: str) -> int:
         slot = self._req_to_slot.get(req_id)
