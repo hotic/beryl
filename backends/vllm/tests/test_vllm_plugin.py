@@ -72,6 +72,58 @@ if torch is not None:
             return self.model(x)
 
 
+class TestVLLMProtocolHelpers(unittest.TestCase):
+    def test_vllm_bga_map_and_spec_think_truncation_protocol(self) -> None:
+        from beryl_triton.sglang_protocol import (
+            resolve_bga_path_for_model,
+            truncate_spec_tokens_at_think_close,
+        )
+
+        old_map = os.environ.get("BERYL_BGA_MAP")
+        old_path = os.environ.get("BERYL_BGA_PATH")
+        try:
+            os.environ.pop("BERYL_BGA_PATH", None)
+            with tempfile.TemporaryDirectory() as td:
+                p_a = Path(td) / "model_a.bga"
+                p_b = Path(td) / "model_b.bga"
+                sc_a = BGASidecar(
+                    version=3,
+                    n_layers=2,
+                    n_embd=16,
+                    params4=np.zeros((4, 1, 4), dtype=np.float32),
+                    dir_v=np.zeros((4, 1, 16), dtype=np.float32),
+                    axis_modes=[AxisMode.LINEAR],
+                )
+                save_bga(p_a, sc_a)
+                save_bga(p_b, sc_a)
+                os.environ["BERYL_BGA_MAP"] = f"Qwen3-8B={p_a},*={p_b}"
+                self.assertEqual(resolve_bga_path_for_model("Qwen/Qwen3-8B"), str(p_a))
+                self.assertEqual(resolve_bga_path_for_model("Llama-3-8B"), str(p_b))
+
+            # Single-token and multi-token KMP truncation past </think> with persistent matched state.
+            self.assertEqual(truncate_spec_tokens_at_think_close([5, 99, 6, 7], True, 99), ([5, 99], 0, True))
+            self.assertEqual(
+                truncate_spec_tokens_at_think_close([5, 99, 6, 7], False, 99), ([5, 99, 6, 7], 0, False)
+            )
+            self.assertEqual(
+                truncate_spec_tokens_at_think_close([3, 3, 4, 8, 9], True, None, think_close_seq=[3, 4]),
+                ([3, 3, 4], 0, True),
+            )
+            t1, m1, h1 = truncate_spec_tokens_at_think_close([10, 3], True, None, think_close_seq=[3, 4], prev_matched=0)
+            self.assertEqual((t1, m1, h1), ([10, 3], 1, False))
+            t2, m2, h2 = truncate_spec_tokens_at_think_close([4, 20], True, None, think_close_seq=[3, 4], prev_matched=m1)
+            self.assertEqual((t2, m2, h2), ([4], 0, True))
+        finally:
+            if old_map is None:
+                os.environ.pop("BERYL_BGA_MAP", None)
+            else:
+                os.environ["BERYL_BGA_MAP"] = old_map
+            if old_path is None:
+                os.environ.pop("BERYL_BGA_PATH", None)
+            else:
+                os.environ["BERYL_BGA_PATH"] = old_path
+
+
 @unittest.skipIf(torch is None, "PyTorch not installed")
 class TestVLLMPlugin(unittest.TestCase):
     def test_build_vllm_token_gates_prefill_chunk_and_decode(self) -> None:
@@ -232,6 +284,39 @@ class TestVLLMPlugin(unittest.TestCase):
         self.assertEqual(asyncio.run(call([], {"model": "m", "beryl_gate": 1})), 200)
         self.assertNotIn("beryl_gate", observed["body"])
         self.assertEqual(asyncio.run(call([(b"x-beryl-gate", b"0")], {"model": "m", "beryl_gate": 1})), 400)
+
+        # Verify `_replay_receive()` delegates subsequent calls to original `receive()` (never fakes http.disconnect).
+        second_ev: list[dict] = []
+
+        async def streaming_downstream(scope, receive, send):
+            _ = await receive()
+            second_ev.append(await receive())
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        mw_stream = BerylVLLMAsgiMiddleware(streaming_downstream)
+
+        async def call_stream():
+            n = 0
+
+            async def orig_recv():
+                nonlocal n
+                n += 1
+                if n == 1:
+                    return {"type": "http.request", "body": b'{"model":"m","beryl_gate":1}', "more_body": False}
+                return {"type": "http.stream_keepalive", "seq": 2}
+
+            async def send(_m):
+                pass
+
+            await mw_stream(
+                {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+                orig_recv,
+                send,
+            )
+
+        asyncio.run(call_stream())
+        self.assertEqual(second_ev, [{"type": "http.stream_keepalive", "seq": 2}])
 
         # 2. Test super `.bga` with embedded BOP1 inside vLLM model hook + logit bias.
         n_layers, n_embd = 2, 16
@@ -439,6 +524,293 @@ class TestVLLMPlugin(unittest.TestCase):
             self.assertTrue(torch.equal(out[0], x_ref[0]))
             self.assertTrue(torch.equal(out[1], x_ref[1]))
             self.assertLess(abs(float(out[2, 0])), 0.05)
+
+    def test_vllm_sampler_fallback_spec_truncation_hot_reload_and_bga_map(self) -> None:
+        from beryl.bundle import save_bundle
+        from beryl.probes import OverthinkConfig, OverthinkProbe, OverthinkProbeSpec
+        from beryl_vllm import plugin as vplug
+
+        # 1. Direct truncate_vllm_spec_output checks: 2D tensor + nested list + spec_token_ids +
+        # cross-step persistent KMP + hybrid `num_accepted_tokens_cpu` sync!
+        ib_hybrid = types.SimpleNamespace(
+            req_id_to_index={"r0": 0, "r1": 1},
+            num_accepted_tokens_cpu=np.array([4, 4], dtype=np.int32),
+        )
+        tok_2d = torch.tensor([[10, 99, 20, 21], [10, 99, 20, 21]], dtype=torch.int64)
+        spec_out = types.SimpleNamespace(
+            sampled_token_ids=tok_2d,
+            spec_token_ids=[[1, 1, 2, 70, 71], [1, 1, 2, 70, 71]],
+        )
+        vplug.truncate_vllm_spec_output(
+            spec_out,
+            req_in_think=[True, False],
+            think_end_id=99,
+            think_close_seq=(1, 1, 2),
+            stage_or_bop_active=True,
+            req_ids=["r0", "r1"],
+            input_batch=ib_hybrid,
+        )
+        self.assertEqual(spec_out.sampled_token_ids[0].tolist(), [10, 99, -1, -1])
+        self.assertEqual(spec_out.sampled_token_ids[1].tolist(), [10, 99, 20, 21])
+        self.assertEqual(spec_out.spec_token_ids[0], [1, 1, 2])
+        self.assertEqual(spec_out.spec_token_ids[1], [1, 1, 2, 70, 71])
+        # Hybrid `num_accepted_tokens_cpu` synchronized for truncated row 0 (4 -> 2), row 1 unchanged (4).
+        self.assertEqual(ib_hybrid.num_accepted_tokens_cpu.tolist(), [2, 4])
+
+        # Cross-step KMP persistence without single `think_end_id` (pure multi-token close seq).
+        kmp_vllm: dict[str, int] = {}
+        step1_out = types.SimpleNamespace(sampled_token_ids=torch.tensor([[10, 1, -1, -1]], dtype=torch.int64))
+        vplug.truncate_vllm_spec_output(
+            step1_out,
+            req_in_think=[True],
+            think_end_id=None,
+            think_close_seq=(1, 1, 2),
+            stage_or_bop_active=True,
+            req_ids=["r_kmp"],
+            kmp_state=kmp_vllm,
+        )
+        self.assertEqual(kmp_vllm["r_kmp"], 1)
+        ib_kmp = types.SimpleNamespace(req_id_to_index={"r_kmp": 0}, num_accepted_tokens_cpu=np.array([4], dtype=np.int32))
+        step2_out = types.SimpleNamespace(sampled_token_ids=torch.tensor([[1, 2, 80, 81]], dtype=torch.int64))
+        vplug.truncate_vllm_spec_output(
+            step2_out,
+            req_in_think=[True],
+            think_end_id=None,
+            think_close_seq=(1, 1, 2),
+            stage_or_bop_active=True,
+            req_ids=["r_kmp"],
+            kmp_state=kmp_vllm,
+            input_batch=ib_kmp,
+        )
+        self.assertEqual(kmp_vllm["r_kmp"], 0)
+        self.assertEqual(step2_out.sampled_token_ids[0].tolist(), [1, 2, -1, -1])
+        self.assertEqual(int(ib_kmp.num_accepted_tokens_cpu[0]), 2)
+
+        # 2. Refactored GPUModelRunner WITHOUT `_sample` (fallback to `sample_tokens` + `sampler.forward`),
+        # combined with `BERYL_BGA_MAP` selection and `BERYL_BGA_HOT_RELOAD=1` in `_prepare_inputs`.
+        n_layers, n_embd = 2, 16
+        tok_start, tok_end = 8, 9
+
+        def _make_bga_and_bop(w0: float, bias_init: float):
+            p4 = np.zeros((2 * n_layers, 1, 4), dtype=np.float32)
+            dv = np.zeros((2 * n_layers, 1, n_embd), dtype=np.float32)
+            dt = np.zeros((2 * n_layers, 1, n_embd), dtype=np.float32)
+            p4[0, 0] = [w0, 0.0, 0.0, 0.5]
+            dv[0, 0, 0] = dt[0, 0, 0] = 1.0
+            sc = BGASidecar(
+                version=3,
+                n_layers=n_layers,
+                n_embd=n_embd,
+                params4=p4,
+                dir_v=dv,
+                det_v=dt,
+                axis_modes=[AxisMode.LINEAR_THINK_ONLY],
+                axis_stage_masks=[StageMask.THINK],
+            )
+            bop = OverthinkProbe(
+                n_layers=n_layers,
+                n_embd=n_embd,
+                specs=[OverthinkProbeSpec(layer=0, half=0, mu=0.0, inv_sd=1.0)],
+                vecs=np.eye(1, n_embd, dtype=np.float32),
+                cfg=OverthinkConfig(
+                    ema_alpha=1.0, thresh=1.0, k_consec=1.0, min_think_toks=1.0,
+                    bias_init=bias_init, bias_step=0.5, max_bias=10.0, decay_rate=1.0,
+                ),
+            )
+            return sc, bop
+
+        class _FakeTok:
+            unk_token_id = 0
+
+            def convert_tokens_to_ids(self, s: str) -> int:
+                return {"<think>": tok_start, "</think>": tok_end}.get(s, -1)
+
+        class _FakeSampler(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_logits: list[torch.Tensor] = []
+
+            def forward(self, logits: torch.Tensor, sampling_metadata=None):
+                self.seen_logits.append(logits.detach().clone())
+                return types.SimpleNamespace(
+                    sampled_token_ids=torch.tensor([[11, tok_end, 12, 13], [11, tok_end, 12, 13]], dtype=torch.int64)
+                )
+
+        class _RefactoredGPUModelRunner:
+            # Intentionally omits `_sample` to exercise `sample_tokens` + `sampler.forward` fallback.
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.model = None
+                self.model_config = types.SimpleNamespace(model="Qwen/Qwen3-Refactored")
+                self.tokenizer = _FakeTok()
+                self.sampler = _FakeSampler()
+                self.input_batch = types.SimpleNamespace(
+                    req_ids=["r0", "r1"],
+                    req_id_to_index={"r0": 0, "r1": 1},
+                    num_prompt_tokens=[2, 2],
+                    num_computed_tokens_cpu=[2, 2],
+                    num_tokens_no_spec=[2, 2],
+                    token_ids_cpu=np.array([[1, tok_start, 0], [1, 2, 0]], dtype=np.int64),
+                )
+
+            def load_model(self) -> None:
+                self.model = _FakeVLLMModel(n_layers)
+
+            def _prepare_inputs(self, scheduler_output):
+                return scheduler_output
+
+            def sample_tokens(self, logits: torch.Tensor):
+                return self.sampler.forward(logits)
+
+        fake_vllm = types.ModuleType("vllm")
+        fake_v1 = types.ModuleType("vllm.v1")
+        fake_worker = types.ModuleType("vllm.v1.worker")
+        fake_runner_mod = types.ModuleType("vllm.v1.worker.gpu_model_runner")
+        fake_runner_mod.GPUModelRunner = _RefactoredGPUModelRunner  # type: ignore[attr-defined]
+
+        saved_mods = {
+            k: sys.modules.get(k)
+            for k in ("vllm", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu_model_runner")
+        }
+        saved_env = {
+            k: os.environ.get(k)
+            for k in ("BERYL_BGA_PATH", "BERYL_BGA_MAP", "BERYL_BGA_HOT_RELOAD", "BERYL_PER_REQUEST")
+        }
+        saved_state = {
+            k: (dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v))
+            for k, v in vplug._STATE.items()
+        }
+
+        try:
+            sys.modules["vllm"] = fake_vllm
+            sys.modules["vllm.v1"] = fake_v1
+            sys.modules["vllm.v1.worker"] = fake_worker
+            sys.modules["vllm.v1.worker.gpu_model_runner"] = fake_runner_mod
+
+            vplug._STATE["patched_runner"] = False
+            vplug._STATE["sidecars"].clear()
+            vplug._STATE["digest_by_path"].clear()
+            vplug._STATE["meta_by_path"].clear()
+            vplug._STATE["req_gate_by_id"].clear()
+            vplug._STATE["kmp_matched_by_req"].clear()
+            vplug._STATE["model_name"] = None
+            vplug._STATE["bound_bga_path"] = None
+            vplug._STATE["resolved_think_ids"] = None
+            vplug._STATE["engine_tokenizer"] = None
+
+            with tempfile.TemporaryDirectory() as td:
+                p_qwen = Path(td) / "qwen_refactored.bga"
+                sc1, bop1 = _make_bga_and_bop(w0=0.5, bias_init=3.0)
+                save_bundle(p_qwen, sidecar=sc1, bop=bop1)
+
+                os.environ.pop("BERYL_BGA_PATH", None)
+                os.environ["BERYL_BGA_MAP"] = f"Qwen3-Refactored={p_qwen}"
+                os.environ["BERYL_BGA_HOT_RELOAD"] = "1"
+                os.environ.pop("BERYL_PER_REQUEST", None)
+
+                self.assertTrue(vplug._patch_gpu_model_runner())
+                runner = _RefactoredGPUModelRunner()
+                runner.load_model()
+
+                sc = vplug._STATE["sidecars"].get("cpu")
+                self.assertIsNotNone(sc)
+                assert sc is not None and sc.table is not None and sc.bop is not None
+                self.assertEqual(sc.path, str(p_qwen))
+                self.assertTrue(sc.hot_reload)
+                p4_ptr_before = sc.table.params4.data_ptr()
+
+                # Prepare inputs, run model forward, then sample via refactored `sample_tokens`.
+                sched_out = types.SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    finished_req_ids=[],
+                    num_scheduled_tokens={"r0": 1, "r1": 1},
+                    total_num_scheduled_tokens=2,
+                )
+                runner._prepare_inputs(sched_out)
+                x = torch.zeros((2, n_embd), dtype=torch.float32)
+                x[0, 0] = 3.0  # in_think -> BOP1 fires (3.0 > 1.0)
+                x[1, 0] = 3.0  # not in_think -> BOP1 skipped
+                assert runner.model is not None
+                _ = runner.model(x)
+
+                logits = torch.zeros((2, 16), dtype=torch.float32)
+                out = runner.sample_tokens(logits)
+                # BOP1 applied ONCE (3.0, not double-applied 6.0!) to row 0 </think> only.
+                self.assertAlmostEqual(float(runner.sampler.seen_logits[-1][0, tok_end].item()), 3.0, places=5)
+                self.assertEqual(float(runner.sampler.seen_logits[-1][1, tok_end].item()), 0.0)
+                # Speculative multi-token output truncated after </think> for row 0, intact for row 1.
+                self.assertEqual(out.sampled_token_ids[0].tolist(), [11, tok_end, -1, -1])
+                self.assertEqual(out.sampled_token_ids[1].tolist(), [11, tok_end, 12, 13])
+
+                # Hot-reload drain boundary in `_prepare_inputs`:
+                # 1) Pure BOP1 tuning (same residual_digest) reloads IMMEDIATELY even while requests are in flight!
+                _, bop_tuned = _make_bga_and_bop(w0=0.5, bias_init=6.0)
+                save_bundle(p_qwen, sidecar=sc1, bop=bop_tuned)
+                st_b = os.stat(p_qwen)
+                os.utime(p_qwen, ns=(st_b.st_atime_ns, st_b.st_mtime_ns + 5_000_000_000))
+                runner._prepare_inputs(sched_out)
+                self.assertEqual(sc.table.params4.data_ptr(), p4_ptr_before)
+                self.assertAlmostEqual(sc.bop.cfg.bias_init, 6.0, places=5)
+
+                # 2) Residual weight change is DEFERRED while `input_batch.req_ids` is non-empty,
+                #    then commits immediately once in-flight requests drain!
+                sc2, bop2 = _make_bga_and_bop(w0=1.0, bias_init=7.0)
+                save_bundle(p_qwen, sidecar=sc2, bop=bop2)
+                st_r = os.stat(p_qwen)
+                os.utime(p_qwen, ns=(st_r.st_atime_ns, st_r.st_mtime_ns + 10_000_000_000))
+                runner._prepare_inputs(sched_out)
+                self.assertAlmostEqual(float(sc.table.params4[0, 0, 0].item()), 0.5, places=5)  # deferred!
+
+                # Drain batch and clear active reqs -> residual change now reloads atomically!
+                runner.input_batch.req_ids = []
+                drained_sched = types.SimpleNamespace(
+                    scheduled_new_reqs=[],
+                    finished_req_ids=["r0", "r1"],
+                    num_scheduled_tokens={},
+                    total_num_scheduled_tokens=0,
+                )
+                runner._prepare_inputs(drained_sched)
+                self.assertEqual(sc.table.params4.data_ptr(), p4_ptr_before)
+                self.assertAlmostEqual(float(sc.table.params4[0, 0, 0].item()), 1.0, places=5)
+                self.assertAlmostEqual(sc.bop.cfg.bias_init, 7.0, places=5)
+
+                # 3) Unmatched model in BERYL_BGA_MAP must NEVER fall back to cached `p_qwen`!
+                self.assertIsNone(vplug._active_bga_path(model_name="UnmatchedModel-X", strict_map=True))
+                os.environ["BERYL_PER_REQUEST"] = "1"
+                with self.assertRaisesRegex(RuntimeError, "did not match"):
+                    vplug._active_bga_path(model_name="UnmatchedModel-X", strict_map=True)
+
+                # 4) Encoder-decoder & vision-encoder-only layouts fail closed in discover_decoder_layers.
+                class _EncDecVLLM(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.config = types.SimpleNamespace(is_encoder_decoder=True)
+                        self.encoder = nn.Module()
+                        self.decoder = nn.Module()
+
+                class _VisionOnlyVLLM(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.vision_tower = nn.Module()
+                        self.vision_tower.encoder = nn.Module()
+                        self.vision_tower.encoder.layers = nn.ModuleList([_FakeLayer(), _FakeLayer()])
+
+                with self.assertRaisesRegex(ValueError, "Encoder-decoder"):
+                    discover_decoder_layers(_EncDecVLLM())
+                self.assertEqual(discover_decoder_layers(_VisionOnlyVLLM()), [])
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            vplug._STATE.clear()
+            vplug._STATE.update(saved_state)
 
 
 if __name__ == "__main__":

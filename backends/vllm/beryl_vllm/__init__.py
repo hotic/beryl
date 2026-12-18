@@ -10,12 +10,15 @@ from beryl_vllm.plugin import (
     compose_cache_salt,
     current_residual_digest,
     discover_decoder_layers,
+    env_bga_map,
     env_bga_path,
     env_default_gate,
     env_per_request,
     get_or_create_sidecar,
     make_cache_salt,
     register,
+    resolve_bga_path_for_model,
+    truncate_vllm_spec_output,
 )
 
 __all__ = [
@@ -28,10 +31,13 @@ __all__ = [
     "compose_cache_salt",
     "current_residual_digest",
     "discover_decoder_layers",
+    "env_bga_map",
     "env_bga_path",
     "env_default_gate",
     "env_per_request",
     "get_or_create_sidecar",
     "make_cache_salt",
     "register",
+    "resolve_bga_path_for_model",
+    "truncate_vllm_spec_output",
 ]

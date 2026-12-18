@@ -25,7 +25,12 @@ for _entry in list(sys.path):
                 _spec.loader.exec_module(_mod)
             break
 
-if os.environ.get("BERYL_BGA_PATH", "").strip():
+if (
+    (os.environ.get("BERYL_BGA_PATH") or "").strip()
+    or (os.environ.get("BERYL_BGA_MAP") or "").strip()
+    or (os.environ.get("BERYL_PER_REQUEST") or "").strip().lower() in ("1", "true", "yes", "on")
+    or (os.environ.get("BERYL_MODE") or "").strip().lower() in ("per_request", "per-request", "request")
+):
     try:
         from beryl_vllm import register
 
