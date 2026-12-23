@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "beryl-triton"
-version = "0.1.2"
+version = "0.1.3"
 description = "Fused Triton / PyTorch BGA v1-v3 (BGX3) and BOP1 runtime sidecar with zero-fork SGLang hooks"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
-    "beryl>=0.1.2",
+    "beryl>=0.1.3",
     "torch>=2.3",
 ]
 

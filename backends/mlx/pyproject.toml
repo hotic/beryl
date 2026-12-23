@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "beryl-mlx"
-version = "0.1.2"
+version = "0.1.3"
 description = "Zero-fork Apple Silicon MLX backend for Beryl (BGA v1-v3 / BGX3, BOP1, BRL1), supporting mlx-lm, mlx-vlm, and oMLX"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
-    "beryl>=0.1.2",
+    "beryl>=0.1.3",
     "mlx>=0.22.0",
     "numpy>=1.24",
 ]

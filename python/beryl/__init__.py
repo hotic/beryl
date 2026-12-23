@@ -244,4 +244,4 @@ __all__ = [
     "validate_stateless_agg_gates",
 ]
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
