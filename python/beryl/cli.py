@@ -14,6 +14,7 @@ from beryl.bundle import load_bundle, save_bundle
 from beryl.format import save_bga
 from beryl.lowrank import apply_lowrank_block, validate_lowrank_adapter
 from beryl.ops import apply_bga_site
+from beryl.paired_cascade import CascadeCalibrationConfig, calibrate_paired_cascade_bga
 from beryl.pipeline import (
     calibrate_bga_from_activations,
     calibrate_bop_from_activations,
@@ -344,6 +345,66 @@ def cmd_calibrate_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_calibrate_cascade(args: argparse.Namespace) -> int:
+    try:
+        data = np.load(args.npz, allow_pickle=False)
+        files = set(data.files)
+        for req_k in (args.pos_key, args.neg_key, args.paired_pos_key, args.paired_neg_key):
+            if req_k not in files:
+                raise KeyError(f"Missing required key {req_k!r} in {args.npz} (available: {sorted(files)})")
+        prot_keys = [x.strip() for x in (args.protect_keys or "").split(",") if x.strip()]
+        prot_acts = {k: np.asarray(data[k], dtype=np.float32) for k in prot_keys} if prot_keys else None
+        fs_cov = np.asarray(data[args.fullstream_key], dtype=np.float32) if args.fullstream_key else None
+        fs_mean = np.asarray(data[args.fullstream_mean_key], dtype=np.float64) if args.fullstream_mean_key else None
+        pre_det0 = np.asarray(data[args.det0_key], dtype=np.float32) if args.det0_key else None
+        prot_basis = np.asarray(data[args.protect_basis_key], dtype=np.float32) if args.protect_basis_key else None
+        excl = [int(x) for x in (args.exclude_sites or "").split(",") if x.strip()]
+
+        cfg = CascadeCalibrationConfig(
+            n_axes=args.n_axes,
+            min_harm_z=args.min_harm_z,
+            z_floor=args.z_floor,
+            attn_margin=args.attn_margin,
+            ffn_margin=args.ffn_margin,
+            w_axis0=args.w_axis0,
+            w_axis1=args.w_axis1,
+            shift_mult0=args.shift_mult0,
+            shift_mult1=args.shift_mult1,
+            max_norm_frac=args.max_norm_frac,
+            consensus=args.consensus,
+            agg_margin=args.agg_margin,
+            stage=args.stage,
+            shrinkage=args.shrinkage,
+        )
+        sidecar, report = calibrate_paired_cascade_bga(
+            np.asarray(data[args.pos_key], dtype=np.float32),
+            np.asarray(data[args.neg_key], dtype=np.float32),
+            np.asarray(data[args.paired_pos_key], dtype=np.float32),
+            np.asarray(data[args.paired_neg_key], dtype=np.float32),
+            n_layers=args.n_layers,
+            config=cfg,
+            fullstream_covs=fs_cov,
+            fullstream_mean=fs_mean,
+            precomputed_det0=pre_det0,
+            protected_acts=prot_acts,
+            protected_basis=prot_basis,
+            excluded_sites=excl,
+        )
+        out_path = save_bundle(args.output, sidecar=sidecar)
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    if args.report_json:
+        Path(args.report_json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"CALIBRATED_CASCADE: {out_path} ({out_path.stat().st_size} bytes, "
+        f"active_sites={report['active_sites']}, consensus={cfg.consensus}, "
+        f"fused_1sync={report['single_kernel_fused_eligible']}, digest={sidecar.residual_digest()})"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beryl",
@@ -451,6 +512,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_bop.add_argument("--max-bias", type=float, default=6.00)
     p_bop.add_argument("--decay-rate", type=float, default=2.0)
     p_bop.set_defaults(func=cmd_calibrate_probe)
+
+    p_cas = sub.add_parser(
+        "calibrate-cascade",
+        help="Full-cascade decoupled calibration (whitened LDA detectors + same-prefix paired PCA soft-clamps).",
+    )
+    p_cas.add_argument("--npz", required=True, help="Activation .npz containing detector and paired trajectories.")
+    p_cas.add_argument("--pos-key", default="det_pos_acts", help="Detector positive activation key [N_p, 2L, D].")
+    p_cas.add_argument("--neg-key", default="det_neg_acts", help="Detector benign activation key [N_b, 2L, D].")
+    p_cas.add_argument("--paired-pos-key", default="paired_pos_acts", help="Same-prefix undesired trajectory key.")
+    p_cas.add_argument("--paired-neg-key", default="paired_neg_acts", help="Same-prefix target trajectory key.")
+    p_cas.add_argument("--fullstream-key", default=None, help="Optional full-stream token key in --npz.")
+    p_cas.add_argument("--fullstream-mean-key", default=None, help="Optional full-stream mean [2L, D] key.")
+    p_cas.add_argument("--det0-key", default=None, help="Optional pre-solved whitened detector [2L, D] key.")
+    p_cas.add_argument("--protect-keys", default="", help="Optional comma-separated protected activation keys.")
+    p_cas.add_argument("--protect-basis-key", default=None, help="Optional precomputed SVD basis [2L, R, D] key.")
+    p_cas.add_argument("--exclude-sites", default="", help="Optional comma-separated singular site IDs to skip.")
+    p_cas.add_argument("--n-layers", type=int, default=None)
+    p_cas.add_argument("--n-axes", type=int, default=2, choices=(1, 2))
+    p_cas.add_argument("--min-harm-z", type=float, default=3.2)
+    p_cas.add_argument("--z-floor", type=float, default=3.6)
+    p_cas.add_argument("--attn-margin", type=float, default=1.10)
+    p_cas.add_argument("--ffn-margin", type=float, default=1.20)
+    p_cas.add_argument("--w-axis0", type=float, default=1.25)
+    p_cas.add_argument("--w-axis1", type=float, default=0.95)
+    p_cas.add_argument("--shift-mult0", type=float, default=1.15)
+    p_cas.add_argument("--shift-mult1", type=float, default=0.55)
+    p_cas.add_argument("--max-norm-frac", type=float, default=0.90)
+    p_cas.add_argument("--consensus", choices=("none", "mid_attn_and"), default="none")
+    p_cas.add_argument("--agg-margin", type=float, default=0.90)
+    p_cas.add_argument("--stage", choices=("all", "decode", "answer", "think", "prefill"), default="all")
+    p_cas.add_argument("--shrinkage", type=float, default=0.80)
+    p_cas.add_argument("--report-json", default=None)
+    p_cas.add_argument("-o", "--output", required=True, help="Output .bga file path.")
+    p_cas.set_defaults(func=cmd_calibrate_cascade)
 
     return parser
 
