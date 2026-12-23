@@ -1,6 +1,8 @@
 # Standalone CUDA C++20 Backend (`libberyl_cuda`)
 
-Zero-dependency standalone CUDA library implementing the BGA v1 / v2 / v3 residual-stream kernels and built-in `BOP1` read-only overthinking probe:
+Zero-dependency standalone CUDA static library (`libberyl_cuda`) implementing `BGA1-3`/`BGX3` residual-stream steering, `BOP1` read-only overthinking probes, and `BRL1` low-rank adapters for **source-level integration** into C++/CUDA inference engines (also linked by [`backends/llama-cpp`](../llama-cpp/README.md) for its CUDA zero-copy fast path).
+
+> **Integration model**: `libberyl_cuda` is compiled and statically linked into the host engine at build time. It is not a runtime preload plugin for statically linked prebuilt binaries (for example, upstream prebuilt Basalt releases do not include `libberyl_cuda` hooks).
 
 ## Contents
 

@@ -137,9 +137,11 @@ beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sq
 | TensorRT-LLM (PyTorch) | [backends/trtllm](backends/trtllm/README.md) | Wheel `.pth` 自动激活 + `torch.library.custom_op`（`PyTorchModelEngine`） | 支持 | 支持 | 支持（连续批处理） |
 | HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | 统一 `attach_hf_model()`（自动接管 `generate()` 生命周期） / `LowRankRuntime` | 支持 | 支持 | 支持 |
 | mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | Wheel `.pth` 自动激活，融合 `mx.fast.metal_kernel`（RAM/SSD 缓存隔离） | 支持 | 支持 | 支持（连续批处理） |
-| Basalt / 独立 CUDA | [backends/cuda](backends/cuda/README.md) | 链接 `libberyl_cuda`（FP32 / BF16 / FP16，CUDA Graph 安全） | 支持 | 支持 | 支持（连续批处理） |
 | llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / 静态 CMake（`ggml_cgraph` + CUDA 零拷贝） | 支持 | 支持 | 支持 |
-| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 原生 MSL 3.1+ 内核 + `libberyl_metal_runtime` C++20 静态库 | 支持 | 支持 | 支持 |
+| 独立 CUDA（源码集成，如 Basalt） | [backends/cuda](backends/cuda/README.md) | 源码级静态链接 `libberyl_cuda`（FP32 / BF16 / FP16，CUDA Graph 安全） | 支持 | 支持 | 支持（连续批处理） |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 源码级静态链接 MSL 3.1+ 内核 + `libberyl_metal_runtime` C++20 静态库 | 支持 | 支持 | 支持 |
+
+> **关于独立原生后端（`backends/cuda`、`backends/metal`）的说明**：与上方零 fork 接入（vLLM、SGLang、TensorRT-LLM、HF Transformers、MLX / oMLX，以及 Linux/macOS 下的 `llama.cpp` / Ollama）不同，`libberyl_cuda` 与 `libberyl_metal_runtime` 是面向 C++/CUDA/Metal 引擎源码集成的静态库。上游官方预编译的 Basalt 二进制不包含 `libberyl_cuda` 接入代码；下文中的 Basalt 实测数据均基于源码链接 `libberyl_cuda` 的构建测得。
 
 ## 实测结果
 

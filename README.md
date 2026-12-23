@@ -137,9 +137,11 @@ Every backend consumes the same `.bga` container and follows [backends/README.md
 | TensorRT-LLM (PyTorch) | [backends/trtllm](backends/trtllm/README.md) | Wheel `.pth` autoload + `torch.library.custom_op` (`PyTorchModelEngine`) | Yes | Yes | Yes (continuous batching) |
 | HF Transformers / PyTorch | [backends/triton](backends/triton/README.md) | Unified `attach_hf_model()` (`generate()` lifecycle) / `LowRankRuntime` | Yes | Yes | Yes |
 | mlx-lm / mlx-vlm / oMLX | [backends/mlx](backends/mlx/README.md) | Wheel `.pth` autoload, fused `mx.fast.metal_kernel` (RAM/SSD cache salt) | Yes | Yes | Yes (continuous batching) |
-| Basalt / Standalone CUDA | [backends/cuda](backends/cuda/README.md) | Linked `libberyl_cuda` (FP32 / BF16 / FP16, CUDA Graph safe) | Yes | Yes | Yes (continuous batching) |
 | llama.cpp / Ollama | [backends/llama-cpp](backends/llama-cpp/README.md) | `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / static CMake (`ggml_cgraph` + CUDA zero-copy) | Yes | Yes | Yes |
-| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Native MSL 3.1+ kernels + `libberyl_metal_runtime` C++20 library | Yes | Yes | Yes |
+| Standalone CUDA (source integration, e.g. Basalt) | [backends/cuda](backends/cuda/README.md) | Source-level link against `libberyl_cuda` (FP32 / BF16 / FP16, CUDA Graph safe) | Yes | Yes | Yes (continuous batching) |
+| Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Source-level link against MSL 3.1+ kernels + `libberyl_metal_runtime` C++20 library | Yes | Yes | Yes |
+
+> **Note on standalone native backends (`backends/cuda`, `backends/metal`)**: Unlike the zero-fork integrations above (vLLM, SGLang, TensorRT-LLM, HF Transformers, MLX / oMLX, and Linux/macOS `llama.cpp` / Ollama), `libberyl_cuda` and `libberyl_metal_runtime` are static libraries intended for source-level integration into C++/CUDA/Metal engines. Upstream prebuilt Basalt binaries do not include `libberyl_cuda` hooks; the Basalt measurements below were collected on a source build linked against `libberyl_cuda`.
 
 ## Evaluation
 
