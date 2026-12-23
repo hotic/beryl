@@ -2,7 +2,7 @@
 
 Zero-dependency standalone CUDA static library (`libberyl_cuda`) implementing `BGA1-3`/`BGX3` residual-stream steering, `BOP1` read-only overthinking probes, and `BRL1` low-rank adapters for **source-level integration** into C++/CUDA inference engines (also linked by [`backends/llama-cpp`](../llama-cpp/README.md) for its CUDA zero-copy fast path).
 
-> **Integration model**: `libberyl_cuda` is compiled and statically linked into the host engine at build time. It is not a runtime preload plugin for statically linked prebuilt binaries (for example, upstream prebuilt Basalt releases do not include `libberyl_cuda` hooks).
+> **Integration model**: `libberyl_cuda` is compiled and statically linked into the host engine at build time. It is not a runtime preload plugin for statically linked prebuilt binaries (upstream prebuilt Basalt releases do not include Beryl hooks; prebuilt Linux and Windows Basalt archives with Beryl integration are published at [hotic/basalt Releases](https://github.com/hotic/basalt/releases)).
 
 ## Contents
 

@@ -141,7 +141,7 @@ beryl unpack release.bga --residual steer.bga --probe overthink.bga --lowrank sq
 | 独立 CUDA（源码集成，如 Basalt） | [backends/cuda](backends/cuda/README.md) | 源码级静态链接 `libberyl_cuda`（FP32 / BF16 / FP16，CUDA Graph 安全） | 支持 | 支持 | 支持（连续批处理） |
 | Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | 源码级静态链接 MSL 3.1+ 内核 + `libberyl_metal_runtime` C++20 静态库 | 支持 | 支持 | 支持 |
 
-> **关于独立原生后端（`backends/cuda`、`backends/metal`）的说明**：与上方零 fork 接入（vLLM、SGLang、TensorRT-LLM、HF Transformers、MLX / oMLX，以及 Linux/macOS 下的 `llama.cpp` / Ollama）不同，`libberyl_cuda` 与 `libberyl_metal_runtime` 是面向 C++/CUDA/Metal 引擎源码集成的静态库。上游官方预编译的 Basalt 二进制不包含 `libberyl_cuda` 接入代码；下文中的 Basalt 实测数据均基于源码链接 `libberyl_cuda` 的构建测得。
+> **关于独立原生后端（`backends/cuda`、`backends/metal`）的说明**：与上方零 fork 接入（vLLM、SGLang、TensorRT-LLM、HF Transformers、MLX / oMLX，以及 Linux/macOS 下的 `llama.cpp` / Ollama）不同，`libberyl_cuda` 与 `libberyl_metal_runtime` 是面向 C++/CUDA/Metal 引擎源码集成的静态库。上游官方预编译的 Basalt 二进制不包含 Beryl 接入代码；内置 Beryl 支持的 Linux / Windows 预编译 Basalt 包（与下文实测所用源码构建一致）发布在 [hotic/basalt Releases](https://github.com/hotic/basalt/releases)。
 
 ## 实测结果
 

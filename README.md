@@ -141,7 +141,7 @@ Every backend consumes the same `.bga` container and follows [backends/README.md
 | Standalone CUDA (source integration, e.g. Basalt) | [backends/cuda](backends/cuda/README.md) | Source-level link against `libberyl_cuda` (FP32 / BF16 / FP16, CUDA Graph safe) | Yes | Yes | Yes (continuous batching) |
 | Apple Metal (MSL 3.1+) | [backends/metal](backends/metal/README.md) | Source-level link against MSL 3.1+ kernels + `libberyl_metal_runtime` C++20 library | Yes | Yes | Yes |
 
-> **Note on standalone native backends (`backends/cuda`, `backends/metal`)**: Unlike the zero-fork integrations above (vLLM, SGLang, TensorRT-LLM, HF Transformers, MLX / oMLX, and Linux/macOS `llama.cpp` / Ollama), `libberyl_cuda` and `libberyl_metal_runtime` are static libraries intended for source-level integration into C++/CUDA/Metal engines. Upstream prebuilt Basalt binaries do not include `libberyl_cuda` hooks; the Basalt measurements below were collected on a source build linked against `libberyl_cuda`.
+> **Note on standalone native backends (`backends/cuda`, `backends/metal`)**: Unlike the zero-fork integrations above (vLLM, SGLang, TensorRT-LLM, HF Transformers, MLX / oMLX, and Linux/macOS `llama.cpp` / Ollama), `libberyl_cuda` and `libberyl_metal_runtime` are static libraries intended for source-level integration into C++/CUDA/Metal engines. Upstream prebuilt Basalt binaries do not include Beryl hooks; prebuilt Linux and Windows Basalt archives with built-in Beryl support (matching the source build used for the Basalt measurements below) are published at [hotic/basalt Releases](https://github.com/hotic/basalt/releases).
 
 ## Evaluation
 
