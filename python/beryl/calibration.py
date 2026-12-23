@@ -783,3 +783,183 @@ def fit_kmeans_veto_prototypes(
         np.array(mus_list, dtype=np.float32),
         np.array(inv_sds_list, dtype=np.float32),
     )
+
+
+@dataclass
+class PairedAxisFit:
+    """Result of same-prefix paired residual PCA direction extraction at a single site."""
+
+    dir_vecs: np.ndarray
+    singular_values: np.ndarray
+    explained_variance_ratio: np.ndarray
+    retentions: np.ndarray
+
+
+def fit_paired_residual_pca(
+    paired_pos_x: np.ndarray,
+    paired_neg_x: np.ndarray,
+    *,
+    n_axes: int = 2,
+    polarity_ref: np.ndarray | None = None,
+    protected_basis: np.ndarray | None = None,
+    min_retention: float = 0.35,
+    center_residuals: bool = False,
+    eps: float = 1e-6,
+) -> PairedAxisFit:
+    """Extract zero-topic-confounded steering axes from same-prefix paired activations.
+
+    When ``paired_pos_x[i]`` (undesired behavior trajectory, e.g. over-refusal or topic pivot)
+    and ``paired_neg_x[i]`` (desired target trajectory) share the exact same prompt prefix,
+    subtracting ``delta = paired_pos_x - paired_neg_x`` cancels prompt-level topic semantics
+    prior to SVD. Each extracted right singular vector is projected orthogonal to any
+    capability-preserving ``protected_basis``, mutually orthogonalized via modified
+    Gram-Schmidt, and sign-aligned so ``dot(polarity_ref, dir_k) >= 0``.
+    """
+    xp = np.asarray(paired_pos_x, dtype=np.float64)
+    xn = np.asarray(paired_neg_x, dtype=np.float64)
+    if xp.ndim != 2 or xn.ndim != 2 or xp.shape != xn.shape:
+        raise ValueError(f"Expected matching 2D paired arrays [M, D], got {xp.shape} vs {xn.shape}")
+    n_pairs, dim = xp.shape
+    if n_pairs < 1 or n_axes < 1:
+        raise ValueError(f"Require n_pairs >= 1 and n_axes >= 1, got n_pairs={n_pairs}, n_axes={n_axes}")
+
+    delta = xp - xn
+    mean_delta = delta.mean(axis=0)
+    work = (delta - mean_delta) if (center_residuals and n_pairs >= 2) else delta
+    total_energy = float(np.sum(work * work))
+    if total_energy <= eps * eps:
+        return PairedAxisFit(
+            dir_vecs=np.zeros((n_axes, dim), dtype=np.float32),
+            singular_values=np.zeros(n_axes, dtype=np.float32),
+            explained_variance_ratio=np.zeros(n_axes, dtype=np.float32),
+            retentions=np.zeros(n_axes, dtype=np.float32),
+        )
+
+    _, svals, vt = np.linalg.svd(work, full_matrices=False)
+    ref_vec = np.asarray(polarity_ref, dtype=np.float64) if polarity_ref is not None else mean_delta
+    q_prot = (
+        np.asarray(protected_basis, dtype=np.float64)
+        if (protected_basis is not None and np.asarray(protected_basis).size > 0)
+        else None
+    )
+
+    dirs = np.zeros((n_axes, dim), dtype=np.float64)
+    sv_out = np.zeros(n_axes, dtype=np.float32)
+    evr_out = np.zeros(n_axes, dtype=np.float32)
+    ret_out = np.zeros(n_axes, dtype=np.float32)
+    accepted: list[np.ndarray] = []
+
+    max_k = min(n_axes, vt.shape[0])
+    for k in range(max_k):
+        raw_v = vt[k].copy()
+        sv_out[k] = float(svals[k])
+        evr_out[k] = float((svals[k] ** 2) / total_energy)
+
+        if q_prot is not None:
+            v_clean, ret = project_out_subspace(
+                raw_v,
+                q_prot,
+                min_retention=min_retention,
+                renormalize=True,
+                eps=eps,
+            )
+            v = v_clean.astype(np.float64)
+        else:
+            v = raw_v
+            ret = 1.0
+
+        for prev in accepted:
+            v = v - float(np.dot(v, prev)) * prev
+        nrm = float(np.linalg.norm(v))
+        if nrm <= eps or ret < min_retention:
+            ret_out[k] = float(ret)
+            continue
+        v /= nrm
+
+        align = float(np.dot(ref_vec, v))
+        if abs(align) <= eps:
+            align = float(np.mean(delta @ v))
+        if align < 0.0:
+            v = -v
+
+        dirs[k] = v
+        ret_out[k] = float(ret)
+        accepted.append(v)
+
+    return PairedAxisFit(
+        dir_vecs=dirs.astype(np.float32),
+        singular_values=sv_out,
+        explained_variance_ratio=evr_out,
+        retentions=ret_out,
+    )
+
+
+def compute_soft_clamp_params(
+    paired_pos_x: np.ndarray,
+    paired_neg_x: np.ndarray,
+    benign_x: np.ndarray,
+    dir_vec: np.ndarray,
+    *,
+    weight: float = 1.15,
+    shift_quantile: float = 0.75,
+    shift_mult: float = 1.15,
+    max_norm_frac: float = 0.90,
+    benign_mean: np.ndarray | None = None,
+    eps: float = 1e-4,
+) -> tuple[float, float, float]:
+    """Compute idempotent ``floor = 0.0`` shifted soft-clamp parameters ``(w, c_shifted, 0.0)``.
+
+    Under ``BGA_FLAG_GATE_RELU``, linear ablation updates ``y <- y - w * max(y·r - c, floor) * r``.
+    Setting ``floor = 0.0`` and ``c = c_ben - shift / w`` yields initial erasure magnitude
+    ``w * (y·r - c_ben) + shift`` on active deflections while automatically decaying to zero once
+    the projection drops below ``c``, avoiding negative-baseline sign inversion and runaway drift.
+    """
+    r = np.asarray(dir_vec, dtype=np.float64)
+    if float(np.linalg.norm(r)) <= 1e-8 or weight <= 0.0:
+        return 0.0, 0.0, 0.0
+
+    xp = np.asarray(paired_pos_x, dtype=np.float64)
+    xn = np.asarray(paired_neg_x, dtype=np.float64)
+    xb = np.asarray(benign_x, dtype=np.float64)
+    mu_b = np.asarray(benign_mean, dtype=np.float64) if benign_mean is not None else xb.mean(axis=0)
+    c_ben = float(np.dot(r, mu_b))
+
+    pos_diffs = np.maximum((xp - xn) @ r, 0.0)
+    raw_shift = float(np.quantile(pos_diffs, shift_quantile)) if pos_diffs.size > 0 else 0.0
+    med_norm = float(np.median(np.linalg.norm(xp, axis=1))) if xp.shape[0] > 0 else 0.0
+    shift_cap = max(0.0, float(max_norm_frac) * med_norm)
+    shift = min(shift_cap, max(0.0, float(shift_mult) * raw_shift))
+
+    eff_w = float(weight)
+    c_shifted = c_ben - shift / max(eff_w, eps)
+    return eff_w, float(c_shifted), 0.0
+
+
+def compute_orthogonal_axis1_detector(
+    det0: np.ndarray,
+    dir0: np.ndarray,
+    th0: float,
+    benign_mean: np.ndarray,
+    benign_sd: float,
+    *,
+    th1_pad_sd: float = 0.35,
+) -> tuple[np.ndarray, float]:
+    """Project Axis-1 detector orthogonal to Axis-0 erasure and center ``th1`` around its true mean.
+
+    Because runtime kernels apply axes sequentially in-place (``y <- y - delta_0 * r_0``),
+    setting ``d_1 = d_0 - (d_0 · r_0) r_0`` makes ``y' · d_1 == y · d_1`` invariant to Axis-0
+    subtraction. Crucially, ``E[y_ben · d_1] = E[y_ben · d_0] - ((d_0 - d_1) · mu_ben)`` can be
+    significantly negative when ``(d_0 · r_0)(r_0 · mu_ben) > 0``; ``th_1`` must therefore track
+    this exact mean shift rather than being naively clamped to ``>= th_0``.
+    """
+    d0 = np.asarray(det0, dtype=np.float64)
+    r0 = np.asarray(dir0, dtype=np.float64)
+    mu_b = np.asarray(benign_mean, dtype=np.float64)
+    r0_sq = float(np.dot(r0, r0))
+    if r0_sq <= 1e-12:
+        return d0.astype(np.float32), float(th0)
+
+    d1 = d0 - (float(np.dot(d0, r0)) / r0_sq) * r0
+    mean_shift = float(np.dot(d0 - d1, mu_b))
+    th1 = float(th0) - mean_shift + float(th1_pad_sd) * max(float(benign_sd), 1e-6)
+    return d1.astype(np.float32), th1
